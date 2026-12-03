@@ -25,12 +25,14 @@ const NO = "No, don't";
 const YES = "Yes, run it";
 const ALWAYS = "Always allow this exact command in this project";
 const ALLOW = "Yes, allow it";
-const REMEMBER_NOTICE = "Got it — I'll remember that exact command in this project if it passes the remaining checks (/allowed to undo).";
+const REMEMBER_NOTICE = "Got it — I'll remember that exact command in this project (/allowed to undo).";
+const SAVE_FAILED_NOTICE = "Couldn't save that always-allow grant — I'll ask again next time.";
 
-function createHarness({ riskyChoice = ALWAYS, deniedTitle, rememberError } = {}) {
+function createHarness({ riskyChoice = ALWAYS, deniedTitle, selectAfterAlwaysError } = {}) {
   const handlers = {};
   const dialogs = [];
   const notifications = [];
+  let choseAlways = false;
   const pi = {
     on(name, handler) {
       (handlers[name] ??= []).push(handler);
@@ -44,15 +46,19 @@ function createHarness({ riskyChoice = ALWAYS, deniedTitle, rememberError } = {}
     hasUI: true,
     ui: {
       async select(title, options) {
+        if (selectAfterAlwaysError && choseAlways) throw selectAfterAlwaysError;
         dialogs.push({ title, options: [...options] });
-        if (options.includes(ALWAYS)) return riskyChoice;
+        if (options.includes(ALWAYS)) {
+          choseAlways = riskyChoice === ALWAYS;
+          return riskyChoice;
+        }
         if (deniedTitle && title.startsWith(`${deniedTitle}\n\n`)) return NO;
         assert.ok(options.includes(ALLOW), `unexpected dialog: ${title}`);
         return ALLOW;
       },
       notify(message, level) {
-        notifications.push({ message, level });
-        if (rememberError && message.startsWith("Got it —")) throw rememberError;
+        const snapshot = existsSync(trustPath) ? readFileSync(trustPath, "utf8") : undefined;
+        notifications.push({ message, level, trustSnapshotAtNotify: snapshot });
       },
     },
   };
@@ -124,12 +130,12 @@ const refusedFixtures = [
 ];
 
 async function assertRefusalPreservesTrust(fixture) {
-  const rememberError = fixture.throwsAfterAlways ? new Error("notification failed after ALWAYS") : undefined;
-  const harness = createHarness({ deniedTitle: fixture.deniedTitle, rememberError });
+  const selectAfterAlwaysError = fixture.throwsAfterAlways ? new Error("dialog failed after ALWAYS") : undefined;
+  const harness = createHarness({ deniedTitle: fixture.deniedTitle, selectAfterAlwaysError });
   const before = trustSnapshot();
   let result;
-  if (rememberError) {
-    await assert.rejects(() => harness.toolCall(fixture.command), (error) => error === rememberError);
+  if (selectAfterAlwaysError) {
+    await assert.rejects(() => harness.toolCall(fixture.command), (error) => error === selectAfterAlwaysError);
   } else {
     result = await harness.toolCall(fixture.command);
   }
@@ -137,16 +143,15 @@ async function assertRefusalPreservesTrust(fixture) {
   assert.ok(harness.dialogs.length >= 1, `${fixture.name}: must reach a priority dialog`);
   assert.deepEqual(harness.dialogs[0].options, [NO, YES, ALWAYS], `${fixture.name}: must offer ALWAYS first`);
   assert.deepEqual(harness.dialogs.map(({ title }) => title.split("\n\n")[0]), fixture.titles, `${fixture.name}: expected guard sequence`);
-  if (!rememberError) {
+  if (!selectAfterAlwaysError) {
     assert.equal(result?.block, true, `${fixture.name}: must block after ALWAYS`);
     assert.match(result.reason, fixture.refusal, `${fixture.name}: expected refusal`);
   }
   assert.deepEqual(trustSnapshot(), before, `${fixture.name}: refusal or exception must not change trust bytes`);
-  if (fixture.noPermanencePromise) {
-    // The ALWAYS notice must have fired (so this check is not vacuous) and must not promise a saved grant.
-    assert.ok(harness.notifications.some(({ message }) => message.startsWith("Got it —")), `${fixture.name}: the ALWAYS notice must be shown`);
-    assert.ok(!harness.notifications.some(({ message }) => /won.t ask/.test(message)), `${fixture.name}: a refused ALWAYS must not promise never to ask again`);
-  }
+  assert.ok(
+    !harness.notifications.some(({ message }) => message.startsWith("Got it —") || /remember/i.test(message)),
+    `${fixture.name}: a refused ALWAYS call must show no remembered confirmation`,
+  );
 }
 
 const rows = [
@@ -174,6 +179,10 @@ const rows = [
       // because of the ls call. The coordinator's expectation of green on base is wrong.
       assert.deepEqual(afterRefusal, before, "R5: first refusal must not change trust bytes");
       assert.deepEqual(trustSnapshot(), before, "R5: later allow must not commit the refused invocation's grant");
+      assert.ok(
+        !harness.notifications.some(({ message }) => message.startsWith("Got it —") || /remember/i.test(message)),
+        "R5: a refused ALWAYS call must show no remembered confirmation",
+      );
     },
   },
   {
@@ -201,6 +210,10 @@ const rows = [
       assert.deepEqual(harness.dialogs[3].options, [NO, ALLOW], "R6: secret-staging decline must be offered");
       // Base persists ALWAYS before this late refusal; the fix must leave trust unchanged.
       assert.deepEqual(trustSnapshot(), before, "R6: secret-staging refusal must not change trust bytes");
+      assert.ok(
+        !harness.notifications.some(({ message }) => message.startsWith("Got it —") || /remember/i.test(message)),
+        "R6: secret-staging refusal after ALWAYS must show no remembered confirmation",
+      );
     },
   },
   {
@@ -211,7 +224,15 @@ const rows = [
       const first = createHarness();
       assert.notEqual((await first.toolCall(command))?.block, true, "first reset must be allowed");
       assert.equal(first.dialogs.length, 1, "first reset asks exactly once");
-      assert.ok(first.notifications.some(({ message }) => message === REMEMBER_NOTICE), "C1: the ALWAYS notice must say the grant is kept only if the remaining checks pass");
+      const rememberNotifications = first.notifications.filter(({ message }) => message === REMEMBER_NOTICE);
+      assert.equal(rememberNotifications.length, 1, "C1: the ALWAYS confirmation must fire once at commit");
+      assert.equal(rememberNotifications[0].level, "info", "C1: confirmation level must be info");
+      assert.ok(rememberNotifications[0].trustSnapshotAtNotify !== undefined, "C1: trust file must already exist when confirmation is shown");
+      assert.deepEqual(
+        JSON.parse(rememberNotifications[0].trustSnapshotAtNotify),
+        { [workspace]: [command] },
+        "C1: confirmation must appear only after the trust file holds the command",
+      );
       assertOnlyTrust(command);
       const second = createHarness();
       assert.notEqual((await second.toolCall(command))?.block, true, "trusted reset must be allowed");
@@ -306,6 +327,34 @@ const rows = [
       ], "checkpoint approval, ALWAYS, then secret-staging approval in order");
       // Removing commitPendingGrants() from the secret-staging success return fails this assertion.
       assertOnlyTrust(command);
+    },
+  },
+  {
+    name: "C7",
+    message: "failed trust write warns user, shows no remembered confirmation, and reports false from addTrust (#235)",
+    async run() {
+      const command = "git config --global user.name Example";
+      assert.equal(guard.addTrust(workspace, command), true, "C7: addTrust returns true when writable");
+      rmSync(trustPath, { force: true });
+      // Place a regular file above VINCI_TRUST_FILE so mkdirSync fails reliably even for privileged users.
+      const blockingFile = join(runRoot, "not-a-directory");
+      writeFileSync(blockingFile, "blocker");
+      process.env.VINCI_TRUST_FILE = join(blockingFile, "vinci-trust.json");
+      assert.equal(guard.addTrust(workspace, command), false, "C7: addTrust returns false when unwritable");
+
+      const harness = createHarness();
+      assert.notEqual((await harness.toolCall(command))?.block, true, "C7: allowed ALWAYS choice still lets the command run");
+      assert.equal(harness.dialogs.length, 1, "C7: asks once via ALWAYS");
+      assert.ok(
+        !harness.notifications.some(({ message }) => message.startsWith("Got it —") || /remember/i.test(message)),
+        "C7: failed trust write must show no remembered confirmation",
+      );
+      const warnings = harness.notifications.filter(({ level, message }) => level === "warning" && message === SAVE_FAILED_NOTICE);
+      assert.equal(warnings.length, 1, "C7: failed trust write must warn that the grant could not be saved");
+
+      const second = createHarness();
+      assert.notEqual((await second.toolCall(command))?.block, true, "C7: next call runs after prompt");
+      assert.equal(second.dialogs.length, 1, "C7: failed write means the user is asked again next time");
     },
   },
 ];
