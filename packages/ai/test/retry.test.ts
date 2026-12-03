@@ -109,6 +109,12 @@ describe("provider retry classification", () => {
 		"Invalid trace id 8fa503c",
 		"Unknown deployment ab503 in region",
 		"Unknown deployment 503ab in region",
+		"Hyphenated request id req-404-abc",
+		"Hyphenated request id req-429-abc",
+		"Hyphenated request id req-503-abc",
+		"Trace tag trace-500-xyz failed",
+		"Error code err-502",
+		"Reference 504-request-id",
 	])("does not treat a status-code digit run inside other text as retryable: %s", (errorMessage) => {
 		expect(isRetryableAssistantError(fauxAssistantMessage("", { stopReason: "error", errorMessage }))).toBe(false);
 	});
@@ -130,6 +136,7 @@ describe("provider retry classification", () => {
 		"error_503",
 		"ERR_502: upstream",
 		"provider status 429_too_many",
+		"429 - Too Many Requests",
 	])("treats a standalone status code as retryable: %s", (errorMessage) => {
 		expect(isRetryableAssistantError(fauxAssistantMessage("", { stopReason: "error", errorMessage }))).toBe(true);
 	});
