@@ -1,5 +1,15 @@
 import { applyPatch } from "diff";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs";
+import {
+	chmodSync,
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	rmSync,
+	unlinkSync,
+	writeFileSync,
+} from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -763,16 +773,45 @@ describe("Coding Agent Tools", () => {
 
 			expect(result.truncated).toBe(true);
 			expect(fullOutputPath).toBeDefined();
-
-			for (let i = 0; i < 20 && (!fullOutputPath || !existsSync(fullOutputPath)); i++) {
-				await new Promise((resolve) => setTimeout(resolve, 10));
+			try {
+				expect(existsSync(fullOutputPath!)).toBe(true);
+				const fullOutput = readFileSync(fullOutputPath!, "utf-8");
+				expect(fullOutput).toContain("1\n2\n3");
+				expect(fullOutput).toContain("2998\n2999\n3000");
+			} finally {
+				if (fullOutputPath && existsSync(fullOutputPath)) {
+					unlinkSync(fullOutputPath);
+				}
 			}
+		});
 
-			expect(fullOutputPath).toBeDefined();
-			expect(existsSync(fullOutputPath!)).toBe(true);
-			const fullOutput = readFileSync(fullOutputPath!, "utf-8");
-			expect(fullOutput).toContain("1\n2\n3");
-			expect(fullOutput).toContain("2998\n2999\n3000");
+		it("executeBash should still return command output and exitCode when overflow log write fails", async () => {
+			const blockingFile = join(testDir, "not-a-tmpdir");
+			writeFileSync(blockingFile, "blocker");
+			vi.stubEnv("TMPDIR", blockingFile);
+			try {
+				const lineResult = await executeBashWithOperations("seq 3000", process.cwd(), createLocalBashOperations());
+				expect(lineResult.exitCode).toBe(0);
+				expect(lineResult.truncated).toBe(true);
+				expect(lineResult.fullOutputPath).toBeUndefined();
+				expect(lineResult.output).toContain("2998\n2999\n3000");
+				expect(lineResult.output).toContain("[Full output could not be saved to a temporary file.]");
+
+				const byteResult = await executeBashWithOperations(
+					"node -e \"process.stdout.write('x'.repeat(70000))\"",
+					process.cwd(),
+					createLocalBashOperations(),
+				);
+				expect(byteResult.exitCode).toBe(0);
+				expect(byteResult.truncated).toBe(true);
+				expect(byteResult.fullOutputPath).toBeUndefined();
+				expect(byteResult.output).toContain("xxxx");
+				expect(byteResult.output).toContain("[Full output could not be saved to a temporary file.]");
+
+				expect(readdirSync(testDir).filter((name) => name.startsWith("pi-bash-"))).toEqual([]);
+			} finally {
+				vi.unstubAllEnvs();
+			}
 		});
 	});
 
