@@ -138,17 +138,11 @@ export function scanText(text, patterns = loadTokenPatterns()) {
 }
 
 /**
- * Scan staged content (git diff --cached), returning hits as
- * [{ file, line }]. Only the new-file (added) side is inspected and line numbers
- * correspond to the file as it will exist after the commit.
+ * Parse a unified git diff string, returning hits as [{ file, line }].
+ * Only the new-file (added) side is inspected and line numbers correspond to
+ * the file in the target tree.
  */
-export function scanStaged(patterns = loadTokenPatterns()) {
-	let diff;
-	try {
-		diff = execFileSync("git", ["diff", "--cached"], { encoding: "utf8", cwd: ROOT });
-	} catch (error) {
-		throw new Error(`check-secrets: could not read staged diff: ${error.message}`);
-	}
+export function scanDiff(diff, patterns = loadTokenPatterns()) {
 	const hits = [];
 	let file = null;
 	let newLine = 0;
@@ -159,6 +153,14 @@ export function scanStaged(patterns = loadTokenPatterns()) {
 			file = m ? m[1] : null;
 			continue;
 		}
+		if (rawLine.startsWith("+++ ")) {
+			if (rawLine === "+++ /dev/null") {
+				file = null;
+			} else if (rawLine.startsWith("+++ b/")) {
+				file = rawLine.slice(6);
+			}
+			continue;
+		}
 		const hunk = rawLine.match(/^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
 		if (hunk) {
 			newLine = Number(hunk[1]) - 1; // hunk header is 1-based
@@ -166,9 +168,11 @@ export function scanStaged(patterns = loadTokenPatterns()) {
 		}
 		if (rawLine.startsWith("+") && !rawLine.startsWith("+++")) {
 			newLine++;
-			if (file !== null && !isAllowlisted(rawLine.slice(1))) {
+			const added = rawLine.slice(1);
+			if (file !== null && !isAllowlisted(added)) {
 				for (const pattern of nonGlobal) {
-					if (pattern.test(rawLine.slice(1))) {
+					const m = pattern.exec(added);
+					if (m && !looksSynthetic(m[0])) {
 						hits.push({ file, line: newLine });
 						break;
 					}
@@ -181,34 +185,81 @@ export function scanStaged(patterns = loadTokenPatterns()) {
 	return hits;
 }
 
-function report(hits, opts) {
+/**
+ * Scan staged content (git diff --cached), returning hits as
+ * [{ file, line }]. Only the new-file (added) side is inspected and line numbers
+ * correspond to the file as it will exist after the commit.
+ */
+export function scanStaged(patterns = loadTokenPatterns(), cwd = ROOT) {
+	let diff;
+	try {
+		diff = execFileSync("git", ["diff", "--cached"], { encoding: "utf8", cwd });
+	} catch (error) {
+		throw new Error(`check-secrets: could not read staged diff: ${error.message}`);
+	}
+	return scanDiff(diff, patterns);
+}
+
+/**
+ * Scan added lines in a git commit diff (`<range>` or `<base> <head>`),
+ * returning hits as [{ file, line }].
+ */
+export function scanGitDiff(refs, patterns = loadTokenPatterns(), cwd = ROOT) {
+	if (!Array.isArray(refs) || refs.length < 1 || refs.length > 2) {
+		throw new Error("check-secrets: --diff requires <base> <head> or <base>...<head>");
+	}
+	for (const ref of refs) {
+		if (typeof ref !== "string" || ref.length === 0 || ref.startsWith("-")) {
+			throw new Error(`check-secrets: invalid --diff ref "${ref}"`);
+		}
+	}
+	let diff;
+	try {
+		diff = execFileSync("git", ["diff", "--unified=0", "--no-color", ...refs, "--"], {
+			encoding: "utf8",
+			cwd,
+		});
+	} catch (error) {
+		throw new Error(`check-secrets: could not read git diff (${refs.join(" ")}): ${error.message}`);
+	}
+	return scanDiff(diff, patterns);
+}
+
+function report(hits, opts, sourceLabel = "staged change") {
 	const out = opts?.out ?? process.stdout;
 	for (const hit of hits) {
-		out.write(`check-secrets: ${hit.file}:${hit.line}: rejected staged change — possible credential detected\n`);
+		out.write(`check-secrets: ${hit.file}:${hit.line}: rejected ${sourceLabel} — possible credential detected\n`);
 	}
 }
 
 export function main(argv = process.argv.slice(2), opts = {}) {
 	const patterns = opts.patterns ?? loadTokenPatterns();
+	const cwd = opts.cwd ?? ROOT;
 	let hits = [];
 	let scanned = 0;
+	let mode = "staged";
 
 	if (argv[0] === "--files") {
+		mode = "files";
 		// Non-git mode used by CI / this repo's own false-positive fixture check:
 		// scan the given files' current content line by line.
 		for (const rel of argv.slice(1)) {
-			const abs = resolve(ROOT, rel);
+			const abs = resolve(cwd, rel);
 			const text = readFileSync(abs, "utf8");
 			const fileHits = scanText(text, patterns);
 			for (const h of fileHits) hits.push({ file: rel, line: h.line });
 			scanned++;
 		}
+	} else if (argv[0] === "--diff") {
+		mode = "diff";
+		hits = scanGitDiff(argv.slice(1), patterns, cwd);
+		scanned = 1;
 	} else {
-		hits = scanStaged(patterns);
+		hits = scanStaged(patterns, cwd);
 		scanned = 1;
 	}
 
-	report(hits, opts);
+	report(hits, opts, mode === "diff" ? "diff change" : "staged change");
 	const out = opts?.out ?? process.stdout;
 	if (hits.length > 0) {
 		out.write(
@@ -222,7 +273,11 @@ export function main(argv = process.argv.slice(2), opts = {}) {
 		);
 		return 1;
 	}
-	out.write(`check-secrets: no staged secrets detected (${scanned} staged source(s) scanned)\n`);
+	if (mode === "diff") {
+		out.write("check-secrets: no secrets detected in diff\n");
+	} else {
+		out.write(`check-secrets: no staged secrets detected (${scanned} staged source(s) scanned)\n`);
+	}
 	return 0;
 }
 
