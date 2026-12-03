@@ -98,8 +98,10 @@ jobs:
             node scripts/check-secrets.mjs --diff "${PR_BASE_SHA}...${PR_HEAD_SHA}"
           elif [ -n "${PUSH_BEFORE}" ] && [ "${PUSH_BEFORE}" != "0000000000000000000000000000000000000000" ]; then
             node scripts/check-secrets.mjs --diff "${PUSH_BEFORE}" "${PUSH_SHA}"
-          else
+          elif git rev-parse --verify --quiet "${PUSH_SHA}~1" >/dev/null; then
             node scripts/check-secrets.mjs --diff "${PUSH_SHA}~1" "${PUSH_SHA}"
+          else
+            node scripts/check-secrets.mjs --diff 4b825dc642cb6eb9a060e54bf8d69288fbee4904 "${PUSH_SHA}"
           fi
       - name: Verify release manifest conditional activation
         run: node vinci/test/release-manifest-cas.mjs
@@ -167,32 +169,12 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
           cache: npm
       - name: Install dependencies
         run: npm ci --ignore-scripts
-      - name: Run check-secrets unit tests
-        run: node --test scripts/check-secrets.test.mjs
-      - name: Scan changed lines for secrets
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          PUSH_BEFORE: ${{ github.event.before }}
-          PUSH_SHA: ${{ github.sha }}
-        run: |
-          set -euo pipefail
-          if [ "${EVENT_NAME}" = "pull_request" ]; then
-            node scripts/check-secrets.mjs --diff "${PR_BASE_SHA}...${PR_HEAD_SHA}"
-          elif [ -n "${PUSH_BEFORE}" ] && [ "${PUSH_BEFORE}" != "0000000000000000000000000000000000000000" ]; then
-            node scripts/check-secrets.mjs --diff "${PUSH_BEFORE}" "${PUSH_SHA}"
-          else
-            node scripts/check-secrets.mjs --diff "${PUSH_SHA}~1" "${PUSH_SHA}"
-          fi
       - name: Build Vinci runtime
         run: bash vinci/build.sh
       - name: Run sandbox integration

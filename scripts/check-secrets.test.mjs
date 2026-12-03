@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { ROOT, isAllowlisted, loadTokenPatterns, main, scanText } from "./check-secrets.mjs";
+import { ROOT, isAllowlisted, loadTokenPatterns, main, scanDiff, scanText } from "./check-secrets.mjs";
 
 // The pre-commit scanner's detection set is DERIVED from TOKEN_PATTERNS (see check-secrets.mjs),
 // so a shape added to the masker must land here too — and this file proves it, per shape, down to
@@ -144,13 +144,53 @@ test("--diff scans committed changes made with hooks disabled and ignores clean/
 		const fixedRes = runMain(["--diff", leakSha, fixedSha]);
 		assert.equal(fixedRes.code, 0);
 
-		// Invalid args and unknown refs fail closed
+		// Non-ASCII / quoted filenames and lines starting with ++ are still scanned accurately
+		writeFileSync(join(repoDir, "café.ts"), `++ "${leak}"\n++b/evil\n++ ${leak}\n`);
+		git(["add", "café.ts"]);
+		git(["commit", "-q", "-m", "non-ascii and plusplus", "--no-verify"]);
+		const cafeSha = git(["rev-parse", "HEAD"]);
+		const cafeRes = runMain(["--diff", fixedSha, cafeSha]);
+		assert.equal(cafeRes.code, 1);
+		assert.match(cafeRes.output, /café\.ts:1: rejected diff change/);
+		assert.match(cafeRes.output, /café\.ts:3: rejected diff change/);
+
+		// Deleting or renaming without new secrets passes
+		git(["rm", "-q", "café.ts"]);
+		git(["mv", "safe.ts", "renamed safe.ts"]);
+		git(["commit", "-q", "-m", "rm and rename", "--no-verify"]);
+		const rmSha = git(["rev-parse", "HEAD"]);
+		assert.equal(runMain(["--diff", cafeSha, rmSha]).code, 0);
+
+		// Invalid args, empty ranges, >2 refs, unknown flags, and unknown refs fail closed
 		assert.throws(() => runMain(["--diff"]), /requires <base> <head>/);
+		assert.throws(() => runMain(["--diff", "a", "b", "c"]), /requires <base> <head>/);
 		assert.throws(() => runMain(["--diff", "--cached"]), /invalid --diff ref/);
+		assert.throws(() => runMain(["--diff", "..."]), /invalid --diff range/);
+		assert.throws(() => runMain(["--diff", "HEAD..."]), /invalid --diff range/);
+		assert.throws(() => runMain(["--diff", "...HEAD"]), /invalid --diff range/);
+		assert.throws(() => runMain(["--dif"]), /unknown argument/);
 		assert.throws(() => runMain(["--diff", "nonexistent-ref-123", "HEAD"]), /could not read git diff/);
 	} finally {
 		rmSync(repoDir, { recursive: true, force: true });
 	}
+});
+
+test("scanDiff unquotes escaped +++ paths and keeps hunk line numbers accurate across ++ lines", () => {
+	const leak = "gh" + "p_" + "Q1w2E3r4T5y6U7i8O9p0A1s2D3f4G5h6J7k8";
+	const rawDiff = [
+		'diff --git "a/caf\\303\\251.ts" "b/caf\\303\\251.ts"',
+		'--- "a/caf\\303\\251.ts"',
+		'+++ "b/caf\\303\\251.ts"',
+		"@@ -1,0 +1,4 @@",
+		`+++ ${leak}`,
+		`+++b/trick`,
+		`+ok`,
+		`+${leak}`,
+	].join("\n");
+	assert.deepEqual(scanDiff(rawDiff), [
+		{ file: "café.ts", line: 1 },
+		{ file: "café.ts", line: 4 },
+	]);
 });
 
 test("CI workflow runs check-secrets unit tests and --diff scan unconditionally in check job", () => {
