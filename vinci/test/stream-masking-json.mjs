@@ -2889,6 +2889,29 @@ test("json 206g (#227): direct mixed Unicode whitespace", () => {
 	assert.ok(vinciOpenAngleLine(`TOKEN=${separator}<abc>`) < 0, message);
 });
 
+test("json 206g (#228/#239): direct vinciOpenValueLine second angle-value guard", () => {
+	const { vinciOpenValueLine } = streamMaskModule;
+	const message = "206g (#228/#239): vinciOpenValueLine holds an unclosed secret assignment starting with <";
+	assert.equal(typeof vinciOpenValueLine, "function", message);
+	assert.equal(vinciOpenValueLine("TOKEN=<abc\ndef"), 0, message);
+	assert.equal(vinciOpenValueLine("prefix\nAPI_KEY: <abc\ndef"), 7, message);
+	assert.equal(vinciOpenValueLine("TOKEN=<abc>"), -1, message);
+});
+
+for (const [label, separator] of [
+	["U+0085", "\u0085"],
+	["U+180E", "\u180e"],
+	["U+200B", "\u200b"],
+]) {
+	test(`json 206g (#239): negative direct ${label} outside /\\s/`, () => {
+		const { vinciOpenAngleLine } = streamMaskModule;
+		const message = `206g (#239): the opener is NOT found across ${label}`;
+		assert.equal(typeof vinciOpenAngleLine, "function", message);
+		assert.ok(vinciOpenAngleLine(`TOKEN=${separator}<abc\ndef`) < 0, message);
+		assert.ok(vinciOpenAngleLine(`${separator}<abc\ndef`) < 0, message);
+	});
+}
+
 for (const [label, separator] of gapWhitespaceCases) {
 	// vinci-stream-mask.ts:381-382, vinciNormaliseForMask's .replace(/\r/g, "") removes CR before masking.
 	if (label === "U+000D") continue;

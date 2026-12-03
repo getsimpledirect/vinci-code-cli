@@ -762,7 +762,7 @@ function chainedValueOpen(text: string, from: number, end: number): boolean {
  * applied. A quoted value ends on its line; a `${` value is held by the hold-back (HoldScanner). An angle value
  * without its closing `>` is held here as well as by vinciOpenAngleLine.
  */
-function vinciOpenValueLine(text: string, end: number): number {
+export function vinciOpenValueLine(text: string, end = text.length): number {
 	const head = text.slice(0, end);
 	for (const match of head.matchAll(ASSIGNMENT_MIRROR)) {
 		const at = match.index ?? 0;
