@@ -469,7 +469,11 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntime, options: Pr
 		if (mode === "json") {
 			const header = session.sessionManager.getHeader();
 			if (header) {
-				writeRawStdout(`${JSON.stringify(header)}\n`);
+				if (vinciMaskEnabled()) {
+					writeJsonEvent(header);
+				} else {
+					writeRawStdout(`${JSON.stringify(header)}\n`);
+				}
 			}
 		}
 

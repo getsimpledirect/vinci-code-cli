@@ -59,7 +59,7 @@ const realWrite = process.stdout.write;
  * the events, still inside the prompt, with `ctx.listener`, `ctx.stdout()` (everything written so far)
  * and `ctx.rebind()` (the runtime's rebind callback); `final` is the run's last assistant message.
  */
-async function runJson(events, { masking = true, during, final } = {}) {
+async function runJson(events, { masking = true, during, final, header } = {}) {
 	const saved = process.env.VINCI_CODE;
 	if (masking) process.env.VINCI_CODE = "1";
 	else delete process.env.VINCI_CODE;
@@ -68,7 +68,7 @@ async function runJson(events, { masking = true, during, final } = {}) {
 	const session = {
 		state: { messages },
 		agent: { waitForIdle: async () => {} },
-		sessionManager: { getHeader: () => undefined },
+		sessionManager: { getHeader: () => header },
 		extensionRunner: undefined,
 		bindExtensions: async () => {},
 		subscribe(fn) {
@@ -3001,3 +3001,32 @@ for (const [issue, metadataOn, label] of [
 		assert.equal(out.events.find((event) => event.type === "message_end")?.message.stopReason, "toolUse", `${where}: message_end ends normally with toolUse`);
 	});
 }
+
+test("json #226: session header line passes through masking when masking is on", async () => {
+	const cwdSecret = inlineToken();
+	const parentSecret = `${"sk"}-ant-${"A1b2C3d4E5f6G7h8I9j0K1l2"}`;
+	const idSecret = `${"sk"}-proj-${"M3n4O5p6Q7r8S9t0U1v2W3x4"}`;
+	const header = {
+		type: "session",
+		version: 3,
+		frameFormat: "jsonl",
+		id: `sess-${idSecret}`,
+		timestamp: "2026-12-03T12:00:00.000Z",
+		cwd: `/tmp/worktree-${cwdSecret}/repo`,
+		parentSession: `/tmp/sessions/parent-${parentSecret}.jsonl`,
+	};
+
+	const maskedRun = await runJson([], { masking: true, header });
+	assert.equal(maskedRun.exitCode, 0);
+	assertNoSecretBytes(maskedRun.stdout, [cwdSecret, parentSecret, idSecret], "json #226: raw secrets absent from stdout");
+	const firstLine = maskedRun.events[0];
+	assert.equal(firstLine?.type, "session");
+	assert.equal(firstLine?.version, 3);
+	assert.equal(firstLine?.frameFormat, "jsonl");
+	assert.equal(firstLine?.timestamp, header.timestamp);
+	assert.deepEqual(firstLine, vinciMaskJson(header));
+
+	const unmaskedRun = await runJson([], { masking: false, header });
+	assert.equal(unmaskedRun.exitCode, 0);
+	assert.deepEqual(unmaskedRun.events[0], header);
+});
