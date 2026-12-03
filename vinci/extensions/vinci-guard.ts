@@ -91,7 +91,7 @@ export function isTrusted(cwd: string, cmd: string): boolean {
   const list = loadTrust()[cwd];
   return Array.isArray(list) && list.includes(cmd.trim());
 }
-export function addTrust(cwd: string, cmd: string): void {
+export function addTrust(cwd: string, cmd: string): boolean {
   try {
     const all = loadTrust();
     const list = all[cwd] ?? [];
@@ -100,8 +100,10 @@ export function addTrust(cwd: string, cmd: string): void {
     all[cwd] = list;
     mkdirSync(dirname(trustFile()), { recursive: true });
     writeFileSync(trustFile(), JSON.stringify(all, null, 2));
+    return true;
   } catch {
-    /* best-effort — a failed write just means we ask again next time */
+    /* best-effort — return false so the caller can warn the user (#235) */
+    return false;
   }
 }
 export function clearTrust(cwd: string): void {
@@ -126,7 +128,6 @@ async function confirmRisky(ctx: ExtensionContext, title: string, detail: string
   const choice = await ctx.ui.select(`${title}\n\n${detail}`, [NO, YES, ALWAYS], { vinciReviewContext: true });
   if (choice === ALWAYS) {
     pendingGrants.push(c);
-    ctx.ui.notify("Got it — I'll remember that exact command in this project if it passes the remaining checks (/allowed to undo).", "info");
     return true;
   }
   return choice === YES;
@@ -2354,9 +2355,25 @@ export default function (pi: ExtensionAPI) {
     // --- Shell commands: block catastrophic, confirm dangerous. ---
     if (event.toolName === "bash") {
       const pendingGrants: string[] = [];
-      // [vinci] #198: persist invocation-local grants only when the handler allows the call.
+      // [vinci] #198, #235: persist invocation-local grants only when the handler allows the call,
+      // and confirm only after writing succeeds (warn on failure).
       const commitPendingGrants = (): undefined => {
-        for (const command of pendingGrants) addTrust(ctx.cwd, command);
+        if (!pendingGrants.length) return undefined;
+        let savedAll = true;
+        for (const command of pendingGrants) {
+          if (!addTrust(ctx.cwd, command)) savedAll = false;
+        }
+        if (savedAll) {
+          ctx.ui.notify(
+            "Got it — I'll remember that exact command in this project (/allowed to undo).",
+            "info",
+          );
+        } else {
+          ctx.ui.notify(
+            "Couldn't save that always-allow grant — I'll ask again next time.",
+            "warning",
+          );
+        }
         return undefined;
       };
 
