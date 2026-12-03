@@ -8,6 +8,7 @@
 
 import { randomBytes } from "node:crypto";
 import { createWriteStream, type WriteStream } from "node:fs";
+import { unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { stripAnsi } from "../utils/ansi.ts";
@@ -59,18 +60,82 @@ export async function executeBashWithOperations(
 
 	let tempFilePath: string | undefined;
 	let tempFileStream: WriteStream | undefined;
+	let tempFileFailed = false;
 	let totalBytes = 0;
 
+	const unlinkTempFileBestEffort = async (filePath: string | undefined): Promise<void> => {
+		if (!filePath) return;
+		try {
+			await unlink(filePath);
+		} catch {
+			// Best-effort cleanup only.
+		}
+	};
+
 	const ensureTempFile = () => {
-		if (tempFilePath) {
+		if (tempFilePath || tempFileFailed) {
 			return;
 		}
 		const id = randomBytes(8).toString("hex");
-		tempFilePath = join(tmpdir(), `pi-bash-${id}.log`);
-		tempFileStream = createWriteStream(tempFilePath);
+		const candidatePath = join(tmpdir(), `pi-bash-${id}.log`);
+		const stream = createWriteStream(candidatePath);
+		tempFilePath = candidatePath;
+		tempFileStream = stream;
+		stream.on("error", () => {
+			tempFileFailed = true;
+			stream.destroy();
+			void unlinkTempFileBestEffort(candidatePath);
+		});
 		for (const chunk of outputChunks) {
-			tempFileStream.write(chunk);
+			if (tempFileFailed) break;
+			stream.write(chunk);
 		}
+	};
+
+	const finalizeTempFile = async (): Promise<string | undefined> => {
+		const stream = tempFileStream;
+		const filePath = tempFilePath;
+		tempFileStream = undefined;
+		tempFilePath = undefined;
+		if (!stream || !filePath) {
+			return undefined;
+		}
+		if (tempFileFailed || stream.destroyed) {
+			stream.destroy();
+			await unlinkTempFileBestEffort(filePath);
+			return undefined;
+		}
+		const flushed = await new Promise<boolean>((resolve) => {
+			let settled = false;
+			const settle = (ok: boolean) => {
+				if (settled) return;
+				settled = true;
+				stream.off("error", onFail);
+				stream.off("finish", onFinish);
+				stream.off("close", onClose);
+				resolve(ok);
+			};
+			const onFail = () => {
+				tempFileFailed = true;
+				settle(false);
+			};
+			const onFinish = () => settle(!tempFileFailed);
+			const onClose = () => settle(!tempFileFailed && stream.writableFinished);
+			stream.once("error", onFail);
+			stream.once("finish", onFinish);
+			stream.once("close", onClose);
+			if (stream.writableFinished) {
+				settle(!tempFileFailed);
+				return;
+			}
+			stream.end();
+		});
+		if (!flushed) {
+			stream.destroy();
+			await unlinkTempFileBestEffort(filePath);
+			return undefined;
+		}
+		return filePath;
 	};
 
 	const decoder = new TextDecoder();
@@ -86,7 +151,7 @@ export async function executeBashWithOperations(
 			ensureTempFile();
 		}
 
-		if (tempFileStream) {
+		if (tempFileStream && !tempFileFailed) {
 			tempFileStream.write(text);
 		}
 
@@ -104,52 +169,47 @@ export async function executeBashWithOperations(
 		}
 	};
 
+	const buildResult = async (exitCode: number | undefined, cancelled: boolean): Promise<BashResult> => {
+		const fullOutput = outputChunks.join("");
+		const truncationResult = truncateTail(fullOutput);
+		if (truncationResult.truncated) {
+			ensureTempFile();
+		}
+		const persistedFullOutputPath = await finalizeTempFile();
+		const truncatedOutput = truncationResult.truncated ? truncationResult.content : fullOutput;
+		const output =
+			truncationResult.truncated && !persistedFullOutputPath
+				? `${truncatedOutput}${truncatedOutput ? "\n" : ""}[Full output could not be saved to a temporary file.]`
+				: truncatedOutput;
+		return {
+			output,
+			exitCode,
+			cancelled,
+			truncated: truncationResult.truncated,
+			fullOutputPath: persistedFullOutputPath,
+		};
+	};
+
 	try {
 		const result = await operations.exec(command, cwd, {
 			onData,
 			signal: options?.signal,
 		});
 
-		const fullOutput = outputChunks.join("");
-		const truncationResult = truncateTail(fullOutput);
-		if (truncationResult.truncated) {
-			ensureTempFile();
-		}
-		if (tempFileStream) {
-			tempFileStream.end();
-		}
 		const cancelled = options?.signal?.aborted ?? false;
-
-		return {
-			output: truncationResult.truncated ? truncationResult.content : fullOutput,
-			exitCode: cancelled ? undefined : (result.exitCode ?? undefined),
-			cancelled,
-			truncated: truncationResult.truncated,
-			fullOutputPath: tempFilePath,
-		};
+		return await buildResult(cancelled ? undefined : (result.exitCode ?? undefined), cancelled);
 	} catch (err) {
 		// Check if it was an abort
 		if (options?.signal?.aborted) {
-			const fullOutput = outputChunks.join("");
-			const truncationResult = truncateTail(fullOutput);
-			if (truncationResult.truncated) {
-				ensureTempFile();
-			}
-			if (tempFileStream) {
-				tempFileStream.end();
-			}
-			return {
-				output: truncationResult.truncated ? truncationResult.content : fullOutput,
-				exitCode: undefined,
-				cancelled: true,
-				truncated: truncationResult.truncated,
-				fullOutputPath: tempFilePath,
-			};
+			return await buildResult(undefined, true);
 		}
 
-		if (tempFileStream) {
-			tempFileStream.end();
-		}
+		const stream = tempFileStream;
+		const filePath = tempFilePath;
+		tempFileStream = undefined;
+		tempFilePath = undefined;
+		stream?.destroy();
+		await unlinkTempFileBestEffort(filePath);
 
 		throw err;
 	}
