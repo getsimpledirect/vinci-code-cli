@@ -101,7 +101,7 @@ for (const [name, token] of [
   ["Hugging Face canonical 34", `hf_${"a".repeat(34)}`],
   ["Hugging Face longer 40", `hf_${"a".repeat(40)}`],
 ]) {
-  const masked = vinciMaskSecrets(`KEY=${token}`);
+  const masked = vinciMaskSecrets(`value=${token}`);
   assert.ok(!masked.includes(token), `${name}: FAIL-OPEN — key passed through unmasked`);
   console.log(`  \u2713 variation: ${name} masked`);
   pass++;
@@ -153,7 +153,7 @@ for (const [name, text] of [
     ["PyPI with URL-safe base64 chars", "pypi-" + "AgEIcHlwaS5vcmc" + "aB1_cD2-eF3_gH4-iJ5_kL6_mN7-oP8"],
     ["Google ya29. longer 60", "ya29." + "aB1cD2eF3gH4iJ5kL6mN7oP8qR9sT0uV5wX6yZ7aB1cD2eF3gH4iJ5kL6mN7o"],
   ]) {
-    const masked = vinciMaskSecrets(`KEY=${token}`);
+    const masked = vinciMaskSecrets(`value=${token}`);
     assert.ok(!masked.includes(token), `${name}: FAIL-OPEN — longer key passed through unmasked`);
     console.log(`  ✓ new shape variation: ${name} masked`);
     pass++;
@@ -164,10 +164,10 @@ for (const [name, text] of [
   for (const [name, text] of [
     ["pypi- prose word", "add the pypi-requirements extra to the test dependencies"],
     ["pypi- hyphenated prose", "the pypi-package-manager-tooling flag is long but it is prose"],
-    ["r8_ below minimum", `KEY=r8_${"aB1cD2eF3"}`],
+    ["r8_ below minimum", `value=r8_${"aB1cD2eF3"}`],
     ["r8_ bare prefix in prose", "the r8_ prefix identifies Replicate tokens"],
     ["ya29. bare prefix in prose", "the ya29. prefix identifies Google access tokens"],
-    ["tgp_v1_ below minimum", `KEY=tgp_v1_${"aB1cD2eF3"}`],
+    ["tgp_v1_ below minimum", `value=tgp_v1_${"aB1cD2eF3"}`],
     ["tgp_v1_ bare prefix in prose", "the tgp_v1_ prefix identifies Together tokens"],
   ]) {
     assert.equal(vinciMaskSecrets(text), text, `${name}: display masker mangled ordinary text`);
@@ -748,6 +748,88 @@ console.log(`\nmask-integration: ${pass}/${pass} checks passed (real vinciMaskSe
     {
       name: "exact secret reference list",
       input: 'SVC_SECRETS="GHOST_API_URL=GHOST_API_URL,GHOST_ADMIN_API_KEY=GHOST_ADMIN_API_KEY:latest"',
+      masked: false,
+    },
+    // #223 text-masker key parity with isSecretProperty (authorization, access, refresh, key)
+    {
+      name: "#223 quoted-JSON authorization",
+      input: '{"authorization": "authJsonSecretVal123"}',
+      masked: true,
+      leak: "authJsonSecretVal123",
+    },
+    {
+      name: "#223 assignment authorization",
+      input: "authorization=authAssignSecretVal123",
+      masked: true,
+      leak: "authAssignSecretVal123",
+    },
+    {
+      name: "#223 prefixed assignment authorization",
+      input: "HTTP_AUTHORIZATION=httpAuthSecretVal123",
+      masked: true,
+      leak: "httpAuthSecretVal123",
+    },
+    {
+      name: "#223 quoted-JSON access",
+      input: '{"access": "accessJsonSecretVal123"}',
+      masked: true,
+      leak: "accessJsonSecretVal123",
+    },
+    {
+      name: "#223 assignment access",
+      input: "access=accessAssignSecretVal123",
+      masked: true,
+      leak: "accessAssignSecretVal123",
+    },
+    {
+      name: "#223 quoted-JSON refresh",
+      input: '{"refresh": "refreshJsonSecretVal123"}',
+      masked: true,
+      leak: "refreshJsonSecretVal123",
+    },
+    {
+      name: "#223 assignment refresh",
+      input: "refresh=refreshAssignSecretVal123",
+      masked: true,
+      leak: "refreshAssignSecretVal123",
+    },
+    {
+      name: "#223 quoted-JSON key",
+      input: '{"key": "keyJsonSecretVal123"}',
+      masked: true,
+      leak: "keyJsonSecretVal123",
+    },
+    {
+      name: "#223 assignment key",
+      input: "key=keyAssignSecretVal123",
+      masked: true,
+      leak: "keyAssignSecretVal123",
+    },
+    {
+      name: "#223 Authorization Bearer header",
+      input: "Authorization: Bearer aB3xYz90QwErTyUiOpZ1234567890",
+      masked: true,
+      leak: "aB3xYz90QwErTyUiOpZ1234567890",
+    },
+    {
+      name: "#223 Authorization schemeless header",
+      input: "Authorization: rawHeaderSecretVal123",
+      masked: true,
+      leak: "rawHeaderSecretVal123",
+    },
+    { name: "#223 control compound sort_key", input: "sort_key=ascendingOrder", masked: false },
+    { name: "#223 control compound hotkey", input: 'hotkey="Ctrl+Shift+P"', masked: false },
+    { name: "#223 control compound monkey", input: "monkey=bananaValue", masked: false },
+    { name: "#223 control compound access_log", input: "access_log=/var/log/app.log", masked: false },
+    { name: "#223 control compound refresh_rate", input: "refresh_rate=60HzValue", masked: false },
+    { name: "#223 control bare-colon Key prose", input: "Key: press Enter to continue", masked: false },
+    { name: "#223 control bare-colon Access prose", input: "Access: granted after login", masked: false },
+    { name: "#223 control bare-colon Refresh prose", input: "Refresh: reload the current tab", masked: false },
+    { name: "#223 control object literal key", input: "{ key: item.identifier }", masked: false },
+    { name: "#223 control equality check", input: 'if (key === "expectedLiteral") return;', masked: false },
+    {
+      name: "#223 control prose phrase",
+      input: "Check authorization before allowing access or key refresh.",
       masked: false,
     },
   ];

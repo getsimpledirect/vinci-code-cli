@@ -25,7 +25,8 @@ const MAX_INTERPOLATION_LENGTH = 256;
 const MAX_INTERPOLATION_DEPTH = 16;
 
 const ASSIGNMENT_SECRET_KEY =
-	"(?:api[_-]?key|secret|token|password|passwd|pwd|access[_-]?key|private[_-]?key|client[_-]?secret|auth[_-]?token|credential|session[_-]?secret|encryption[_-]?key|webhook[_-]?secret)";
+	"(?:api[_-]?key|secret|token|password|passwd|pwd|authorization|access[_-]?key|private[_-]?key|client[_-]?secret|auth[_-]?token|credential|session[_-]?secret|encryption[_-]?key|webhook[_-]?secret)";
+const BARE_SECRET_KEY = "(?:access|refresh|key)";
 const PROPERTY_SECRET_KEY =
 	"(?:api[_-]?key|secret|token|password|passwd|pwd|authorization|access[_-]?key|private[_-]?key|client[_-]?secret|auth[_-]?token|credential|session[_-]?secret|encryption[_-]?key|webhook[_-]?secret)";
 const SECRET_PROPERTY = new RegExp(`(?:^|[_.-])${PROPERTY_SECRET_KEY}(?:$|[_.-])`, "i");
@@ -368,7 +369,7 @@ function scanAssignmentValue(source: string, start: number): AssignmentValue | n
 
 function replaceAssignments(text: string, render: SecretRenderer): string {
 	const assignment = new RegExp(
-		`([A-Za-z0-9_.\\-]{0,64}${ASSIGNMENT_SECRET_KEY}[A-Za-z0-9_.\\-]{0,64}["'\`]?\\s*[:=]\\s*)`,
+		`([A-Za-z0-9_.\\-]{0,64}${ASSIGNMENT_SECRET_KEY}[A-Za-z0-9_.\\-]{0,64}["'\`]?\\s*[:=]\\s*|(?:(?:"${BARE_SECRET_KEY}"|'${BARE_SECRET_KEY}'|\`${BARE_SECRET_KEY}\`)\\s*(?::|=(?![=>]))\\s*|(?<![A-Za-z0-9_-])${BARE_SECRET_KEY}\\s*=(?![=>])\\s*))`,
 		"gi",
 	);
 	let rebuilt = "";
@@ -390,7 +391,12 @@ function replaceAssignments(text: string, render: SecretRenderer): string {
 		if (!scanned || scanned.value.length < MIN_ASSIGNMENT_VALUE_LENGTH) continue;
 
 		rebuilt += text.slice(last, match.index);
+		const isUnquotedSchemePrefix =
+			scanned.openQuote === "" &&
+			/^(?:Bearer|Basic|Token)$/i.test(scanned.value) &&
+			/^\s+\S/.test(text.slice(scanned.end));
 		const preserved =
+			isUnquotedSchemePrefix ||
 			isPlaceholderValue(scanned.value) ||
 			isSecretReferenceList(scanned.value) ||
 			(scanned.openQuote === "" && isCodeReference(scanned.value));

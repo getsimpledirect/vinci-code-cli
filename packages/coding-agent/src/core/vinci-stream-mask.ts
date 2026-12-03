@@ -702,11 +702,11 @@ export function vinciOpenAngleLine(text: string, end = text.length): number {
 }
 
 /**
- * The mask's secret-name assignment (vinci-mask-secrets.ts, replaceAssignments: ASSIGNMENT_SECRET_KEY, then
- * `["'\`]?\s*[:=]\s*`), the same pattern: the value it reads starts where a match ends.
+ * The mask's secret-name assignment (vinci-mask-secrets.ts, replaceAssignments: ASSIGNMENT_SECRET_KEY and
+ * bare `access`/`refresh`/`key` forms), the same pattern: the value it reads starts where a match ends.
  */
 const ASSIGNMENT_MIRROR =
-	/[A-Za-z0-9_.-]{0,64}(?:api[_-]?key|secret|token|password|passwd|pwd|access[_-]?key|private[_-]?key|client[_-]?secret|auth[_-]?token|credential|session[_-]?secret|encryption[_-]?key|webhook[_-]?secret)[A-Za-z0-9_.-]{0,64}["'`]?\s*[:=]\s*/gi;
+	/(?:[A-Za-z0-9_.-]{0,64}(?:api[_-]?key|secret|token|password|passwd|pwd|authorization|access[_-]?key|private[_-]?key|client[_-]?secret|auth[_-]?token|credential|session[_-]?secret|encryption[_-]?key|webhook[_-]?secret)[A-Za-z0-9_.-]{0,64}["'`]?\s*[:=]\s*|(?:"(?:access|refresh|key)"|'(?:access|refresh|key)'|`(?:access|refresh|key)`)\s*(?::|=(?![=>]))\s*|(?<![A-Za-z0-9_-])(?:access|refresh|key)\s*=(?![=>])\s*)/gi;
 
 /** The mask's environment lookups whose value runs to a closing delimiter (scanDelimitedCodeReferenceEnd). */
 const DELIMITED_STARTS = [
