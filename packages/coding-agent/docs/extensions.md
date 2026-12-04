@@ -564,6 +564,8 @@ pi.on("agent_end", async (event, ctx) => {
 
 A terminal `agent_end` handler (`willRetry` false) usually runs before the run has finished streaming. To start another request from one, queue it: `pi.sendUserMessage(text, { deliverAs: "followUp" })`, or `session.prompt(text, { streamingBehavior: "followUp" })` from SDK code. A plain `prompt()` is refused there with "Agent is already processing" (by design). The queued follow-up runs once the current run ends, including after its retries are exhausted. When a held retry is settled while the session is idle (for example, cancelled by new input), the handler runs after streaming has ended: the queue option is then ignored and the request starts without waiting for a run to end. `sendUserMessage` does not wait for the request, so its errors are not thrown back to the handler.
 
+`agent_end_emergency_flush` is an opt-in synchronous variant fired only during `InteractiveMode.emergencyTerminalExit()` when a retryable run's terminal `agent_end` is still held in backoff. Handlers run with `hasUI: false` under a bounded `event.deadlineMs` budget and must perform only synchronous, zero-terminal-output persistence (e.g. `pi.appendEntry`); hard kills such as `SIGKILL` still record no held outcome.
+
 #### turn_start / turn_end
 
 Fired for each turn (one LLM response + tool calls).

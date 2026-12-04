@@ -750,6 +750,17 @@ export interface AgentEndEvent {
 	retryCancelled?: "new-input" | "compaction" | "extension-turn";
 }
 
+/** [vinci] Fired synchronously during an emergency dead-terminal exit when a retryable run's
+ *  terminal agent_end is still held in retry backoff (#179). Handlers must be synchronous,
+ *  must write no terminal output, and must respect deadlineMs. */
+export interface AgentEndEmergencyFlushEvent {
+	type: "agent_end_emergency_flush";
+	messages: AgentMessage[];
+	willRetry: false;
+	/** Epoch ms deadline for bounded synchronous work (e.g. git status timeouts). */
+	deadlineMs: number;
+}
+
 /** Fired at the start of each turn */
 export interface TurnStartEvent {
 	type: "turn_start";
@@ -1066,6 +1077,7 @@ export type ExtensionEvent =
 	| BeforeAgentStartEvent
 	| AgentStartEvent
 	| AgentEndEvent
+	| AgentEndEmergencyFlushEvent
 	| TurnStartEvent
 	| TurnEndEvent
 	| MessageStartEvent
@@ -1234,6 +1246,10 @@ export interface ExtensionAPI {
 	on(event: "before_agent_start", handler: ExtensionHandler<BeforeAgentStartEvent, BeforeAgentStartEventResult>): void;
 	on(event: "agent_start", handler: ExtensionHandler<AgentStartEvent>): void;
 	on(event: "agent_end", handler: ExtensionHandler<AgentEndEvent>): void;
+	on(
+		event: "agent_end_emergency_flush",
+		handler: (event: AgentEndEmergencyFlushEvent, ctx: ExtensionContext) => void,
+	): void;
 	on(event: "turn_start", handler: ExtensionHandler<TurnStartEvent>): void;
 	on(event: "turn_end", handler: ExtensionHandler<TurnEndEvent>): void;
 	on(event: "message_start", handler: ExtensionHandler<MessageStartEvent>): void;

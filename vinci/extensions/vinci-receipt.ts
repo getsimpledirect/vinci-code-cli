@@ -8,7 +8,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, statSync } from "node:fs";
 import { basename, isAbsolute, resolve, sep } from "node:path";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
+import type { AgentEndEvent, ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
 import type { Component } from "@earendil-works/pi-tui";
 import { truncateToWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import {
@@ -279,19 +279,26 @@ function restoreSessionBaseline(ctx: ExtensionContext): GitTreeSnapshot | undefi
   return undefined;
 }
 
-function gitTreeSnapshot(cwd: string): GitTreeSnapshot | undefined {
+function gitTreeSnapshot(cwd: string, deadlineMs?: number): GitTreeSnapshot | undefined {
+  const remaining = () => (deadlineMs === undefined ? undefined : Math.max(0, deadlineMs - Date.now()));
   try {
+    const revParseTimeout = remaining();
+    if (revParseTimeout === 0) return undefined;
     const root = execFileSync("git", ["rev-parse", "--show-toplevel"], {
       cwd,
       encoding: "utf8",
       stdio: ["ignore", "pipe", "ignore"],
       maxBuffer: 32 * 1024 * 1024, // 32 MiB for large repos
+      ...(revParseTimeout !== undefined ? { timeout: revParseTimeout } : {}),
     }).trim();
+    const statusTimeout = remaining();
+    if (statusTimeout === 0) return undefined;
     const records = execFileSync("git", ["status", "--porcelain=v1", "-z", "--untracked-files=all"], {
       cwd: root,
       encoding: "utf8",
       stdio: ["ignore", "pipe", "ignore"],
       maxBuffer: 32 * 1024 * 1024, // 32 MiB for large repos
+      ...(statusTimeout !== undefined ? { timeout: statusTimeout } : {}),
     }).split("\0");
     const files = new Map<string, string>();
     for (let index = 0; index < records.length; index++) {
@@ -356,10 +363,11 @@ function changedFiles(
   messages: readonly AgentMessage[],
   cwd: string,
   baseline?: Readonly<GitTreeSnapshot>,
+  deadlineMs?: number,
 ): string[] {
   const toolPaths = toolChangedPaths(messages, cwd);
   const toolPathsSet = new Set(toolPaths);
-  const current = gitTreeSnapshot(cwd);
+  const current = gitTreeSnapshot(cwd, deadlineMs);
   if (!current) {
     // No git available: keep the tool-call list but drop files that no longer exist on disk (fixes the
     // reported bug — a created-then-deleted file no longer appears). Bash-driven changes can't be
@@ -573,7 +581,11 @@ export default function (pi: ExtensionAPI) {
     setVinciTaskOutcome(undefined);
   });
 
-  pi.on("agent_end", async (event, ctx) => {
+  function recordAgentEnd(
+    event: Pick<AgentEndEvent, "messages" | "willRetry" | "heldRunMessages" | "exhaustedRetryTries" | "retryCancelled">,
+    ctx: ExtensionContext,
+    deadlineMs?: number,
+  ): void {
     // A retryable provider error with auto-retries left is not terminal: the session resumes
     // the same turn after backoff. Recording the outcome (and the "Stopped — needs you" receipt)
     // from the errored assistant message here would pre-empt the retry's own normal outcome, so
@@ -597,7 +609,7 @@ export default function (pi: ExtensionAPI) {
       taskId: ctx.sessionManager.getSessionId(),
       messages: runMessages,
       usageMessages: messages,
-      changedFiles: changedFiles(runMessages, ctx.cwd, treeBaseline),
+      changedFiles: changedFiles(runMessages, ctx.cwd, treeBaseline, deadlineMs),
       verification: getVinciVerificationState(),
       activeDurationMs: priorActiveDurationMs,
       priorOperations,
@@ -617,7 +629,7 @@ export default function (pi: ExtensionAPI) {
       // committed is git-clean by the final turn, but "without project changes" is still false.
       // The session branch also survives a resume, so tool-made edits from a prior process keep
       // vetoing even after the baseline re-captures (review finding on #203).
-      const sessionChanged = changedFiles(messages, ctx.cwd, sessionTreeBaseline);
+      const sessionChanged = changedFiles(messages, ctx.cwd, sessionTreeBaseline, deadlineMs);
       if (sessionChanged.length > 0) {
         sessionDeltaCorrected = true;
         // [#199] The corrected outcome distinguishes held work from merely-unverified work: a
@@ -696,6 +708,14 @@ export default function (pi: ExtensionAPI) {
     if (!ctx.hasUI || !showReceipt(outcome)) return;
     const remoteVerdict = getLatestRemoteVerdict();
     ctx.ui.setWidget("vinci-receipt", receiptWidget(outcome, remoteVerdict), { placement: "aboveEditor" });
+  }
+
+  pi.on("agent_end", async (event, ctx) => {
+    recordAgentEnd(event, ctx);
+  });
+
+  pi.on("agent_end_emergency_flush", (event, ctx) => {
+    recordAgentEnd(event, ctx, event.deadlineMs);
   });
 
   pi.registerCommand("usage", {
