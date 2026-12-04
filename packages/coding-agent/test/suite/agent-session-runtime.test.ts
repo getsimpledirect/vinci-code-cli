@@ -1,8 +1,12 @@
 import * as fs from "node:fs";
 import {
+	chmodSync,
+	closeSync,
 	existsSync,
+	constants as fsConstants,
 	linkSync,
 	mkdirSync,
+	openSync,
 	readdirSync,
 	readFileSync,
 	realpathSync,
@@ -13,7 +17,7 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, join, parse } from "node:path";
+import { basename, dirname, join, parse } from "node:path";
 import { fauxAssistantMessage, registerFauxProvider } from "@earendil-works/pi-ai/compat";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
@@ -825,19 +829,29 @@ describe("session import preservation", () => {
 			},
 		});
 		const source = incoming("incoming.jsonl", join(root, "missing-cwd"));
-		const actualOpen = fs.openSync;
-		const destinationOpens: string[] = [];
-		vi.spyOn(fs, "openSync").mockImplementation((path, flags, mode) => {
-			if (typeof path === "string" && path.startsWith(sessionDir) && flags === "wx") destinationOpens.push(path);
-			return actualOpen(path, flags, mode);
+		const actualMkdtemp = fs.mkdtempSync;
+		const actualLink = fs.linkSync;
+		const stagingDirs: string[] = [];
+		const publishedDestinations: string[] = [];
+		vi.spyOn(fs, "mkdtempSync").mockImplementation((prefix, options) => {
+			const created = actualMkdtemp(prefix, options as never);
+			if (typeof prefix === "string" && prefix.startsWith(join(sessionDir, ".vinci-import-")))
+				stagingDirs.push(created);
+			return created;
+		});
+		vi.spyOn(fs, "linkSync").mockImplementation((existingPath, newPath) => {
+			actualLink(existingPath, newPath);
+			if (typeof newPath === "string" && newPath.startsWith(sessionDir)) publishedDestinations.push(newPath);
 		});
 		await expect(runtime.importFromJsonl(source)).rejects.toBeInstanceOf(MissingSessionCwdError);
 		expect(hookTargets, "session_before_switch ran before cwd validation").toEqual([]);
-		expect(destinationOpens, "a destination copy was created before cwd validation").toEqual([]);
-		// Positive control: the same spies observe the hook and the exclusive create on a valid import.
+		expect(stagingDirs, "a staging dir was created before cwd validation").toEqual([]);
+		expect(publishedDestinations, "a destination copy was published before cwd validation").toEqual([]);
+		// Positive control: the same spies observe the hook and atomic publish on a valid import.
 		await runtime.importFromJsonl(source, root);
 		expect(hookTargets).toHaveLength(1);
-		expect(destinationOpens).toEqual([hookTargets[0]]);
+		expect(stagingDirs).toHaveLength(1);
+		expect(publishedDestinations).toEqual([hookTargets[0]]);
 		expect(runtime.session.sessionFile).toBe(hookTargets[0]);
 	});
 
@@ -903,20 +917,21 @@ describe("session import preservation", () => {
 		const { runtime, incoming, sessionDir } = await fixture();
 		const source = incoming();
 		const session = runtime.session;
-		const actualOpen = fs.openSync;
+		const actualLink = fs.linkSync;
 		const collisions: string[] = [];
-		vi.spyOn(fs, "openSync").mockImplementation((path, flags, mode) => {
-			if (typeof path === "string" && path.startsWith(sessionDir) && flags === "wx") {
-				collisions.push(path);
-				writeFileSync(path, "foreign evidence\n");
+		vi.spyOn(fs, "linkSync").mockImplementation((existingPath, newPath) => {
+			if (typeof newPath === "string" && newPath.startsWith(sessionDir)) {
+				collisions.push(newPath);
+				writeFileSync(newPath, "foreign evidence\n");
 				throw Object.assign(new Error("collision"), { code: "EEXIST" });
 			}
-			return actualOpen(path, flags, mode);
+			return actualLink(existingPath, newPath);
 		});
 		await expect(runtime.importFromJsonl(source)).rejects.toThrow(/collision|noncolliding/i);
 		expect(collisions).toHaveLength(16);
 		expect(runtime.session === session).toBe(true);
 		for (const path of collisions) expect(readFileSync(path, "utf8")).toBe("foreign evidence\n");
+		expect(readdirSync(sessionDir).filter((entry) => entry.startsWith(".vinci-import-"))).toEqual([]);
 	});
 
 	it("copies all bytes even when a write is short", async () => {
@@ -1004,27 +1019,54 @@ describe("session import preservation", () => {
 		expect(fs.lstatSync(source).isSymbolicLink()).toBe(true);
 	});
 
-	it("refuses a foreign path replacing the copy before resume without initializing it", async () => {
+	it("retries around a foreign file replacing the copy target without initializing it", async () => {
 		let target = "";
+		let injected = false;
 		const { runtime, incoming } = await fixture({
 			extension: (pi) =>
 				pi.on("session_before_switch", (event) => {
-					target = event.targetSessionFile!;
+					if (!target) target = event.targetSessionFile!;
 				}),
 		});
 		const source = incoming();
-		const session = runtime.session;
 		const actualWrite = fs.writeSync;
 		vi.spyOn(fs, "writeSync").mockImplementation((fd, buffer, offset, length) => {
-			if (typeof buffer === "string") throw new Error("expected a byte copy");
+			if (typeof buffer === "string") return actualWrite(fd, buffer, offset as never, length as never);
 			const written = actualWrite(fd, buffer, offset, length);
-			renameSync(target, `${target}.retained`);
-			writeFileSync(target, "");
+			if (!injected && target) {
+				injected = true;
+				writeFileSync(target, "");
+			}
 			return written;
 		});
-		await expect(runtime.importFromJsonl(source)).rejects.toThrow(/changed/i);
-		expect(runtime.session === session).toBe(true);
+		await runtime.importFromJsonl(source);
+		expect(runtime.session.sessionFile).not.toBe(target);
 		expect(readFileSync(target, "utf8")).toBe("");
+		expect(readFileSync(runtime.session.sessionFile!, "utf8").startsWith(readFileSync(source, "utf8"))).toBe(true);
+	});
+
+	it("closes C2 check-to-open race for same-file resume when destination is swapped after open", async () => {
+		const f = await fixture();
+		f.failReplacement(new Error("stop before createRuntime append"));
+		const emptySource = join(dirname(f.runtime.session.sessionFile!), "empty-samefile.jsonl");
+		writeFileSync(emptySource, "");
+		const actualOpen = fs.openSync;
+		let swapped = false;
+		vi.spyOn(fs, "openSync").mockImplementation((path, flags, mode) => {
+			const fd = actualOpen(path, flags, mode);
+			if (path === emptySource && !swapped && typeof flags === "number" && (flags & fsConstants.O_NOFOLLOW) !== 0) {
+				swapped = true;
+				renameSync(emptySource, `${emptySource}.retained`);
+				writeFileSync(emptySource, "");
+			}
+			return fd;
+		});
+		await expect(f.runtime.importFromJsonl(emptySource)).rejects.toThrow("stop before createRuntime append");
+		expect(swapped).toBe(true);
+		// Original verified inode (.retained) got the initialized header; the swapped foreign file stayed untouched.
+		expect(readFileSync(emptySource, "utf8")).toBe("");
+		const retainedHeader = JSON.parse(readFileSync(`${emptySource}.retained`, "utf8").split("\n")[0]);
+		expect(retainedHeader.type).toBe("session");
 	});
 
 	it("stops a zero-progress write and cleans the owned destination", async () => {
@@ -1047,25 +1089,32 @@ describe("session import preservation", () => {
 		expect(readdirSync(sessionDir).sort()).toEqual(before);
 	});
 
-	it("does not unlink a foreign replacement when its own copy fails", async () => {
+	it("never unlinks the destination path on pre-publish copy failures (C3 eliminated)", async () => {
 		let target = "";
-		const { runtime, incoming } = await fixture({
+		const { runtime, incoming, sessionDir } = await fixture({
 			extension: (pi) =>
 				pi.on("session_before_switch", (event) => {
 					target = event.targetSessionFile!;
 				}),
 		});
+		const actualUnlink = fs.unlinkSync;
+		const unlinkedPaths: string[] = [];
+		vi.spyOn(fs, "unlinkSync").mockImplementation((path) => {
+			if (typeof path === "string") unlinkedPaths.push(path);
+			actualUnlink(path);
+		});
 		vi.spyOn(fs, "writeSync").mockImplementation(() => {
-			unlinkSync(target);
 			writeFileSync(target, "foreign replacement\n");
 			throw new Error("synthetic interrupted copy");
 		});
 		await expect(runtime.importFromJsonl(incoming())).rejects.toThrow("synthetic interrupted copy");
+		expect(unlinkedPaths).not.toContain(target);
 		expect(existsSync(target)).toBe(true);
 		expect(readFileSync(target, "utf8")).toBe("foreign replacement\n");
+		expect(readdirSync(sessionDir).filter((entry) => entry.startsWith(".vinci-import-"))).toEqual([]);
 	});
 
-	it("reports an owned copy retained after cleanup fails", async () => {
+	it("reports an owned staging copy retained after cleanup fails", async () => {
 		const { runtime, incoming, sessionDir } = await fixture();
 		const source = incoming();
 		const destination = join(sessionDir, basename(source));
@@ -1074,11 +1123,61 @@ describe("session import preservation", () => {
 		});
 		const actualUnlink = fs.unlinkSync;
 		vi.spyOn(fs, "unlinkSync").mockImplementation((path) => {
-			if (path === destination) throw new Error("synthetic cleanup failure");
+			if (typeof path === "string" && path.includes(".vinci-import-")) {
+				throw new Error("synthetic cleanup failure");
+			}
 			actualUnlink(path);
 		});
-		await expect(runtime.importFromJsonl(source)).rejects.toThrow(destination);
-		expect(existsSync(destination)).toBe(true);
+		await expect(runtime.importFromJsonl(source)).rejects.toThrow(/\.vinci-import-/);
+		expect(existsSync(destination)).toBe(false);
+	});
+
+	it("resumes a read-only same-file session via O_RDONLY fallback and supports SessionManager.openFromFd directly", async () => {
+		const f = await fixture();
+		const sessionDir = f.runtime.session.sessionManager.getSessionDir();
+		const roPath = join(sessionDir, "readonly-session.jsonl");
+		writeFileSync(roPath, readFileSync(f.incoming()));
+		const openFromFdSpy = vi.spyOn(SessionManager, "openFromFd");
+		// Stop before createRuntime appends model_change/thinking_level_change so we test read-only opening cleanly.
+		f.failReplacement(new Error("stop before writable persist"));
+		chmodSync(roPath, 0o444);
+		try {
+			await expect(f.runtime.importFromJsonl(roPath)).rejects.toThrow("stop before writable persist");
+			expect(openFromFdSpy).toHaveBeenCalledTimes(1);
+			expect(openFromFdSpy.mock.results[0]?.value?.getSessionId()).toBe("imported");
+		} finally {
+			chmodSync(roPath, 0o644);
+		}
+
+		// Direct SessionManager.openFromFd coverage: valid, empty writable init, non-empty invalid refusal
+		const validFd = openSync(roPath, "r");
+		try {
+			const smValid = SessionManager.openFromFd(validFd, roPath, sessionDir, f.root);
+			expect(smValid.getSessionId()).toBe("imported");
+		} finally {
+			closeSync(validFd);
+		}
+
+		const emptyPath = join(sessionDir, "direct-empty.jsonl");
+		writeFileSync(emptyPath, "");
+		const emptyFd = openSync(emptyPath, "r+");
+		try {
+			const smEmpty = SessionManager.openFromFd(emptyFd, emptyPath, sessionDir, f.root);
+			expect(smEmpty.getHeader()?.type).toBe("session");
+		} finally {
+			closeSync(emptyFd);
+		}
+		expect(JSON.parse(readFileSync(emptyPath, "utf8").split("\n")[0]).type).toBe("session");
+
+		const badPath = join(sessionDir, "direct-bad.jsonl");
+		writeFileSync(badPath, "not-json\n");
+		const badFd = openSync(badPath, "r");
+		try {
+			expect(() => SessionManager.openFromFd(badFd, badPath, sessionDir, f.root)).toThrow(/not a valid pi session/i);
+		} finally {
+			closeSync(badFd);
+		}
+		expect(readFileSync(badPath, "utf8")).toBe("not-json\n");
 	});
 
 	it.each(["factory", "teardown", "rebind"])(

@@ -6,12 +6,14 @@ import {
 	closeSync,
 	createReadStream,
 	existsSync,
+	fstatSync,
 	mkdirSync,
 	openSync,
 	readdirSync,
 	readSync,
 	statSync,
 	writeFileSync,
+	writeSync,
 } from "fs";
 import { readdir, stat } from "fs/promises";
 import { join, resolve } from "path";
@@ -820,70 +822,94 @@ function parseSessionEntryLine(
 	}
 }
 
+export interface SessionFileFdLoadResult extends SessionFileLoadResult {
+	fileSize: number;
+}
+
+function writeAllToFd(fd: number, data: Buffer): void {
+	let offset = 0;
+	while (offset < data.length) {
+		const written = writeSync(fd, data, offset, data.length - offset);
+		if (written === 0) {
+			throw new Error("Session write made no progress");
+		}
+		offset += written;
+	}
+}
+
+// [vinci] Read and validate session entries from an already-open descriptor at position 0 (#132).
+export function loadSessionFromFd(fd: number): SessionFileFdLoadResult {
+	const fileSize = fstatSync(fd).size;
+	const entries: FileEntry[] = [];
+	const entryLineNumbers: number[] = [];
+	const parsingErrors: SessionParsingError[] = [];
+	const context = createSessionEntryParseContext();
+	let endsWithNewline = false;
+	const decoder = new StringDecoder("utf8");
+	const buffer = Buffer.allocUnsafe(SESSION_READ_BUFFER_SIZE);
+	let pending = "";
+	let lineNumber = 1;
+	let position = 0;
+
+	while (true) {
+		const bytesRead = readSync(fd, buffer, 0, buffer.length, position);
+		if (bytesRead === 0) break;
+		position += bytesRead;
+
+		const decoded = decoder.write(buffer.subarray(0, bytesRead));
+		if (decoded.length > 0) endsWithNewline = decoded.endsWith("\n");
+		pending += decoded;
+		let lineStart = 0;
+		let newlineIndex = pending.indexOf("\n", lineStart);
+		while (newlineIndex !== -1) {
+			const result = parseSessionEntryLine(pending.slice(lineStart, newlineIndex), lineNumber, context, true);
+			if (result.entry) {
+				entries.push(result.entry);
+				entryLineNumbers.push(lineNumber);
+			}
+			if (result.error) parsingErrors.push(result.error);
+			lineStart = newlineIndex + 1;
+			lineNumber++;
+			newlineIndex = pending.indexOf("\n", lineStart);
+		}
+		pending = pending.slice(lineStart);
+	}
+
+	const decodedEnd = decoder.end();
+	if (decodedEnd.length > 0) endsWithNewline = decodedEnd.endsWith("\n");
+	pending += decodedEnd;
+	const finalResult = parseSessionEntryLine(pending, lineNumber, context, false);
+	if (finalResult.entry) {
+		entries.push(finalResult.entry);
+		entryLineNumbers.push(lineNumber);
+	}
+	if (finalResult.error) parsingErrors.push(finalResult.error);
+
+	// Validate session header
+	if (entries.length === 0) {
+		return { entries, entryLineNumbers, parsingErrors, endsWithNewline, fileSize };
+	}
+	const header = entries[0];
+	if (header.type !== "session" || typeof (header as { id?: unknown }).id !== "string") {
+		return { entries: [], entryLineNumbers: [], parsingErrors, endsWithNewline, fileSize };
+	}
+
+	return { entries, entryLineNumbers, parsingErrors, endsWithNewline, fileSize };
+}
+
 export function loadSessionFile(filePath: string): SessionFileLoadResult {
 	const resolvedFilePath = normalizePath(filePath);
 	if (!existsSync(resolvedFilePath)) {
 		return { entries: [], entryLineNumbers: [], parsingErrors: [], endsWithNewline: false };
 	}
 
-	const entries: FileEntry[] = [];
-	const entryLineNumbers: number[] = [];
-	const parsingErrors: SessionParsingError[] = [];
-	const context = createSessionEntryParseContext();
 	const fd = openSync(resolvedFilePath, "r");
-	let endsWithNewline = false;
 	try {
-		const decoder = new StringDecoder("utf8");
-		const buffer = Buffer.allocUnsafe(SESSION_READ_BUFFER_SIZE);
-		let pending = "";
-		let lineNumber = 1;
-
-		while (true) {
-			const bytesRead = readSync(fd, buffer, 0, buffer.length, null);
-			if (bytesRead === 0) break;
-
-			const decoded = decoder.write(buffer.subarray(0, bytesRead));
-			if (decoded.length > 0) endsWithNewline = decoded.endsWith("\n");
-			pending += decoded;
-			let lineStart = 0;
-			let newlineIndex = pending.indexOf("\n", lineStart);
-			while (newlineIndex !== -1) {
-				const result = parseSessionEntryLine(pending.slice(lineStart, newlineIndex), lineNumber, context, true);
-				if (result.entry) {
-					entries.push(result.entry);
-					entryLineNumbers.push(lineNumber);
-				}
-				if (result.error) parsingErrors.push(result.error);
-				lineStart = newlineIndex + 1;
-				lineNumber++;
-				newlineIndex = pending.indexOf("\n", lineStart);
-			}
-			pending = pending.slice(lineStart);
-		}
-
-		const decodedEnd = decoder.end();
-		if (decodedEnd.length > 0) endsWithNewline = decodedEnd.endsWith("\n");
-		pending += decodedEnd;
-		const finalResult = parseSessionEntryLine(pending, lineNumber, context, false);
-		if (finalResult.entry) {
-			entries.push(finalResult.entry);
-			entryLineNumbers.push(lineNumber);
-		}
-		if (finalResult.error) parsingErrors.push(finalResult.error);
+		const { entries, entryLineNumbers, parsingErrors, endsWithNewline } = loadSessionFromFd(fd);
+		return { entries, entryLineNumbers, parsingErrors, endsWithNewline };
 	} finally {
 		closeSync(fd);
 	}
-
-	// Validate session header
-	if (entries.length === 0) {
-		return { entries, entryLineNumbers, parsingErrors, endsWithNewline };
-	}
-	const header = entries[0];
-	if (header.type !== "session" || typeof (header as { id?: unknown }).id !== "string") {
-		return { entries: [], entryLineNumbers: [], parsingErrors, endsWithNewline };
-	}
-
-	return { entries, entryLineNumbers, parsingErrors, endsWithNewline };
 }
 
 /** Exported for testing and backward compatibility. */
@@ -1167,6 +1193,7 @@ export class SessionManager {
 		sessionFile: string | undefined,
 		persist: boolean,
 		newSessionOptions?: NewSessionOptions,
+		preloadedFd?: { fd: number; loadResult: SessionFileFdLoadResult },
 	) {
 		this.cwd = resolvePath(cwd);
 		this.sessionDir = normalizePath(sessionDir);
@@ -1176,10 +1203,58 @@ export class SessionManager {
 		}
 
 		if (sessionFile) {
-			this.setSessionFile(sessionFile);
+			if (preloadedFd) {
+				this._initSessionFromFd(sessionFile, preloadedFd.fd, preloadedFd.loadResult);
+			} else {
+				this.setSessionFile(sessionFile);
+			}
 		} else {
 			this.newSession(newSessionOptions);
 		}
+	}
+
+	private _loadEntriesIntoState(loadResult: SessionFileLoadResult): void {
+		const header = this.fileEntries.find((e) => e.type === "session") as SessionHeader | undefined;
+		this.sessionId = header?.id ?? createSessionId();
+
+		migrateToCurrentVersion(this.fileEntries);
+		this.recordLineNumbersById.clear();
+		for (let index = 0; index < this.fileEntries.length; index++) {
+			const entry = this.fileEntries[index];
+			if (entry.type !== "session") {
+				this.recordLineNumbersById.set(entry.id, loadResult.entryLineNumbers[index]);
+			}
+		}
+		this.latestCorruptRecordLine = loadResult.parsingErrors.at(-1)?.lineNumber;
+		this.nextRecordLineNumber = Math.max(
+			0,
+			...loadResult.entryLineNumbers,
+			...loadResult.parsingErrors.map((error) => error.lineNumber),
+		);
+
+		this._buildIndex();
+		this.flushed = true;
+	}
+
+	private _initSessionFromFd(sessionFile: string, fd: number, loadResult: SessionFileFdLoadResult): void {
+		this.sessionFile = resolvePath(sessionFile);
+		this.fileEntries = loadResult.entries;
+		this.parsingErrors = loadResult.parsingErrors;
+		this.needsRecordSeparator = !loadResult.endsWithNewline && loadResult.fileSize > 0;
+
+		if (this.fileEntries.length === 0) {
+			const explicitPath = this.sessionFile;
+			if (loadResult.fileSize > 0) {
+				throw new Error(`Session file is not a valid pi session: ${explicitPath}`);
+			}
+			this.newSession();
+			this.sessionFile = explicitPath;
+			writeAllToFd(fd, Buffer.from(serializeFileEntry(this.fileEntries[0]), "utf8"));
+			this.flushed = true;
+			return;
+		}
+
+		this._loadEntriesIntoState(loadResult);
 	}
 
 	/** Switch to a different session file (used for resume and branching) */
@@ -1205,26 +1280,7 @@ export class SessionManager {
 				return;
 			}
 
-			const header = this.fileEntries.find((e) => e.type === "session") as SessionHeader | undefined;
-			this.sessionId = header?.id ?? createSessionId();
-
-			migrateToCurrentVersion(this.fileEntries);
-			this.recordLineNumbersById.clear();
-			for (let index = 0; index < this.fileEntries.length; index++) {
-				const entry = this.fileEntries[index];
-				if (entry.type !== "session") {
-					this.recordLineNumbersById.set(entry.id, loadResult.entryLineNumbers[index]);
-				}
-			}
-			this.latestCorruptRecordLine = loadResult.parsingErrors.at(-1)?.lineNumber;
-			this.nextRecordLineNumber = Math.max(
-				0,
-				...loadResult.entryLineNumbers,
-				...loadResult.parsingErrors.map((error) => error.lineNumber),
-			);
-
-			this._buildIndex();
-			this.flushed = true;
+			this._loadEntriesIntoState(loadResult);
 		} else {
 			const explicitPath = this.sessionFile;
 			this.newSession();
@@ -1917,6 +1973,19 @@ export class SessionManager {
 		// If no sessionDir provided, derive from file's parent directory
 		const dir = sessionDir ? normalizePath(sessionDir) : resolve(resolvedPath, "..");
 		return new SessionManager(cwd, dir, resolvedPath, true);
+	}
+
+	/**
+	 * [vinci] Open a specific session from an already-validated file descriptor without reopening by pathname (#132).
+	 * Does not close `fd`. Empty files require `fd` to be writable.
+	 */
+	static openFromFd(fd: number, path: string, sessionDir?: string, cwdOverride?: string): SessionManager {
+		const resolvedPath = resolvePath(path);
+		const loadResult = loadSessionFromFd(fd);
+		const header = loadResult.entries.find((e) => e.type === "session") as SessionHeader | undefined;
+		const cwd = cwdOverride ?? header?.cwd ?? process.cwd();
+		const dir = sessionDir ? normalizePath(sessionDir) : resolve(resolvedPath, "..");
+		return new SessionManager(cwd, dir, resolvedPath, true, undefined, { fd, loadResult });
 	}
 
 	/**

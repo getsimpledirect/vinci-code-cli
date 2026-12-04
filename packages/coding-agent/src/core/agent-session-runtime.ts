@@ -3,13 +3,16 @@ import {
 	type BigIntStats,
 	closeSync,
 	existsSync,
+	constants as fsConstants,
 	fstatSync,
+	linkSync,
 	lstatSync,
 	mkdirSync,
+	mkdtempSync,
 	openSync,
 	readSync,
 	realpathSync,
-	statSync,
+	rmdirSync,
 	unlinkSync,
 	writeSync,
 } from "node:fs";
@@ -26,7 +29,7 @@ import type {
 import { emitSessionShutdownEvent } from "./extensions/runner.ts";
 import type { CreateAgentSessionResult } from "./sdk.ts";
 import { assertSessionCwdExists } from "./session-cwd.ts";
-import { loadSessionFile, SessionManager } from "./session-manager.ts";
+import { loadSessionFromFd, SessionManager } from "./session-manager.ts";
 
 /**
  * Result returned by runtime creation.
@@ -68,24 +71,39 @@ export class SessionImportFileNotFoundError extends Error {
 }
 
 function validateImportedSession(filePath: string, cwdOverride: string | undefined, fallbackCwd: string): BigIntStats {
-	const identity = statSync(filePath, { bigint: true });
-	if (!identity.isFile()) throw new Error(`Session import requires a regular file: ${filePath}`);
-	// Opening a SessionManager can initialize an empty file. Preflight must only read the source.
-	const { entries } = loadSessionFile(filePath);
-	if (entries.length === 0 && identity.size > 0n) {
-		throw new Error(`Session file is not a valid pi session: ${filePath}`);
+	let fd: number;
+	try {
+		fd = openSync(filePath, "r");
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+			throw new SessionImportFileNotFoundError(filePath);
+		}
+		throw error;
 	}
-	const header = entries.find((entry) => entry.type === "session");
-	const cwd = resolvePath(cwdOverride ?? header?.cwd ?? process.cwd());
-	assertSessionCwdExists({ getCwd: () => cwd, getSessionFile: () => filePath }, fallbackCwd);
-	return identity;
+	try {
+		const identity = fstatSync(fd, { bigint: true });
+		if (!identity.isFile()) throw new Error(`Session import requires a regular file: ${filePath}`);
+		// Opening a SessionManager can initialize an empty file. Preflight must only read the source.
+		const { entries } = loadSessionFromFd(fd);
+		if (entries.length === 0 && identity.size > 0n) {
+			throw new Error(`Session file is not a valid pi session: ${filePath}`);
+		}
+		const header = entries.find((entry) => entry.type === "session");
+		const cwd = resolvePath(cwdOverride ?? header?.cwd ?? process.cwd());
+		assertSessionCwdExists({ getCwd: () => cwd, getSessionFile: () => filePath }, fallbackCwd);
+		return identity;
+	} finally {
+		closeSync(fd);
+	}
 }
 
 function copyImportedSession(source: string, destinationFd: number): void {
 	const sourceFd = openSync(source, "r");
 	try {
 		// Do not chase an indefinitely growing live transcript. Revalidate the resulting copy below.
-		let remaining = fstatSync(sourceFd).size;
+		const sourceStat = fstatSync(sourceFd);
+		if (!sourceStat.isFile()) throw new Error(`Session import requires a regular file: ${source}`);
+		let remaining = sourceStat.size;
 		const buffer = Buffer.allocUnsafe(64 * 1024);
 		while (remaining > 0) {
 			const read = readSync(sourceFd, buffer, 0, Math.min(buffer.length, remaining), null);
@@ -101,6 +119,56 @@ function copyImportedSession(source: string, destinationFd: number): void {
 	} finally {
 		closeSync(sourceFd);
 	}
+}
+
+// [vinci] Bind same-file resume to the verified inode via O_NOFOLLOW + fstat before reading (#132).
+function openSameFileForResume(destinationPath: string, expectedIdentity: BigIntStats): number {
+	const noFollow = fsConstants.O_NOFOLLOW ?? 0;
+	if (noFollow === 0) {
+		try {
+			if (lstatSync(destinationPath, { bigint: true }).isSymbolicLink()) {
+				throw new Error(`Session import destination changed before resume: ${destinationPath}`);
+			}
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+				throw new Error(`Session import destination changed before resume: ${destinationPath}`);
+			}
+			throw error;
+		}
+	}
+	let fd: number;
+	try {
+		fd = openSync(destinationPath, fsConstants.O_RDWR | noFollow);
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException).code;
+		if (code === "EACCES" || code === "EPERM" || code === "EROFS") {
+			try {
+				fd = openSync(destinationPath, fsConstants.O_RDONLY | noFollow);
+			} catch (readError) {
+				const readCode = (readError as NodeJS.ErrnoException).code;
+				if (readCode === "ELOOP" || readCode === "ENOENT") {
+					throw new Error(`Session import destination changed before resume: ${destinationPath}`);
+				}
+				throw readError;
+			}
+		} else if (code === "ELOOP" || code === "ENOENT") {
+			throw new Error(`Session import destination changed before resume: ${destinationPath}`);
+		} else {
+			throw error;
+		}
+	}
+	let opened: BigIntStats;
+	try {
+		opened = fstatSync(fd, { bigint: true });
+	} catch (error) {
+		closeSync(fd);
+		throw error;
+	}
+	if (!opened.isFile() || opened.dev !== expectedIdentity.dev || opened.ino !== expectedIdentity.ino) {
+		closeSync(fd);
+		throw new Error(`Session import destination changed before resume: ${destinationPath}`);
+	}
+	return fd;
 }
 
 function extractUserMessageText(content: string | Array<{ type: string; text?: string }>): string {
@@ -415,9 +483,47 @@ export class AgentSessionRuntime {
 		const sourceName = basename(sourceInSessionDir ? canonicalSource : resolvedPath);
 		const { name, ext } = parse(sourceName);
 		let destinationPath = join(sessionDir, sourceName);
-		let ownedIdentity: BigIntStats | undefined;
-		let createdCopy = false;
-		let replacementStarted = false;
+		let stagingDir: string | undefined;
+		let stagedPath: string | undefined;
+		let stagedFd: number | undefined;
+		let publishedCopy = false;
+
+		const cleanupStaging = (): void => {
+			if (stagedFd !== undefined) {
+				const fdToClose = stagedFd;
+				stagedFd = undefined;
+				closeSync(fdToClose);
+			}
+			if (stagedPath !== undefined) {
+				const pathToUnlink = stagedPath;
+				stagedPath = undefined;
+				try {
+					unlinkSync(pathToUnlink);
+				} catch (cleanupError) {
+					if ((cleanupError as NodeJS.ErrnoException).code !== "ENOENT") {
+						if (stagingDir !== undefined) {
+							const dirToRemove = stagingDir;
+							stagingDir = undefined;
+							try {
+								rmdirSync(dirToRemove);
+							} catch {}
+						}
+						stagedPath = pathToUnlink;
+						throw cleanupError;
+					}
+				}
+			}
+			if (stagingDir !== undefined) {
+				const dirToRemove = stagingDir;
+				stagingDir = undefined;
+				try {
+					rmdirSync(dirToRemove);
+				} catch (cleanupError) {
+					if ((cleanupError as NodeJS.ErrnoException).code !== "ENOENT") throw cleanupError;
+				}
+			}
+		};
+
 		try {
 			for (let attempt = 0; attempt < 16; attempt++) {
 				if (attempt > 0) {
@@ -441,36 +547,53 @@ export class AgentSessionRuntime {
 
 				const beforeResult = await this.emitBeforeSwitch("resume", destinationPath);
 				if (beforeResult.cancelled) return beforeResult;
-				if (!sameFile) {
-					mkdirSync(sessionDir, { recursive: true });
-					let fd: number;
+
+				let sessionManager: SessionManager;
+				if (sameFile) {
+					const fd = openSameFileForResume(destinationPath, sourceIdentity);
 					try {
-						fd = openSync(destinationPath, "wx", 0o600);
-					} catch (error) {
-						if ((error as NodeJS.ErrnoException).code === "EEXIST") continue;
-						throw error;
-					}
-					createdCopy = true;
-					try {
-						ownedIdentity = fstatSync(fd, { bigint: true });
-						copyImportedSession(resolvedPath, fd);
+						sessionManager = SessionManager.openFromFd(fd, destinationPath, sessionDir, cwdOverride);
 					} finally {
 						closeSync(fd);
 					}
+					assertSessionCwdExists(sessionManager, this.cwd);
+				} else {
+					mkdirSync(sessionDir, { recursive: true });
+					// [vinci] Stage, validate, and initialize inside a private 0o700 dir, then publish via
+					// no-replace linkSync so pre-publish checks and cleanup never touch destinationPath (#132).
+					stagingDir = mkdtempSync(join(sessionDir, ".vinci-import-"));
+					stagedPath = join(stagingDir, "session.jsonl");
+					stagedFd = openSync(
+						stagedPath,
+						fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_RDWR | (fsConstants.O_NOFOLLOW ?? 0),
+						0o600,
+					);
+					try {
+						copyImportedSession(resolvedPath, stagedFd);
+						sessionManager = SessionManager.openFromFd(stagedFd, destinationPath, sessionDir, cwdOverride);
+						assertSessionCwdExists(sessionManager, this.cwd);
+					} finally {
+						if (stagedFd !== undefined) {
+							const fdToClose = stagedFd;
+							stagedFd = undefined;
+							closeSync(fdToClose);
+						}
+					}
+					try {
+						linkSync(stagedPath, destinationPath);
+					} catch (linkError) {
+						if ((linkError as NodeJS.ErrnoException).code === "EEXIST") {
+							cleanupStaging();
+							continue;
+						}
+						throw linkError;
+					}
+					publishedCopy = true;
+					cleanupStaging();
 				}
 
-				// Refuse a path replacement before opening it: an empty foreign file would be initialized.
-				const currentIdentity = lstatSync(destinationPath, { bigint: true });
-				const expectedIdentity = ownedIdentity ?? sourceIdentity;
-				if (currentIdentity.dev !== expectedIdentity.dev || currentIdentity.ino !== expectedIdentity.ino) {
-					throw new Error(`Session import destination changed before resume: ${destinationPath}`);
-				}
-				// The source may have changed during an asynchronous switch hook or the copy.
-				const sessionManager = SessionManager.open(destinationPath, sessionDir, cwdOverride);
-				assertSessionCwdExists(sessionManager, this.cwd);
 				const previousSessionFile = this.session.sessionFile;
 				// From this point extensions or a new runtime may use the imported copy. Retain it on failure.
-				replacementStarted = true;
 				await this.teardownCurrent("resume", sessionManager.getSessionFile());
 				this.apply(
 					await this.createRuntime({
@@ -485,20 +608,24 @@ export class AgentSessionRuntime {
 			}
 			throw new Error("Could not create a noncolliding session import after 16 attempts");
 		} catch (error) {
-			if (createdCopy && (replacementStarted || !ownedIdentity)) {
+			if (stagedFd !== undefined) {
+				const fdToClose = stagedFd;
+				stagedFd = undefined;
+				try {
+					closeSync(fdToClose);
+				} catch {}
+			}
+			if (publishedCopy) {
 				throw new Error(`Session import failed; imported copy retained at ${destinationPath}`, { cause: error });
 			}
-			if (ownedIdentity) {
+			if (stagingDir) {
 				try {
-					const current = lstatSync(destinationPath, { bigint: true });
-					if (current.dev === ownedIdentity.dev && current.ino === ownedIdentity.ino) unlinkSync(destinationPath);
+					cleanupStaging();
 				} catch (cleanupError) {
-					if ((cleanupError as NodeJS.ErrnoException).code !== "ENOENT") {
-						throw new AggregateError(
-							[error, cleanupError],
-							`Session import failed; copy retained at ${destinationPath}`,
-						);
-					}
+					throw new AggregateError(
+						[error, cleanupError],
+						`Session import failed; staging copy retained at ${stagedPath ?? stagingDir}`,
+					);
 				}
 			}
 			throw error;
