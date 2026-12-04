@@ -48,6 +48,29 @@ describe("issue #211: incremental secret masking for long streamed answers", () 
 		["trailing dotted pwd before equals across newline", ["pwd.\n", "=secret123456\n"]],
 		["trailing nested dotted secret before equals across newline", ["x.secret.\n", "=secret123456\n"]],
 		["trailing dotted key followed by ordinary prose settles", ["password.\n", "ok.\n", "next=1\n"]],
+		[
+			"long delimited env lookup exceeding 256-char bound does not stay locked as interp",
+			[`password=os.getenv("${"$"}{FOO:-${"x".repeat(120)}`, `${"y".repeat(200)}\nHello world after 256 limit!`],
+		],
+		[
+			"long quoted assignment containing ${ before newline does not stay locked as interp",
+			[`password="abc ${"$"}{FOO:-${"x".repeat(120)}`, "\nHello world!"],
+		],
+		[
+			"long unquoted word containing ${ before newline does not stay locked as interp",
+			[`password=abc${"$"}{FOO:-${"x".repeat(120)}`, "\nHello world!"],
+		],
+		[
+			"long unclosed angle containing ${ before newline does not stay locked as interp",
+			[`password=<${"$"}{FOO:-${"x".repeat(120)}`, "\nHello world!"],
+		],
+		[
+			"open angle followed by later ${ and => closes cleanly without stale interp cache",
+			[
+				`short\n\npassword=<abc\nshort\nc2stYW50LTEyMzQ1Njc4OTAxMjM0NTY3\npassword=${"$"}{A:-\n736b2d616e742d31323334\npassword=${"$"}{A:-\n"password"\n736b2d616e742d31323334\n`,
+				"secret_ => secret123456\n",
+			],
+		],
 		["URL credentials across chunks", ["https://user:", "pass123456@example.com/path\n"]],
 		[
 			"mid-stream ANSI escape falls back cleanly to exact whole-string mask",

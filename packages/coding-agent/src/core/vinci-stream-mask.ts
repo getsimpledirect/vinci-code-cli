@@ -1139,6 +1139,45 @@ export function vinciMaskCutPoint(text: string): number {
 	return end;
 }
 
+function isDirectOpenInterpolation(tail: string, openVal: number): boolean {
+	const lineEnd = tail.indexOf("\n", openVal);
+	const limit = lineEnd >= 0 ? lineEnd : tail.length;
+	const memo = new Map<number, boolean>();
+	let lastNonWs = tail.length - 1;
+	while (lastNonWs >= 0 && /\s/.test(tail[lastNonWs])) lastNonWs--;
+	for (const match of tail.slice(openVal, limit).matchAll(ASSIGNMENT_MIRROR)) {
+		const at = openVal + (match.index ?? 0);
+		if (at >= 2 && tail.startsWith("${", at - 2)) {
+			return !isInterpolationClosed(tail, at - 2, tail.length, memo);
+		}
+		const from = at + match[0].length;
+		const first = tail[from];
+		if (first === undefined) return false;
+		if (first === '"' || first === "'" || first === "`") {
+			if (!isQuotedClosed(tail, from, tail.length)) return false;
+			continue;
+		}
+		if (tail.startsWith("${", from)) {
+			return !isInterpolationClosed(tail, from, tail.length, memo);
+		}
+		if (first === "<") {
+			if (tail.indexOf(">", from + 1) < 0) return false;
+			continue;
+		}
+		const lookup = tail.slice(from, from + 256);
+		const delimited = DELIMITED_STARTS.map((start) => start.exec(lookup)).find((found) => found !== null);
+		if (delimited) {
+			const close = delimited[0].endsWith("(") ? ")" : delimited[0].endsWith("[") ? "]" : "}";
+			if (!isDelimitedClosed(tail, from + delimited[0].length, close, tail.length, from, lastNonWs)) return false;
+			continue;
+		}
+		let wordEnd = from;
+		while (wordEnd < tail.length && !/[\s"'`]/.test(tail[wordEnd])) wordEnd++;
+		if (wordEnd > from && wordEnd > lastNonWs) return false;
+	}
+	return false;
+}
+
 /**
  * Incremental secret masker for streaming display/text blocks (#211). Commits settled prefixes
  * past `vinciMaskCutPoint` once and only masks the short unsettled tail on each update (including
@@ -1296,12 +1335,15 @@ export class VinciIncrementalMasker {
 				) {
 					this.lockedKind = "key";
 				}
-			} else if (tailMasked.endsWith(UNPARSED_ARGUMENTS) && vinciMaskSecrets(`${tail}zzzz`) === tailMasked) {
+			} else if (
+				tailMasked.endsWith(UNPARSED_ARGUMENTS) &&
+				vinciOpenAngleLine(tail, tail.length) < 0 &&
+				vinciMaskSecrets(`${tail}\nzzzz`) === tailMasked
+			) {
 				const openVal = vinciOpenValueLine(tail, tail.length);
 				if (
 					openVal >= 0 &&
-					tail.slice(openVal).includes("${") &&
-					vinciOpenAngleLine(tail, openVal) < 0 &&
+					isDirectOpenInterpolation(tail, openVal) &&
 					!vinciHasUnclosedPrivateKey(tail.slice(0, openVal))
 				) {
 					this.lockedKind = "interp";
