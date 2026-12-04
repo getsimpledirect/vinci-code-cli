@@ -638,12 +638,12 @@ function shellFileWriteAt(command: string, depth: number): boolean {
     if (/^(?:echo|printf)\b/i.test(body) && FILE_REDIRECT.test(body)) return true;
     if (/^tee\b(?:\s+-[A-Za-z]+)*\s+(?!-)(?!\/dev\/null\b)\S+/i.test(body)) return true;
     if (/^cat\b[^\n]*<<-?\s*\S+/i.test(body) && FILE_REDIRECT.test(body)) return true;
-    // perl: one quantifier after `-` (a long unquoted `-ii…i0` word made `[A-Za-z]*i[A-Za-z]*\b` backtrack quadratically).
+    // perl: `[A-HJ-Za-hj-z]*` is disjoint from `i`, so matching is linear even on a long `-ii…i0`
+    // word, while keeping the case-insensitive word boundary so `-I2026` / `-Mlib2` are not refused
+    // and pre-#168 main behavior on `-I.` / `-MIO::File` is preserved.
     // sed in place: -i alone, inside a short-option cluster (-Ei), with a glued backup suffix (-ibak), or the long
-    // option or any GNU prefix of it (--in-place, --in). After `sed\b` the branch has two unbounded repeats
-    // (`[^\n]*`, then `[A-Za-z]*`), so linearity is not proven: adversarial inputs of ~262K characters took at most
-    // 40.6 ms in one local probe.
-    if (/^(?:sed\b[^\n]*\s(?:-[A-Za-z]*i|--i)|perl\b[^\n]*\s-[A-Za-z]*i)/i.test(writerBody(segment, false))) return true;
+    // option or any GNU prefix of it (--in-place, --in).
+    if (/^(?:sed\b[^\n]*[ \t](?:-[A-HJ-Za-hj-z]*i|--i)|perl\b[^\n]*[ \t]-[A-HJ-Za-hj-z]*i[A-Za-z]*\b)/i.test(writerBody(segment, false))) return true;
     return false;
   }) || clobberOrBothRedirectWrite(command) || tokenWrite(command);
 }
@@ -666,6 +666,7 @@ const TOKEN_MAX_LENGTH = 262144;
 const TOKEN_JOIN_CONTINUATIONS = true;
 const TOKEN_NEST_START = /^(?:\$\(\(|\$\(|\$\{|`)/;
 const TOKEN_REDIRECT = /^(?:&>>|&>|<<<|<<-|<<|<&|<|>>|>\||>&|>)/;
+const COMPOUND_INTRODUCERS = new Set(["{", "!", "if", "then", "elif", "else", "do", "while", "until", "coproc"]);
 
 /** Look ahead by at most three logical characters, joining only backslash + LF pairs. */
 function tokenLookahead(command: string, index: number): { text: string; ends: number[] } {
@@ -682,18 +683,190 @@ function tokenLookahead(command: string, index: number): { text: string; ends: n
   return { text, ends };
 }
 
-/** Heredoc bodies are data even when they contain quotes or substitution delimiters. */
-function tokenHeredocEnd(command: string, index: number, heredocs: Array<{ delimiter: string; stripTabs: boolean }>): number {
+/** Decode one POSIX/Bash backtick escape layer before re-tokenizing the inner substitution. */
+function decodeBacktickBody(body: string, inDoubleQuote: boolean): string {
+  let out = "";
+  for (let i = 0; i < body.length; i++) {
+    if (body[i] === "\\" && i + 1 < body.length) {
+      const next = body[i + 1];
+      if (next === "\n") {
+        i++;
+        continue;
+      }
+      if (next === "\\" || next === "$" || next === "`" || (inDoubleQuote && next === '"')) {
+        out += next;
+        i++;
+        continue;
+      }
+    }
+    out += body[i];
+  }
+  return out;
+}
+
+/** Extract `$(...)` and backtick substitutions inside an unquoted heredoc body (`'`/`"` at depth 0 are literal). */
+function extractHeredocSubstitutions(
+  body: string,
+  depth: number,
+): { ok: boolean; bounded: boolean; nested: string[] } {
+  const nested: string[] = [];
+  const frames: Array<{ close: string; contentStart: number; quote: "'" | '"' | null; parens: number; wordStart: boolean }> = [];
+  for (let i = 0; i < body.length;) {
+    const frame = frames[frames.length - 1];
+    const ch = body[i];
+    if (!frame) {
+      if (ch === "\\") {
+        if (i + 1 < body.length && /[\\$`\n]/.test(body[i + 1])) i += 2;
+        else i += 1;
+        continue;
+      }
+      if (ch === "$" || ch === "`") {
+        const ahead = tokenLookahead(body, i);
+        const opening = ahead.text.startsWith("$((") ? "$((" : ahead.text.startsWith("$(") ? "$(" : ahead.text.startsWith("`") ? "`" : undefined;
+        if (opening !== undefined) {
+          if (depth + frames.length + 1 > TOKEN_MAX_DEPTH) return { ok: false, bounded: true, nested };
+          const end = ahead.ends[opening.length - 1];
+          frames.push({ close: opening === "`" ? "`" : opening === "$((" ? "))" : ")", contentStart: end, quote: null, parens: 0, wordStart: true });
+          i = end;
+          continue;
+        }
+      }
+      i++;
+      continue;
+    }
+    if (frame.close === "`") {
+      if (ch === "\\") {
+        if (i + 1 === body.length) return { ok: false, bounded: false, nested };
+        i += /[\\$`\n]/.test(body[i + 1]) ? 2 : 1;
+        continue;
+      }
+      if (ch === "`") {
+        const closed = frames.pop()!;
+        if (frames.length === 0) nested.push(decodeBacktickBody(body.slice(closed.contentStart, i), false));
+        i++;
+        continue;
+      }
+      i++;
+      continue;
+    }
+    if (frame.quote !== "'" && ch === "\\") {
+      const ahead = tokenLookahead(body, i);
+      if (ahead.ends[0] !== i + 1) {
+        i = ahead.ends[0] === undefined ? body.length : ahead.ends[0] - 1;
+        continue;
+      }
+    }
+    if (ch === "\\" && frame.quote !== "'") {
+      if (i + 1 === body.length) return { ok: false, bounded: false, nested };
+      i += frame.quote === '"' && !/[$`"\\\n]/.test(body[i + 1]) ? 1 : 2;
+      frame.wordStart = false;
+      continue;
+    }
+    if (ch === "#" && frame.quote === null && frame.close === ")" && frame.wordStart) {
+      const nl = body.indexOf("\n", i);
+      i = nl === -1 ? body.length : nl;
+      continue;
+    }
+    if (frame.quote === null && ch === frame.close[0] && frame.parens === 0) {
+      const ahead = tokenLookahead(body, i);
+      if (ahead.text.startsWith(frame.close)) {
+        const end = ahead.ends[frame.close.length - 1];
+        const closed = frames.pop()!;
+        if (frames.length === 0 && closed.close === ")") nested.push(body.slice(closed.contentStart, i));
+        i = end;
+        continue;
+      }
+    }
+    if (frame.quote !== "'" && (ch === "$" || ch === "`")) {
+      const ahead = tokenLookahead(body, i);
+      const opening = TOKEN_NEST_START.exec(ahead.text)?.[0];
+      if (opening !== undefined) {
+        if (depth + frames.length + 1 > TOKEN_MAX_DEPTH) return { ok: false, bounded: true, nested };
+        frame.wordStart = false;
+        const end = ahead.ends[opening.length - 1];
+        frames.push({
+          close: opening === "${" ? "}" : opening === "$(" ? ")" : opening === "`" ? "`" : "))",
+          contentStart: end,
+          quote: null,
+          parens: 0,
+          wordStart: true,
+        });
+        i = end;
+        continue;
+      }
+    }
+    if (frame.quote === null && ch === "$") {
+      const ahead = tokenLookahead(body, i);
+      if (ahead.text.startsWith("$'")) {
+        let end = ahead.ends[1];
+        while (end < body.length && body[end] !== "'") {
+          end += body[end] === "\\" && end + 1 < body.length ? 2 : 1;
+        }
+        if (end >= body.length) return { ok: false, bounded: false, nested };
+        frame.wordStart = false;
+        i = end + 1;
+        continue;
+      }
+      if (ahead.text.startsWith('$"')) {
+        frame.quote = '"';
+        frame.wordStart = false;
+        i = ahead.ends[1];
+        continue;
+      }
+    }
+    if (frame.quote !== null) {
+      if (ch === frame.quote) frame.quote = null;
+      i++;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      frame.quote = ch;
+      frame.wordStart = false;
+      i++;
+      continue;
+    }
+    if (ch === "(" && frame.close !== "))" && frame.wordStart && tokenLookahead(body, i).text.startsWith("((")) {
+      if (depth + frames.length + 1 > TOKEN_MAX_DEPTH) return { ok: false, bounded: true, nested };
+      const ahead = tokenLookahead(body, i);
+      frames.push({ close: "))", contentStart: ahead.ends[1], quote: null, parens: 0, wordStart: true });
+      i = ahead.ends[1];
+      continue;
+    }
+    if (ch === "(") frame.parens++;
+    else if (ch === ")" && frame.parens > 0) frame.parens--;
+    frame.wordStart = /[ \t\n;&|<>]/.test(ch);
+    i++;
+  }
+  if (frames.length > 0) return { ok: false, bounded: false, nested };
+  return { ok: true, bounded: false, nested };
+}
+
+/** Heredoc bodies are data unless the delimiter is unquoted (when `$(...)` and backticks expand). */
+function tokenHeredocEnd(
+  command: string,
+  index: number,
+  heredocs: Array<{ delimiter: string; stripTabs: boolean; quoted: boolean }>,
+  depth?: number,
+  nestedOut?: string[],
+): { index: number; ok: boolean; bounded: boolean } {
   for (const heredoc of heredocs) {
+    const bodyLines: string[] = [];
     while (index < command.length) {
       const newline = command.indexOf("\n", index);
       const end = newline === -1 ? command.length : newline;
       const line = command.slice(index, end);
       index = newline === -1 ? command.length : newline + 1;
-      if ((heredoc.stripTabs ? line.replace(/^\t+/, "") : line) === heredoc.delimiter) break;
+      const candidate = heredoc.stripTabs ? line.replace(/^\t+/, "") : line;
+      if (candidate === heredoc.delimiter) break;
+      if (!heredoc.quoted && nestedOut !== undefined) bodyLines.push(candidate);
+    }
+    if (!heredoc.quoted && nestedOut !== undefined && depth !== undefined && bodyLines.length > 0) {
+      const res = extractHeredocSubstitutions(bodyLines.join("\n"), depth);
+      if (!res.ok) return { index, ok: false, bounded: res.bounded };
+      nestedOut.push(...res.nested);
     }
   }
-  return index;
+  return { index, ok: true, bounded: false };
 }
 
 /** A bounded word/operator scan used only to add shell-write refusals. */
@@ -712,38 +885,72 @@ function shellWriteTokens(command: string, depth: number): {
     quote: "'" | '"' | null;
     parens: number;
     wordStart: boolean;
-    delimiter: { parts: string[]; started: boolean; stripTabs: boolean } | undefined;
-    heredocs: Array<{ delimiter: string; stripTabs: boolean }>;
+    inDoubleQuote?: boolean;
+    delimiter: { parts: string[]; started: boolean; stripTabs: boolean; quoted: boolean } | undefined;
+    heredocs: Array<{ delimiter: string; stripTabs: boolean; quoted: boolean }>;
   }> = [];
-  const heredocs: Array<{ delimiter: string; stripTabs: boolean }> = [];
+  const heredocs: Array<{ delimiter: string; stripTabs: boolean; quoted: boolean }> = [];
   let quote: "'" | '"' | null = null;
   let word: string[] = [];
   let started = false;
   let descriptor = true;
+  let wordQuoted = false;
+  let wordParenDepth = 0;
   let redirect: string | undefined;
   const finishWord = (): void => {
     if (!started) return;
     const value = word.join("");
-    if (redirect !== undefined) {
-      current.redirects.push({ op: redirect, target: value });
-      if (redirect === "<<" || redirect === "<<-") heredocs.push({ delimiter: value, stripTabs: redirect === "<<-" });
-      redirect = undefined;
-    } else current.words.push(value);
+    const quoted = wordQuoted;
     word = [];
     started = false;
     descriptor = true;
+    wordQuoted = false;
+    if (redirect !== undefined) {
+      current.redirects.push({ op: redirect, target: value });
+      if (redirect === "<<" || redirect === "<<-") heredocs.push({ delimiter: value, stripTabs: redirect === "<<-", quoted });
+      redirect = undefined;
+    } else if (current.words.length === 0 && current.redirects.length === 0 && !quoted && COMPOUND_INTRODUCERS.has(value)) {
+      // Compound introducers (`{`, `!`, `if`, `then`, …) precede another command word in the same slice.
+    } else {
+      current.words.push(value);
+    }
   };
   const finishCommand = (): void => {
     finishWord();
     if (current.words.length || current.redirects.length || current.nested.length) commands.push(current);
     current = { words: [], redirects: [], nested: [] };
     redirect = undefined;
+    wordParenDepth = 0;
   };
 
   for (let index = 0; index < command.length;) {
     const frame = frames[frames.length - 1];
     const activeQuote = frame ? frame.quote : quote;
     const ch = command[index];
+    if (frame && frame.close === "`") {
+      if (ch === "\\") {
+        if (index + 1 === command.length) return { ok: false, bounded: false, commands };
+        const next = command[index + 1];
+        if (next === "\n" || next === "\\" || next === "$" || next === "`" || (frame.inDoubleQuote && next === '"')) {
+          index += 2;
+        } else {
+          index += 1;
+        }
+        continue;
+      }
+      if (ch === "`") {
+        const closed = frames.pop()!;
+        if (!frames.some((outer) => outer.close === ")" || outer.close === "`")) {
+          current.nested.push(decodeBacktickBody(command.slice(closed.contentStart, index), closed.inDoubleQuote === true));
+        }
+        if (frames.length === 0) word.push(command.slice(closed.start, index + 1));
+        else frames[frames.length - 1].delimiter?.parts.push(command.slice(closed.start, index + 1));
+        index++;
+        continue;
+      }
+      index++;
+      continue;
+    }
     if (activeQuote !== "'" && ch === "\\") {
       const ahead = tokenLookahead(command, index);
       if (ahead.ends[0] !== index + 1) {
@@ -765,8 +972,8 @@ function shellWriteTokens(command: string, depth: number): {
       }
       if (frame) {
         frame.wordStart = false;
-        if (frame.delimiter) frame.delimiter.started = true;
-      } else { started = true; descriptor = false; }
+        if (frame.delimiter) { frame.delimiter.started = true; frame.delimiter.quoted = true; }
+      } else { started = true; descriptor = false; wordQuoted = true; }
       continue;
     }
     if (ch === "#" && activeQuote === null && (frame ? (frame.close === ")" || frame.close === "`") && frame.wordStart : !started)) {
@@ -780,7 +987,7 @@ function shellWriteTokens(command: string, depth: number): {
         const end = ahead.ends[frame.close.length - 1];
         // Only an outermost substitution is collected: its text is tokenized again one level down, which finds the
         // substitutions inside it, so each span is tokenized once per level instead of once per enclosing level.
-        if ((frame.close === ")" || frame.close === "`") && !frames.slice(0, -1).some((outer) => outer.close === ")" || outer.close === "`")) {
+        if (frame.close === ")" && !frames.slice(0, -1).some((outer) => outer.close === ")" || outer.close === "`")) {
           current.nested.push(command.slice(frame.contentStart, index));
         }
         frames.pop();
@@ -803,36 +1010,51 @@ function shellWriteTokens(command: string, depth: number): {
         frames.push({
           close: opening === "${" ? "}" : opening === "$(" ? ")" : opening === "`" ? "`" : "))",
           start: index, contentStart: end, quote: null, parens: 0, wordStart: true,
+          inDoubleQuote: opening === "`" ? activeQuote === '"' : undefined,
           delimiter: undefined, heredocs: [],
         });
         index = end;
         continue;
       }
     }
-    if (activeQuote === null && ch === "$" && command[index + 1] === "'") {
-      // ANSI-C quoting ($'...'), lexed as Bash does: a backslash escapes the next character, a quote included.
-      let end = index + 2;
-      const text: string[] = [];
-      while (end < command.length && command[end] !== "'") {
-        if (command[end] === "\\" && end + 1 < command.length) {
-          text.push(/['"\\?]/.test(command[end + 1]) ? command[end + 1] : command.slice(end, end + 2));
-          end += 2;
-        } else text.push(command[end++]);
-      }
-      if (end >= command.length) return { ok: false, bounded: false, commands };
-      if (frame) {
-        frame.wordStart = false;
-        if (frame.delimiter) {
-          frame.delimiter.parts.push(text.join(""));
-          frame.delimiter.started = true;
+    if (activeQuote === null && ch === "$") {
+      const ahead = tokenLookahead(command, index);
+      if (ahead.text.startsWith("$'")) {
+        // ANSI-C quoting ($'...'), lexed as Bash does: a backslash escapes the next character, a quote included.
+        let end = ahead.ends[1];
+        const text: string[] = [];
+        while (end < command.length && command[end] !== "'") {
+          if (command[end] === "\\" && end + 1 < command.length) {
+            text.push(/['"\\?]/.test(command[end + 1]) ? command[end + 1] : command.slice(end, end + 2));
+            end += 2;
+          } else text.push(command[end++]);
         }
-      } else {
-        word.push(text.join(""));
-        started = true;
-        descriptor = false;
+        if (end >= command.length) return { ok: false, bounded: false, commands };
+        if (frame) {
+          frame.wordStart = false;
+          if (frame.delimiter) {
+            frame.delimiter.parts.push(text.join(""));
+            frame.delimiter.started = true;
+            frame.delimiter.quoted = true;
+          }
+        } else {
+          word.push(text.join(""));
+          started = true;
+          descriptor = false;
+          wordQuoted = true;
+        }
+        index = end + 1;
+        continue;
       }
-      index = end + 1;
-      continue;
+      if (ahead.text.startsWith('$"')) {
+        if (frame) {
+          frame.quote = '"';
+          frame.wordStart = false;
+          if (frame.delimiter) { frame.delimiter.started = true; frame.delimiter.quoted = true; }
+        } else { quote = '"'; started = true; descriptor = false; wordQuoted = true; }
+        index = ahead.ends[1];
+        continue;
+      }
     }
     if (activeQuote !== null) {
       if (ch === activeQuote) {
@@ -847,28 +1069,44 @@ function shellWriteTokens(command: string, depth: number): {
       if (frame) {
         frame.quote = ch;
         frame.wordStart = false;
-        if (frame.delimiter) frame.delimiter.started = true;
-      } else { quote = ch; started = true; descriptor = false; }
+        if (frame.delimiter) { frame.delimiter.started = true; frame.delimiter.quoted = true; }
+      } else { quote = ch; started = true; descriptor = false; wordQuoted = true; }
       index++;
       continue;
     }
     if (frame) {
-      const boundary = /[\s;&|<>]/.test(ch);
+      const boundary = /[ \t\n;&|<>]/.test(ch);
       if (boundary && frame.delimiter?.started) {
-        frame.heredocs.push({ delimiter: frame.delimiter.parts.join(""), stripTabs: frame.delimiter.stripTabs });
+        frame.heredocs.push({ delimiter: frame.delimiter.parts.join(""), stripTabs: frame.delimiter.stripTabs, quoted: frame.delimiter.quoted });
         frame.delimiter = undefined;
       }
       if (ch === "\n") {
-        index = tokenHeredocEnd(command, index + 1, frame.heredocs);
+        const res = tokenHeredocEnd(command, index + 1, frame.heredocs, depth, current.nested);
+        if (!res.ok) return { ok: false, bounded: res.bounded, commands };
+        index = res.index;
         frame.heredocs.length = 0;
         frame.wordStart = true;
         continue;
       }
-      if ((ch === "<" || ch === ">" || ch === "&") && (frame.close === ")" || frame.close === "`")) {
+      if ((ch === "<" || ch === ">") && frame.close === ")") {
+        const ahead = tokenLookahead(command, index);
+        if (ahead.text.startsWith("<(") || ahead.text.startsWith(">(")) {
+          if (depth + frames.length + 1 > TOKEN_MAX_DEPTH) return { ok: false, bounded: true, commands };
+          frame.wordStart = false;
+          if (frame.delimiter) frame.delimiter.started = true;
+          frames.push({
+            close: ")", start: index, contentStart: ahead.ends[1], quote: null, parens: 0, wordStart: true,
+            delimiter: undefined, heredocs: [],
+          });
+          index = ahead.ends[1];
+          continue;
+        }
+      }
+      if ((ch === "<" || ch === ">" || ch === "&") && frame.close === ")") {
         const ahead = tokenLookahead(command, index);
         const op = TOKEN_REDIRECT.exec(ahead.text)?.[0];
         if (op !== undefined) {
-          if (op === "<<" || op === "<<-") frame.delimiter = { parts: [], started: false, stripTabs: op === "<<-" };
+          if (op === "<<" || op === "<<-") frame.delimiter = { parts: [], started: false, stripTabs: op === "<<-", quoted: false };
           frame.wordStart = true;
           index = ahead.ends[op.length - 1];
           continue;
@@ -878,6 +1116,16 @@ function shellWriteTokens(command: string, depth: number): {
         frame.delimiter.parts.push(ch);
         frame.delimiter.started = true;
       }
+      if (frame.close === ")" && ch === "(" && frame.wordStart && tokenLookahead(command, index).text.startsWith("((")) {
+        if (depth + frames.length + 1 > TOKEN_MAX_DEPTH) return { ok: false, bounded: true, commands };
+        const ahead = tokenLookahead(command, index);
+        frames.push({
+          close: "))", start: index, contentStart: ahead.ends[1], quote: null, parens: 0, wordStart: true,
+          delimiter: undefined, heredocs: [],
+        });
+        index = ahead.ends[1];
+        continue;
+      }
       if (frame.close === ")" || frame.close === "))") {
         if (ch === "(") frame.parens++;
         else if (ch === ")" && frame.parens > 0) frame.parens--;
@@ -886,15 +1134,33 @@ function shellWriteTokens(command: string, depth: number): {
       index++;
       continue;
     }
-    if (/\s/.test(ch)) {
+    if (ch === " " || ch === "\t" || ch === "\n") {
       finishWord();
       index++;
       if (ch === "\n") {
         finishCommand();
-        index = tokenHeredocEnd(command, index, heredocs);
-        heredocs.length = 0;
+        if (heredocs.length > 0) {
+          const res = tokenHeredocEnd(command, index, heredocs, depth, current.nested);
+          if (!res.ok) return { ok: false, bounded: res.bounded, commands };
+          index = res.index;
+          heredocs.length = 0;
+        }
       }
       continue;
+    }
+    if (ch === "<" || ch === ">") {
+      const ahead = tokenLookahead(command, index);
+      if (ahead.text.startsWith("<(") || ahead.text.startsWith(">(")) {
+        if (depth + frames.length + 1 > TOKEN_MAX_DEPTH) return { ok: false, bounded: true, commands };
+        started = true;
+        descriptor = false;
+        frames.push({
+          close: ")", start: index, contentStart: ahead.ends[1], quote: null, parens: 0, wordStart: true,
+          delimiter: undefined, heredocs: [],
+        });
+        index = ahead.ends[1];
+        continue;
+      }
     }
     if (ch === ">" || ch === "<" || ch === "&") {
       const ahead = tokenLookahead(command, index);
@@ -902,12 +1168,48 @@ function shellWriteTokens(command: string, depth: number): {
       if (op !== undefined) {
         // A leading descriptor number stays on a `>` operator: only stdout (none or 1) or `&>` writes content.
         const fd = started && descriptor && redirect === undefined && op.startsWith(">") ? word.join("") : "";
-        if (started && descriptor && redirect === undefined) { word = []; started = false; }
+        if (started && descriptor && redirect === undefined) { word = []; started = false; descriptor = true; wordQuoted = false; }
         finishWord();
         redirect = fd + op;
         index = ahead.ends[op.length - 1];
         continue;
       }
+    }
+    if (ch === "(") {
+      if (!started && redirect === undefined) {
+        const ahead = tokenLookahead(command, index);
+        if (ahead.text.startsWith("((")) {
+          if (depth + frames.length + 1 > TOKEN_MAX_DEPTH) return { ok: false, bounded: true, commands };
+          started = true;
+          descriptor = false;
+          frames.push({
+            close: "))", start: index, contentStart: ahead.ends[1], quote: null, parens: 0, wordStart: true,
+            delimiter: undefined, heredocs: [],
+          });
+          index = ahead.ends[1];
+          continue;
+        }
+        finishCommand();
+        index++;
+        continue;
+      }
+      wordParenDepth++;
+      word.push(ch);
+      started = true;
+      descriptor = false;
+      index++;
+      continue;
+    }
+    if (ch === ")") {
+      if (wordParenDepth > 0) {
+        wordParenDepth--;
+        word.push(ch);
+        index++;
+        continue;
+      }
+      finishCommand();
+      index++;
+      continue;
     }
     if (ch === ";" || ch === "&" || ch === "|") {
       finishCommand();
@@ -998,6 +1300,59 @@ function tokenNestedShellText(words: string[]): string | undefined {
   return undefined;
 }
 
+/** True when a GNU `sed` long option takes the next word as its value (`-e`, `-f`, `-l` long forms without `=`). */
+function sedLongTakesValue(word: string): boolean {
+  if (!word.startsWith("--") || word.includes("=") || word.length < 3) return false;
+  const name = word.slice(2).toLowerCase();
+  return (
+    "expression".startsWith(name) ||
+    "line-length".startsWith(name) ||
+    (name.length >= 2 && "file".startsWith(name))
+  );
+}
+
+/** True when `sed` carries an in-place option, skipping values of `-e`/`-f`/`-l` and stopping at unconsumed `--`. */
+function sedHasInPlace(words: readonly string[]): boolean {
+  for (let i = 1; i < words.length; i++) {
+    const word = words[i];
+    if (word === "--") break;
+    if (!word.startsWith("-") || word === "-") continue;
+    if (word.startsWith("--")) {
+      if (/^--i/i.test(word)) return true;
+      if (sedLongTakesValue(word)) i++;
+      continue;
+    }
+    for (let j = 1; j < word.length; j++) {
+      const ch = word[j];
+      if (ch === "i" || ch === "I") return true;
+      if (ch === "e" || ch === "f" || ch === "l") {
+        if (j === word.length - 1) i++;
+        break;
+      }
+    }
+  }
+  return false;
+}
+
+/** True when `perl` carries a lowercase `-i` switch before `--` or the first script/file operand. */
+function perlHasInPlace(words: readonly string[]): boolean {
+  for (let i = 1; i < words.length; i++) {
+    const word = words[i];
+    if (word === "--" || word === "-" || !word.startsWith("-")) break;
+    if (word.startsWith("--")) continue;
+    for (let j = 1; j < word.length; j++) {
+      const ch = word[j];
+      if (ch === "i") return true;
+      if (ch === "e" || ch === "E" || ch === "I") {
+        if (j === word.length - 1) i++;
+        break;
+      }
+      if ("MmFdDx0lCV".includes(ch)) break;
+    }
+  }
+  return false;
+}
+
 function tokenWrite(command: string, depth = 0): boolean {
   if (command.length > TOKEN_MAX_LENGTH || depth > TOKEN_MAX_DEPTH) return true;
   return tokenWriteAt(command, depth, new Map());
@@ -1030,16 +1385,8 @@ function tokenWriteAt(command: string, depth: number, cache: Map<number, Map<str
     if (/^cat$/i.test(words[0] ?? "") && part.redirects.some((redirect) => /^<<-?$/.test(redirect.op)) && fileRedirect) return true;
     if (/^tee$/i.test(words[0] ?? "") && words.slice(1).some((word) => !word.startsWith("-") && word !== "/dev/null")) return true;
     const inPlace = tokenWriterWords(part.words, false);
-    // The in-place flag search stops at `--`: the words after it are operands, not options.
-    const optionsEnd = inPlace.indexOf("--", 1);
-    const options = inPlace.slice(1, optionsEnd === -1 ? undefined : optionsEnd);
-    // sed: the same in-place shapes as the existing pass (-i, -Ei, -ibak, --in-place and its prefixes such as --in),
-    // read here on shell words, so a quoted flag (`sed '-Ei' …`) counts too. Case-insensitive like the existing
-    // pass (BSD sed takes -I for in place). Every word `/^-i\b/` matched still matches.
-    return /^sed$/i.test(inPlace[0] ?? "") && options.some((word) => /^(?:-[A-Za-z]*i|--i)/i.test(word))
-      // One quantifier only: `[A-Za-z]*i[A-Za-z]*\b` backtracked quadratically on a long `-ii…i0` word.
-      // `-i<suffix>` (in place with a backup extension) counts as in place, as perl reads it.
-      || /^perl$/i.test(inPlace[0] ?? "") && options.some((word) => /^-[A-Za-z]*i/.test(word));
+    return (/^sed$/i.test(inPlace[0] ?? "") && sedHasInPlace(inPlace)) ||
+      (/^perl$/i.test(inPlace[0] ?? "") && perlHasInPlace(inPlace));
   });
   results.set(command, result);
   return result;

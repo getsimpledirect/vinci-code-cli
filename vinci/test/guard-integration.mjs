@@ -2408,26 +2408,39 @@ try {
     );
   }
   {
-    // A long quoted perl word `-ii…i0` must not make the in-place flag search backtrack. The bound is checked
-    // before the value: with the old regex the value is also wrong, and only the bound shows the backtracking.
+    // #242 Section 6: `data` precedes `'-ii…i0'` after the script, so it is an operand, not a switch.
     const command = "perl -e 'print qq(ok)' data '-" + "i".repeat(262000) + "0'";
     const started = performance.now();
     const value = guard.isShellFileWrite(command);
     const ms = performance.now() - started;
     console.log("168 E1 wall ms=" + ms);
-    check("168 E1: a long quoted perl -ii…i0 word is classified within 2,000 ms", ms < 2000);
-    check("168 E1: a long quoted perl -ii…i0 word (in place with a backup suffix) is a write", value === true);
+    check("168 E1: a long quoted perl -ii…i0 operand is classified within 2,000 ms", ms < 2000);
+    check("168 E1: a long quoted perl -ii…i0 operand after data is not a write", value === false);
   }
   {
-    // The same word unquoted reaches the existing passes' perl check first. Bound first again: with the old
-    // pattern there, the new pass still returns the right value afterwards, so only the bound shows the backtracking.
+    // #242 Section 6: unquoted operand after script reaches both passes and remains allowed linearly.
     const command = "perl -e 'print qq(ok)' data -" + "i".repeat(262000) + "0";
     const started = performance.now();
     const value = guard.isShellFileWrite(command);
     const ms = performance.now() - started;
     console.log("168 L640 wall ms=" + ms);
-    check("168 L640: a long unquoted perl -ii…i0 word is classified within 2,000 ms", ms < 2000);
-    check("168 L640: a long unquoted perl -ii…i0 word (in place with a backup suffix) is a write", value === true);
+    check("168 L640: a long unquoted perl -ii…i0 operand is classified within 2,000 ms", ms < 2000);
+    check("168 L640: a long unquoted perl -ii…i0 operand after data is not a write", value === false);
+  }
+  {
+    // #242 Section 7: real in-place perl -pi…0 calls (unquoted and quoted) and non-matching -a…i…a0.
+    for (const [label, command, expected] of [
+      ["242 P-unquoted", "perl -p" + "i".repeat(262000) + "0 -e 's/a/b/g' input.txt", true],
+      ["242 P-quoted", "perl '-p" + "i".repeat(262000) + "0' -e 's/a/b/g' input.txt", true],
+      ["242 P-adversarial", "perl -e 'print qq(ok)' data -" + "a".repeat(130000) + "i" + "a".repeat(130000) + "0", false],
+    ]) {
+      const started = performance.now();
+      const value = guard.isShellFileWrite(command);
+      const ms = performance.now() - started;
+      console.log(`${label} wall ms=${ms}`);
+      check(`${label}: classified within 2,000 ms`, ms < 2000);
+      check(`${label}: classified as ${expected}`, value === expected);
+    }
   }
   for (const [row, command, expected] of [
     ["R10c", 'echo "x', false],
@@ -2461,6 +2474,63 @@ try {
     ["D3", "sed -n -e p -- '-i'", false],
     ["D3", "perl -e 'print qq(ok)' -- '-i'", false],
     ["D3+", "sed -i -- s/a/b/ f", true],
+    // #242 Section 1: << inside ((...)) is arithmetic, not a heredoc.
+    ["242-1a", "((x=1<<2))\necho x 2>&1 > out.txt", true],
+    ["242-1b", "((x=(1<<2)+1))\necho x 2>&1 > out.txt", true],
+    ["242-1c", "if ((x=1<<2)); then echo x 2>&1 > out.txt; fi", true],
+    ["242-1d", "x=$( ((a=1<<2))\necho y 2>&1 > f )", true],
+    ["242-1e", "((x=1<<2))\necho ok", false],
+    ["242-1f", "((a<(b)))\necho ok", false],
+    // #242 Section 2: writers after compound introducers and inside process substitutions.
+    ["242-2a", "{ echo x >& f; }", true],
+    ["242-2b", "( echo x >& f )", true],
+    ["242-2c", "(echo x >& f)", true],
+    ["242-2d", "if c; then echo x >& f; fi", true],
+    ["242-2e", "while c; do echo x >& f; done", true],
+    ["242-2f", "! echo x >& f", true],
+    ["242-2g", "case x in a) echo x >& f ;; esac", true],
+    ["242-2h", "cat <(echo y > f)", true],
+    ["242-2i", "cat <(echo y >& f)", true],
+    ["242-2j", "echo x >(tee out.txt)", true],
+    ["242-2c1", "{ echo x >&2; }", false],
+    ["242-2c2", "( echo x >&2 )", false],
+    ["242-2c3", "if c; then echo x >&2; fi", false],
+    ["242-2c4", "cat <(echo y)", false],
+    ["242-2c5", "arr=(a b); echo \"${arr[0]}\"", false],
+    // #242 Section 3: unquoted heredoc bodies expand $(...) and backticks; quoted/escaped ones stay data.
+    ["242-3a", "cat <<EOF\n$(echo y > f)\nEOF", true],
+    ["242-3b", "cat <<EOF\n'$(echo y > f)'\nEOF", true],
+    ["242-3c", "cat <<EOF\n`echo y > f`\nEOF", true],
+    ["242-3c1", "cat <<'EOF'\n$(echo y > f)\nEOF", false],
+    ["242-3c2", 'cat <<"EOF"\n$(echo y > f)\nEOF', false],
+    ["242-3c3", "cat <<\\EOF\n$(echo y > f)\nEOF", false],
+    ["242-3c4", "cat <<EOF\n\\$(echo y > f)\nEOF", false],
+    ["242-3c5", "cat <<EOF\n\\`echo y > f\\`\nEOF", false],
+    // #242 Section 4: escaped backticks inside backtick substitutions decode one layer per depth.
+    ["242-4a", "x=`printf %s \\`echo y > f\\` `", true],
+    ["242-4b", "x=`printf %s \\`printf %s \\\\\\`echo y > f\\\\\\`\\``", true],
+    ["242-4c", 'x="`echo \\"hi\\" \\`echo y > f\\``"', true],
+    ["242-4c1", "x=`echo '\\`echo y > f\\`'`", false],
+    // #242 Section 5: sed/perl option values `--` do not prematurely terminate option scanning.
+    ["242-5a", "sed -f -- '-i' f", true],
+    ["242-5b", "sed --file -- '-i' f", true],
+    ["242-5c", "perl -e -- '-i'", true],
+    ["242-5d", "perl -e 'print qq(ok)' -i", true],
+    // #242 Section 6: read-only commands stay allowed (while preserving pre-#168 main perl behavior).
+    ["242-6a", "perl -e 'print qq(ok)' data '-i'", false],
+    ["242-6b", "perl -e 'print qq(ok)' data '-i0'", false],
+    ["242-6c", "perl -I2026 -e 'print qq(ok)'", false],
+    ["242-6d", 'perl -e \'print "x -Mlib2"\'', false],
+    ["242-6m1", "perl -I. -e 'print qq(ok)'", true],
+    ["242-6m2", "perl -MIO::File -e 'print qq(ok)'", true],
+    ["242-6e", "true $\\\n'can\\'t > data'", false],
+    ["242-6f", "echo x 2>&1 >(cat)", false],
+    ["242-6g", "perl -e 'print qq(ok)' data\u00a0-i", false],
+    ["242-6h", 'true $"can\'t > data"', false],
+    ["242-6h+", 'sed $"-i" s/a/b/ f', true],
+    ["242-6i1", "sed -n -f '-i.sed'", false],
+    ["242-6i2", "sed -nf '-i.sed'", false],
+    ["242-6i3", "sed -e'i' f", false],
   ]) {
     const selectionCount = selections.length;
     const result = await toolCall("bash", { command });
