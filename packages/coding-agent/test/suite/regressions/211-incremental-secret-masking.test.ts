@@ -41,6 +41,13 @@ describe("issue #211: incremental secret masking for long streamed answers", () 
 		["trailing unquoted assignment colon across newline", ["password:\n", "supersecret123456\n"]],
 		["trailing quoted key before colon across newline", ['"password"\n', ": supersecret123456\n"]],
 		["trailing bare key alias before colon across newline", ['"key"\n', ": supersecret123456\n"]],
+		["trailing dotted password before equals across newline", ["password.\n", "=secret123456\n"]],
+		["trailing dotted Authorization before colon across newline", ["Authorization.\n", ": secret123456\n"]],
+		["trailing dotted Token before equals across newline", ["Token.\n", "=secret123456\n"]],
+		["trailing dotted api-key before colon across newline", ["api-key.\n", ": secret123456\n"]],
+		["trailing dotted pwd before equals across newline", ["pwd.\n", "=secret123456\n"]],
+		["trailing nested dotted secret before equals across newline", ["x.secret.\n", "=secret123456\n"]],
+		["trailing dotted key followed by ordinary prose settles", ["password.\n", "ok.\n", "next=1\n"]],
 		["URL credentials across chunks", ["https://user:", "pass123456@example.com/path\n"]],
 		[
 			"mid-stream ANSI escape falls back cleanly to exact whole-string mask",
@@ -85,7 +92,10 @@ describe("issue #211: incremental secret masking for long streamed answers", () 
 			"ok;\n",
 			"password=",
 			"password:",
+			"password.",
+			"password.\n",
 			"password = ",
+			"  const item_0 = computeValue_0\n",
 			'"password"',
 			'"key"',
 			'"key":',
@@ -162,6 +172,69 @@ describe("issue #211: incremental secret masking for long streamed answers", () 
 		expect(appendMasker.append("")).toBe(vinciMaskSecrets(expectedText));
 		expect(cumMasker.maskedChars).toBeLessThan(2.5 * expectedText.length);
 		expect(appendMasker.maskedChars).toBeLessThan(2.5 * expectedText.length);
+	});
+
+	test("achieves O(N) work across code lines, repeated password keys, unclosed PEM, unclosed angle, and unclosed interpolation", () => {
+		// 1. 800 code lines ending in identifier characters
+		const codeMasker = new VinciIncrementalMasker();
+		let codeAcc = "";
+		for (let i = 0; i < 800; i++) {
+			const chunk = `  const item_${i} = computeValue_${i}\n`;
+			codeAcc += chunk;
+			codeMasker.mask(codeAcc);
+		}
+		expect(codeMasker.mask(codeAcc)).toBe(vinciMaskSecrets(codeAcc));
+		expect(codeMasker.maskedChars).toBeLessThan(2.5 * codeAcc.length);
+
+		// 2. 800 repeated `password"\n` lines (both single cutPoint and streamed)
+		const pwdMasker = new VinciIncrementalMasker();
+		let pwdAcc = "";
+		for (let i = 0; i < 800; i++) {
+			pwdAcc += 'password"\n';
+			pwdMasker.mask(pwdAcc);
+		}
+		expect(vinciMaskCutPoint(pwdAcc)).toBe(pwdAcc.length - 'password"\n'.length);
+		expect(pwdMasker.mask(pwdAcc)).toBe(vinciMaskSecrets(pwdAcc));
+		expect(pwdMasker.maskedChars).toBeLessThan(2.5 * pwdAcc.length);
+
+		// 3. 800 chunks inside unclosed PEM, then closed
+		const pemMasker = new VinciIncrementalMasker();
+		let pemAcc = "Header.\n-----BEGIN RSA PRIVATE KEY-----\n";
+		pemMasker.mask(pemAcc);
+		for (let i = 0; i < 800; i++) {
+			pemAcc += `MIIEpAIBAAKCAQEA${String(i).padStart(4, "0")}abcdef1234567890abcdef1234567890\n`;
+			pemMasker.mask(pemAcc);
+		}
+		expect(pemMasker.mask(pemAcc)).toBe(vinciMaskSecrets(pemAcc));
+		expect(pemMasker.maskedChars).toBeLessThan(0.2 * pemAcc.length);
+		const pemClosed = `${pemAcc}-----END RSA PRIVATE KEY-----\nDone.\n`;
+		expect(pemMasker.mask(pemClosed)).toBe(vinciMaskSecrets(pemClosed));
+
+		// 4. 800 chunks inside unclosed angle value, then closed
+		const angleMasker = new VinciIncrementalMasker();
+		let angleAcc = "password=<start\n";
+		angleMasker.mask(angleAcc);
+		for (let i = 0; i < 800; i++) {
+			angleAcc += `Line ${i}: normal explanation text with punctuation.\n`;
+			angleMasker.mask(angleAcc);
+		}
+		expect(angleMasker.mask(angleAcc)).toBe(vinciMaskSecrets(angleAcc));
+		expect(angleMasker.maskedChars).toBeLessThan(2.5 * angleAcc.length);
+		const angleClosed = `${angleAcc}>\nDone.\n`;
+		expect(angleMasker.mask(angleClosed)).toBe(vinciMaskSecrets(angleClosed));
+
+		// 5. 800 chunks inside unclosed `${...}` interpolation, then closed
+		const interpMasker = new VinciIncrementalMasker();
+		let interpAcc = `password=${"$"}{FOO:-\n`;
+		interpMasker.mask(interpAcc);
+		for (let i = 0; i < 800; i++) {
+			interpAcc += `line_${i}_payload_still_inside_interp\n`;
+			interpMasker.mask(interpAcc);
+		}
+		expect(interpMasker.mask(interpAcc)).toBe(vinciMaskSecrets(interpAcc));
+		expect(interpMasker.maskedChars).toBeLessThan(0.2 * interpAcc.length);
+		const interpClosed = `${interpAcc}}\nDone.\n`;
+		expect(interpMasker.mask(interpClosed)).toBe(vinciMaskSecrets(interpClosed));
 	});
 
 	test("AssistantMessageComponent incremental rendering matches single-shot rendering under VINCI_CODE=1", async () => {
