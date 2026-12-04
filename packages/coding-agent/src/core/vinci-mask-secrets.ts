@@ -6,6 +6,8 @@
  * the model channel replaces the complete value with its own sentinel.
  */
 
+import { vinciHasControlString, vinciNormaliseMaskText } from "../utils/ansi.ts";
+
 export function vinciMaskEnabled(): boolean {
 	return process.env.VINCI_CODE === "1";
 }
@@ -597,13 +599,25 @@ function shouldPreserveForcedValue(value: string): boolean {
 	return isKnownSentinel(value) || isPlaceholderValue(value) || isSecretReferenceList(value) || isCodeReference(value);
 }
 
+function maskTextCore(text: string, render: SecretRenderer): string {
+	return maskEncodedSecrets(patternMaskSecrets(text, { render }), render);
+}
+
 export function vinciMaskSecrets(text: string, options: VinciMaskSecretsOptions = {}): string {
 	if (!text) return text;
 	const render = options.render ?? displayRenderer;
 	if (options.propertyName && isSecretProperty(options.propertyName)) {
 		return shouldPreserveForcedValue(text) ? text : render(text, "secret");
 	}
-	return maskEncodedSecrets(patternMaskSecrets(text, { render }), render);
+	const direct = maskTextCore(text, render);
+	const normalised = vinciNormaliseMaskText(text);
+	if (normalised !== text) {
+		const maskedNormalised = maskTextCore(normalised, render);
+		if (maskedNormalised !== normalised || vinciHasControlString(text)) {
+			return maskedNormalised;
+		}
+	}
+	return direct;
 }
 
 /** Mask an event or structured value without rewriting JSON punctuation or numeric telemetry. */

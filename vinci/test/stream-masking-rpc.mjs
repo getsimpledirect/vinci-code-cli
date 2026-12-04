@@ -31,6 +31,7 @@ import {
 	isolatedBodyCases,
 	multiLineArguments,
 	multiLineToolCalls,
+	normalisationBypassCases,
 	PLACEHOLDER,
 	partialArgumentTexts,
 	probeBashCallEvents,
@@ -4003,3 +4004,53 @@ test("rpc #224: interrupted non-built-in tool call over-masks cut partial argume
 	assert.equal(transcriptTree?.[0]?.entry?.message?.content?.[0]?.arguments?.note, PLACEHOLDER);
 	assert.equal(transcriptTree?.[0]?.entry?.message?.content?.[0]?.partialJson, PLACEHOLDER);
 });
+
+// #222: control-sequence, zero-width/format, and custom-tool JSON-escaped normalization rows.
+{
+	const { secret, textAndToolCases, customToolRawJsonCases } = normalisationBypassCases();
+	for (const entry of textAndToolCases) {
+		test(`rpc #222 (${entry.shape}): ${entry.label} in assistant stream`, async () => {
+			const { events } = streamEvents([entry.text]);
+			const out = await runRpc(events);
+			assertNoRawSecret(out.stdout, secret, `rpc #222 (${entry.shape}, assistant)`);
+			if (entry.expectsPlaceholder) {
+				assert.ok(out.stdout.includes(PLACEHOLDER), `rpc #222 (${entry.shape}, assistant): expected placeholder`);
+			}
+			assertCompleted(out, ["message_end"], `rpc #222 (${entry.shape}, assistant)`);
+		});
+		if (entry.testTool) {
+			test(`rpc #222 (${entry.shape}): ${entry.label} in tool output`, async () => {
+				const out = await runRpc(probeToolResultEvents([{ type: "text", text: entry.text }], {}));
+				assertNoRawSecret(out.stdout, secret, `rpc #222 (${entry.shape}, tool)`);
+				if (entry.expectsPlaceholder) {
+					assert.ok(out.stdout.includes(PLACEHOLDER), `rpc #222 (${entry.shape}, tool): expected placeholder`);
+				}
+				assertCompleted(out, ["tool_execution_end"], `rpc #222 (${entry.shape}, tool)`);
+			});
+		}
+	}
+	for (const entry of customToolRawJsonCases) {
+		test(`rpc #222 (${entry.shape}): ${entry.label}`, async () => {
+			const { events, final } = toolCallEvents("extension_tool", [entry.rawJson], { keepPartialOnEnd: true, finals: true });
+			const entries = [{ type: "message", id: "e-raw-json", parentId: null, timestamp: "2026-01-01T00:00:00.000Z", message: final }];
+			const tree = [{ entry: entries[0], children: [] }];
+			let transcriptMessages;
+			let transcriptTree;
+			const out = await runRpc(events, {
+				state: {
+					messages: [final],
+					sessionManager: { getEntries: () => entries, getTree: () => tree, getLeafId: () => "e-raw-json" },
+				},
+				during: async ({ send }) => {
+					transcriptMessages = (await send({ type: "get_messages" })).response.data.messages;
+					transcriptTree = (await send({ type: "get_tree" })).response.data.tree;
+				},
+			});
+			assertNoRawSecret(out.stdout, secret, `rpc #222 (${entry.shape})`);
+			assert.ok(out.stdout.includes(PLACEHOLDER), `rpc #222 (${entry.shape}): expected placeholder`);
+			assert.ok(!JSON.stringify(transcriptMessages).includes(secret), `rpc #222 (${entry.shape}): get_messages must mask secret`);
+			assert.ok(!JSON.stringify(transcriptTree).includes(secret), `rpc #222 (${entry.shape}): get_tree must mask secret`);
+			assertCompleted(out, ["message_end", "turn_end", "agent_end"], `rpc #222 (${entry.shape})`);
+		});
+	}
+}

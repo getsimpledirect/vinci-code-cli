@@ -89,7 +89,7 @@
 
 import { types } from "node:util";
 import { vinciCanonicalToolName } from "@earendil-works/pi-agent-core";
-import { stripAnsi, vinciStripControlText } from "../utils/ansi.ts";
+import { vinciNormaliseMaskText } from "../utils/ansi.ts";
 import { sanitizeBinaryOutput } from "../utils/shell.ts";
 import { vinciMaskJson, vinciMaskSecrets } from "./vinci-mask-secrets.ts";
 
@@ -374,12 +374,11 @@ const VIEW_MASKED_TOOLS = new Set(["bash", "read", "grep", "find", "ls", "edit",
 type Json = any;
 
 /**
- * A body normalised as the view normalises it before masking: terminal control strings and sequences stripped
- * (vinciStripControlText, the assistant error view's own normaliser, then stripAnsi), then carriage returns
- * removed.
+ * A body normalised as the view normalises it before masking: Unicode zero-width/format characters stripped,
+ * terminal control strings and control bytes stripped (vinciNormaliseMaskText), and carriage returns removed.
  */
 export function vinciNormaliseForMask(text: string): string {
-	return stripAnsi(vinciStripControlText(text)).replace(/\r/g, "");
+	return vinciNormaliseMaskText(text);
 }
 
 /** Property names vinciMaskJson treats as secret (it masks every value under one), as already asked. */
@@ -581,9 +580,9 @@ function isTextPart(part: Json): boolean {
 	return part?.type === "text" && typeof part.text === "string";
 }
 
-/** One text part of tool output normalised as getTextOutput normalises it: stripAnsi, binary filter, CR removal. */
+/** One text part of tool output normalised before masking: full control/format normalisation then binary filter. */
 function normaliseToolText(text: string): string {
-	return sanitizeBinaryOutput(stripAnsi(text)).replace(/\r/g, "");
+	return sanitizeBinaryOutput(vinciNormaliseForMask(text));
 }
 
 /**
@@ -2118,7 +2117,7 @@ export function vinciMaskViewLastAssistantText(
 		if (message.stopReason === "aborted" && Array.isArray(message.content) && message.content.length === 0) continue;
 		last = message;
 	}
-	if (cutFromIndex(last) < 0) return vinciMaskSecrets(text);
+	if (cutFromIndex(last) < 0) return vinciMaskSecrets(vinciNormaliseForMask(text));
 	const view = vinciMaskViewMessage(last, stream);
 	return view.content
 		.filter((block: Json) => block?.type === "text" && typeof block.text === "string")

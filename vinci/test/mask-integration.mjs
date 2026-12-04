@@ -924,6 +924,49 @@ console.log(`\nmask-integration: ${pass}/${pass} checks passed (real vinciMaskSe
     checks++;
   }
 
+  // #222: direct view masker normalises control-sequence and zero-width split secrets while keeping benign formatting.
+  {
+    const tok = `vinci_live_${"z9x8c7v6b5n4m3k2j1h0g9f8d7"}`;
+    const controlSplitCases = [
+      ["7-bit DCS", `pass\x1bPignored\x1b\\word=${tok}`, true],
+      ["7-bit APC", `pass\x1b_ignored\x1b\\word=${tok}`, true],
+      ["7-bit PM", `pass\x1b^ignored\x1b\\word=${tok}`, true],
+      ["7-bit SOS", `pass\x1bXignored\x1b\\word=${tok}`, true],
+      ["unterminated OSC", `password=${tok}\x1b]0;title`, true],
+      ["C1 DCS", `pass\x90ignored\x9cword=${tok}`, true],
+      ["C1 OSC", `pass\x9d0;title\x9cword=${tok}`, true],
+      ["C1 NEL", `pass\x85word=${tok}`, true],
+      ["CSI >4 digits", `pass\x1b[12345mword=${tok}`, true],
+      ["C1 CSI >4 digits", `pass\x9b12345mword=${tok}`, true],
+      ["C0 NUL", `pass\x00word=${tok}`, true],
+      ["DEL", `pass\x7fword=${tok}`, true],
+      ["ZWSP", `pass\u200bword=${tok}`, true],
+      ["ZWNJ", `pass\u200cword=${tok}`, true],
+      ["ZWJ", `pass\u200dword=${tok}`, true],
+      ["BOM", `pass\ufeffword=${tok}`, true],
+      ["bidi override", `pass\u202eword=${tok}`, true],
+      ["soft hyphen", `pass\u00adword=${tok}`, true],
+      ["CGJ", `pass\u034fword=${tok}`, true],
+    ];
+    for (const [label, input] of controlSplitCases) {
+      const masked = vinciMaskSecrets(input);
+      if (masked.includes(tok)) {
+        failures.push(`#222 direct view [${label}] leaked secret: ${JSON.stringify(masked)}`);
+      }
+      checks++;
+    }
+    const ansiBenign = "\x1b[32mBuild passed\x1b[0m";
+    if (vinciMaskSecrets(ansiBenign) !== ansiBenign) {
+      failures.push(`#222 benign ANSI color prose was unexpectedly altered: ${JSON.stringify(vinciMaskSecrets(ansiBenign))}`);
+    }
+    checks++;
+    const emojiBenign = "Done \u{1f469}\u200d\u{1f4bb}";
+    if (vinciMaskSecrets(emojiBenign) !== emojiBenign) {
+      failures.push(`#222 benign ZWJ emoji was unexpectedly altered: ${JSON.stringify(vinciMaskSecrets(emojiBenign))}`);
+    }
+    checks++;
+  }
+
   console.log(`shared-mask matrix: ${checks - failures.length}/${checks} checks passed`);
   assert.deepEqual(failures, [], `shared-mask failures:\n${failures.join("\n")}`);
 }
