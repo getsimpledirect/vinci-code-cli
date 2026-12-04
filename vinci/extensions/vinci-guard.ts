@@ -526,6 +526,8 @@ function commandBody(segment: string): string {
 const WRITER_WRAPPER = /^(?:builtin|exec|eval|command|sudo|env|nohup|time|xargs)(?=\s)/i;
 const WRAPPER_ARGUMENT = /^\s+(?:-\S*|[A-Za-z_][A-Za-z0-9_]*=(?:[^\s"']+|"[^"]*"|'[^']*'))(?=\s)/;
 const NESTED_SHELL = /^(?:[^\s]*\/)?(?:sh|bash|zsh|dash|ksh|fish)$/i;
+const FISH_SHELL = /^(?:[^\s]*\/)?fish$/i;
+const FISH_LONG_VALUED = new Set(["--debug", "--debug-output", "--debug-stack-frames", "--features", "--profile", "--profile-startup"]);
 const MAX_WRITER_DEPTH = 4;
 /** Wrapper options that take the NEXT word as their value. */
 const WRAPPER_VALUED: Record<string, RegExp> = {
@@ -558,10 +560,46 @@ function writerBody(segment: string, peelXargs = true): string {
   return body;
 }
 
-/** The text a segment hands to another shell parser: `sh -c '<text>'` (also -lc, -ec, …) or the
- * arguments of `eval`, after wrapper peeling. undefined when the segment runs no such text. */
-function nestedShellText(segment: string): string | undefined {
-  const words = shellWords(segment);
+/** Extract command text passed to `fish` via `-c`/`--command` or `-C`/`--init-command`. */
+function extractFishShellText(words: readonly string[], start: number): string | undefined {
+  let noexec = false;
+  const commands: string[] = [];
+  for (let index = start + 1; index < words.length; index++) {
+    const word = words[index];
+    if (word === "-" || word === "--" || !word.startsWith("-")) break;
+    if (word.startsWith("--")) {
+      const eq = word.indexOf("=");
+      const name = (eq === -1 ? word : word.slice(0, eq)).toLowerCase();
+      const attached = eq === -1 ? undefined : word.slice(eq + 1);
+      if (name === "--command" || name === "--init-command") {
+        if (attached !== undefined) commands.push(attached);
+        else if (index + 1 < words.length) commands.push(words[++index]);
+      } else if (name === "--no-execute") {
+        noexec = true;
+      } else if (FISH_LONG_VALUED.has(name) && attached === undefined) {
+        index++;
+      }
+      continue;
+    }
+    for (let j = 1; j < word.length; j++) {
+      const ch = word[j];
+      if (ch === "c" || ch === "C") {
+        if (j + 1 < word.length) commands.push(word.slice(j + 1));
+        else if (index + 1 < words.length) commands.push(words[++index]);
+        break;
+      }
+      if (ch === "d" || ch === "o" || ch === "f" || ch === "p") {
+        if (j === word.length - 1) index++;
+        break;
+      }
+      if (ch === "n") noexec = true;
+    }
+  }
+  return !noexec && commands.length > 0 ? commands.join("\n") : undefined;
+}
+
+/** Shared wrapper peeling and nested-shell option scan on already split/tokenized words. */
+function extractNestedShellText(words: readonly string[]): string | undefined {
   let start = 0;
   for (let depth = 0; depth < 8; depth++) {
     while (start < words.length && /^[A-Za-z_]\w*=/.test(words[start])) start++;
@@ -577,6 +615,7 @@ function nestedShellText(segment: string): string | undefined {
     start = index;
   }
   if (!NESTED_SHELL.test(words[start] ?? "")) return undefined;
+  if (FISH_SHELL.test(words[start] ?? "")) return extractFishShellText(words, start);
   // The command text is the first operand after all options (`bash -c -x 'text'`, `bash -c -- 'text'`).
   // -n and `-o noexec` only check syntax unless a later +n / `+o noexec` turns execution back on.
   // Option names are read the zsh way (case, `_` and each `no` prefix): `+o NO_EXEC`, `-o exec`.
@@ -619,6 +658,12 @@ function nestedShellText(segment: string): string | undefined {
     index += values;
   }
   return undefined;
+}
+
+/** The text a segment hands to another shell parser: `sh -c '<text>'` (also -lc, -ec, …) or the
+ * arguments of `eval`, after wrapper peeling. undefined when the segment runs no such text. */
+function nestedShellText(segment: string): string | undefined {
+  return extractNestedShellText(shellWords(segment));
 }
 
 /**
@@ -1257,56 +1302,7 @@ function tokenWriterWords(words: string[], peelXargs = true): string[] {
 
 /** The same nested-shell option handling as nestedShellText, on already decoded token words. */
 function tokenNestedShellText(words: string[]): string | undefined {
-  let start = 0;
-  for (let depth = 0; depth < 8; depth++) {
-    while (start < words.length && /^[A-Za-z_]\w*=/.test(words[start])) start++;
-    const executable = words[start] ?? "";
-    if (/^eval$/i.test(executable)) return words.slice(words[start + 1] === "--" ? start + 2 : start + 1).join(" ");
-    if (!/^(?:builtin|exec|command|sudo|env|nohup|time|xargs)$/i.test(executable)) break;
-    let index = start + 1;
-    while (index < words.length && (words[index].startsWith("-") || /^[A-Za-z_]\w*=/.test(words[index]))) {
-      if (/^command$/i.test(executable) && /^-p*[vV][pvV]*$/.test(words[index])) return undefined;
-      if (wrapperTakesValue(executable, words[index])) index++;
-      index++;
-    }
-    start = index;
-  }
-  if (!NESTED_SHELL.test(words[start] ?? "")) return undefined;
-  let noexec = false;
-  let command = false;
-  for (let index = start + 1; index < words.length; index++) {
-    const word = words[index];
-    if (word === "-" || word === "--") return command && !noexec ? words[index + 1] : undefined;
-    if (!/^[-+]/.test(word)) return command && !noexec ? word : undefined;
-    if (word.startsWith("--")) {
-      if (word === "--rcfile" || word === "--init-file") index++;
-      continue;
-    }
-    const letters = word.slice(1);
-    if (!/^[A-Za-z]+$/.test(letters)) return undefined;
-    const on = word.startsWith("-");
-    let values = 0;
-    for (const letter of letters) {
-      if (letter === "o" || letter === "O") {
-        values++;
-        if (letter === "o") {
-          let name = (words[index + values] ?? "").toLowerCase().replaceAll("_", "");
-          let set = on;
-          while (name.startsWith("no")) {
-            name = name.slice(2);
-            set = !set;
-          }
-          if (name === "exec") noexec = !set;
-        }
-      } else if (letter === "n") {
-        noexec = on;
-      } else if (letter === "c") {
-        command = true;
-      }
-    }
-    index += values;
-  }
-  return undefined;
+  return extractNestedShellText(words);
 }
 
 /** True when a GNU `sed` long option takes the next word as its value (`-e`, `-f`, `-l` long forms without `=`). */
