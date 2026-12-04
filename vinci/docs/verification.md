@@ -139,11 +139,20 @@ The three fixes are the three flaws, in order. The shape is right; it leaks at e
   latch, because the commit *is* the deliverable; `git push`, `gh`, and anything network-shaped stay
   reserved (the worker daemon publishes). Interactively every gate is unchanged.
 - **Per-turn limit stops** — when the action ceiling or the read-only navigation ceiling stops a
-  turn, the stop sentence names the limit it reached, with the number taken from
-  `TURN_CALL_CEILING` / `READ_ONLY_NAVIGATION_CEILING`; only in the interactive terminal (`ctx.mode`
-  `tui`) does it add that a typed `continue` starts a fresh turn, the one case where
-  `typedContinueGrantsFreshTurn` resets both budgets (the per-turn budgets and stop latches, not
-  verification state).
+  turn, the **recorded** stop sentence (`actionLimitStopReason` / `navigationLimitStopReason`) names
+  the limit reached (`TURN_CALL_CEILING` / `READ_ONLY_NAVIGATION_CEILING`), while the live in-turn
+  UI warning omits the `continue` hint (because typing `continue` mid-stream carries
+  `streamingBehavior` and keeps the spent budget, and tells the user to press `Escape` to
+  interrupt) and the blocked tool call itself returns ordinary tool-refusal output. The recorded
+  stop sentence adds `" Type continue to start a fresh turn on the same task."` only in the
+  interactive terminal (`ctx.mode === "tui"`), never in print, JSON, or RPC mode. However,
+  `typedContinueGrantsFreshTurn` checks only `event.source === "interactive" && !event.streamingBehavior`:
+  an idle bare `continue` starts a fresh turn in both the interactive terminal and print/JSON runs
+  (whose prompts default to `source: "interactive"`), whereas a mid-stream `continue`
+  (`streamingBehavior` set), an RPC `continue` (`source: "rpc"`), or an extension continuation keeps
+  the spent budget. A qualifying idle `continue` resets per-turn counters, stop latches, and
+  repeat/fixation maps (`seen`, `lastResultSig`, `failedMutationCalls`, `recent`) while preserving
+  `task` and verification state.
 - **Source ownership** — `vinci-scope.ts` treats `node_modules` as read-only diagnostic evidence,
   blocks direct edits there, and mechanically appends bounded `git grep` evidence for tracked project
   imports, wrappers, and configuration before a project-level fix. A mutation is blocked until every
