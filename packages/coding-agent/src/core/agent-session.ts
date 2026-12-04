@@ -279,6 +279,21 @@ const DISPOSE_INVALIDATION_TIMEOUT_MS = 5_000;
 /** The terminal deliveries whose handlers the current async call chain runs inside, if any. */
 const heldAgentEndDelivery = new AsyncLocalStorage<ReadonlySet<Promise<void>>>();
 
+interface DeferredNestedPrompt {
+	ready: boolean;
+	text?: string;
+	images?: ImageContent[];
+	streamingBehavior?: "steer" | "followUp";
+}
+
+interface PromptPreflightState {
+	token: object;
+	nested: DeferredNestedPrompt[];
+}
+
+/** The prompt preflight scopes whose handlers the current async call chain runs inside, if any. */
+const promptPreflightContext = new AsyncLocalStorage<ReadonlySet<object>>();
+
 // ============================================================================
 // AgentSession Class
 // ============================================================================
@@ -302,6 +317,10 @@ export class AgentSession {
 	private _followUpMessages: string[] = [];
 	/** Messages queued to be included with the next user prompt as context ("asides"). */
 	private _pendingNextTurnMessages: CustomMessage[] = [];
+	/** FIFO gate serializing prompt preflight in submission order without holding across LLM streaming (#188). */
+	private _promptPreflightTail: Promise<void> = Promise.resolve();
+	/** Currently active preflight scope owning the FIFO gate, if any. */
+	private _activePromptPreflight: PromptPreflightState | undefined = undefined;
 
 	// Compaction state
 	private _compactionAbortController: AbortController | undefined = undefined;
@@ -1387,163 +1406,397 @@ export class AgentSession {
 	async prompt(text: string, options?: PromptOptions): Promise<void> {
 		const expandPromptTemplates = options?.expandPromptTemplates ?? true;
 		const preflightResult = options?.preflightResult;
-		let messages: AgentMessage[] | undefined;
 
-		try {
-			// Handle extension commands first (execute immediately, even during streaming)
-			// Extension commands manage their own LLM interaction via pi.sendMessage()
-			if (expandPromptTemplates && text.startsWith("/")) {
+		// Handle extension commands first (execute immediately, even during streaming)
+		// Extension commands manage their own LLM interaction via pi.sendMessage()
+		if (expandPromptTemplates && text.startsWith("/")) {
+			try {
 				const handled = await this._tryExecuteExtensionCommand(text);
 				if (handled) {
-					// Extension command executed, no prompt to send
 					preflightResult?.(true);
 					return;
 				}
+			} catch (error) {
+				preflightResult?.(false);
+				throw error;
+			}
+		}
+
+		// Nested prompt() invoked from inside an active preflight handler (e.g. `input` or
+		// `before_agent_start`) cannot await the outer preflight gate without deadlocking (#188).
+		const store = promptPreflightContext.getStore();
+		const activePreflight = this._activePromptPreflight;
+		const inActivePreflight = activePreflight !== undefined && store?.has(activePreflight.token) === true;
+		if (inActivePreflight) {
+			if (options?.streamingBehavior) {
+				// Reserve submission order before any await (recursive nested calls append behind).
+				const slot: DeferredNestedPrompt = { ready: false };
+				activePreflight.nested.push(slot);
+				try {
+					const resolved = await this._runInputAndExpand(text, options, expandPromptTemplates, true);
+					if (!resolved) {
+						preflightResult?.(true);
+						return;
+					}
+					if (!this.isStreaming) {
+						this._validateModelAndAuth();
+					}
+					slot.text = resolved.text;
+					slot.images = resolved.images;
+					slot.streamingBehavior = options.streamingBehavior;
+					slot.ready = true;
+					preflightResult?.(true);
+					return;
+				} catch (error) {
+					preflightResult?.(false);
+					throw error;
+				}
 			}
 
+			// Nested plain prompt (no streamingBehavior) gets its own isolated preflight token so
+			// follow-ups queued from its own input/before_agent_start attach to it, while its
+			// subsequent agent_end handlers (once _activePromptPreflight is restored) do not match
+			// the suspended outer preflight and still avoid deadlocking on _promptPreflightTail (#188).
+			const childState: PromptPreflightState = { token: {}, nested: [] };
+			const childChain = new Set<object>([childState.token]);
+			this._activePromptPreflight = childState;
+			let runPromise: Promise<void> | undefined;
+			let caughtError: { error: unknown } | undefined;
+			try {
+				({ runPromise, caughtError } = await promptPreflightContext.run(childChain, () =>
+					this._executePromptBody(
+						text,
+						options,
+						expandPromptTemplates,
+						preflightResult,
+						childState,
+						activePreflight,
+					),
+				));
+			} finally {
+				if (this._activePromptPreflight === childState) {
+					this._activePromptPreflight = activePreflight;
+				}
+			}
+			if (runPromise) await runPromise;
+			if (caughtError) throw caughtError.error;
+			return;
+		}
+
+		// If invoked from inside a suspended outer preflight (for example, `agent_end` of a nested
+		// plain prompt started inside an outer `input` handler), do not wait on `_promptPreflightTail`,
+		// which the outer prompt is still holding while awaiting the nested prompt.
+		if (store && store.size > 0) {
+			const { runPromise, caughtError } = await this._executePromptBody(
+				text,
+				options,
+				expandPromptTemplates,
+				preflightResult,
+				undefined,
+				undefined,
+			);
+			if (runPromise) await runPromise;
+			if (caughtError) throw caughtError.error;
+			return;
+		}
+
+		// Serialize preflight in submission order (released as soon as agent streaming begins or the
+		// input is handled/queued), so concurrent prompts do not overtake across async handlers (#188).
+		const prior = this._promptPreflightTail;
+		let releasePreflight!: () => void;
+		this._promptPreflightTail = new Promise<void>((resolve) => {
+			releasePreflight = resolve;
+		});
+		await prior;
+
+		const preflightState: PromptPreflightState = { token: {}, nested: [] };
+		const prevActive = this._activePromptPreflight;
+		this._activePromptPreflight = preflightState;
+		const chain = new Set(promptPreflightContext.getStore());
+		chain.add(preflightState.token);
+
+		let runPromise: Promise<void> | undefined;
+		let caughtError: { error: unknown } | undefined;
+		try {
+			({ runPromise, caughtError } = await promptPreflightContext.run(chain, () =>
+				this._executePromptBody(text, options, expandPromptTemplates, preflightResult, preflightState, prevActive),
+			));
+		} finally {
+			if (this._activePromptPreflight === preflightState) {
+				this._activePromptPreflight = prevActive;
+			}
+			releasePreflight();
+		}
+
+		if (runPromise) {
+			await runPromise;
+		}
+		if (caughtError) {
+			throw caughtError.error;
+		}
+	}
+
+	private async _runInputAndExpand(
+		text: string,
+		options: PromptOptions | undefined,
+		expandPromptTemplates: boolean,
+		passStreamingBehavior: boolean,
+	): Promise<{ text: string; images: ImageContent[] | undefined } | undefined> {
+		let currentText = text;
+		let currentImages = options?.images;
+		if (this._extensionRunner.hasHandlers("input")) {
+			const inputResult = await this._extensionRunner.emitInput(
+				currentText,
+				currentImages,
+				options?.source ?? "interactive",
+				passStreamingBehavior ? options?.streamingBehavior : undefined,
+			);
+			if (inputResult.action === "handled") {
+				return undefined;
+			}
+			if (inputResult.action === "transform") {
+				currentText = inputResult.text;
+				currentImages = inputResult.images ?? currentImages;
+			}
+		}
+
+		let expandedText = currentText;
+		if (expandPromptTemplates) {
+			expandedText = this._expandSkillCommand(expandedText);
+			expandedText = expandPromptTemplate(expandedText, [...this.promptTemplates]);
+		}
+		return { text: expandedText, images: currentImages };
+	}
+
+	private _validateModelAndAuth(): void {
+		if (!this.model) {
+			throw new Error(formatNoModelSelectedMessage());
+		}
+
+		if (!this._modelRegistry.hasConfiguredAuth(this.model)) {
+			const isOAuth = this._modelRegistry.isUsingOAuth(this.model);
+			if (isOAuth) {
+				throw new Error(
+					`Authentication failed for "${this.model.provider}". ` +
+						`Credentials may have expired or network is unavailable. ` +
+						`Run '/login ${this.model.provider}' to re-authenticate.`,
+				);
+			}
+			throw new Error(formatNoApiKeyFoundMessage(this.model.provider));
+		}
+	}
+
+	private async _preparePromptMessages(expandedText: string, currentImages?: ImageContent[]): Promise<AgentMessage[]> {
+		// Flush any pending bash messages before the new prompt
+		this._flushPendingBashMessages();
+
+		// Validate model and auth
+		this._validateModelAndAuth();
+
+		// Backoff is idle: a submitted prompt starts a separate request.
+		// Usually a no-op after the settle before emitInput; it covers a held retry that an input handler started.
+		if (this._heldRetryAgentEndMessages || this._heldRetryAgentEndRelease) {
+			await this._settleIdleHeldRetry("new-input");
+		}
+
+		// Check if we need to compact before sending (catches aborted responses).
+		// The user's new prompt is sent below, so do not call agent.continue() here.
+		const lastAssistant = this._findLastAssistantMessage();
+		if (lastAssistant) {
+			await this._checkCompaction(lastAssistant, false);
+		}
+
+		const messages: AgentMessage[] = [];
+		const userContent: (TextContent | ImageContent)[] = [{ type: "text", text: expandedText }];
+		if (currentImages) {
+			userContent.push(...currentImages);
+		}
+		messages.push({
+			role: "user",
+			content: userContent,
+			timestamp: Date.now(),
+		});
+
+		// Inject any pending "nextTurn" messages as context alongside the user message
+		for (const msg of this._pendingNextTurnMessages) {
+			messages.push(msg);
+		}
+		this._pendingNextTurnMessages = [];
+
+		// Emit before_agent_start extension event
+		const result = await this._extensionRunner.emitBeforeAgentStart(
+			expandedText,
+			currentImages,
+			this._baseSystemPrompt,
+			this._baseSystemPromptOptions,
+		);
+		// Add all custom messages from extensions
+		if (result?.messages) {
+			for (const msg of result.messages) {
+				messages.push({
+					role: "custom",
+					customType: msg.customType,
+					// Untyped extensions can pass null/missing content; normalize at ingestion.
+					content: msg.content ?? [],
+					display: msg.display,
+					details: msg.details,
+					timestamp: Date.now(),
+				});
+			}
+		}
+		// Apply extension-modified system prompt, or reset to base
+		if (result?.systemPrompt !== undefined) {
+			this._systemPromptOverride = result.systemPrompt;
+			this.agent.state.systemPrompt = result.systemPrompt;
+		} else {
+			// Ensure we're using the base prompt (in case previous turn had modifications)
+			this._systemPromptOverride = undefined;
+			this.agent.state.systemPrompt = this._baseSystemPrompt;
+		}
+		return messages;
+	}
+
+	private _queueNestedSync(preflightState: PromptPreflightState | undefined, startIndex: number): void {
+		if (!preflightState) return;
+		let i = startIndex;
+		while (i < preflightState.nested.length) {
+			const entry = preflightState.nested[i++];
+			if (!entry.ready || entry.text === undefined) continue;
+			if (entry.streamingBehavior === "followUp") {
+				this._queueFollowUpSync(entry.text, entry.images);
+			} else {
+				this._queueSteerSync(entry.text, entry.images);
+			}
+		}
+	}
+
+	private _launchRunAndDrainNested(
+		messages: AgentMessage[],
+		preflightState: PromptPreflightState | undefined,
+		restoreActive: PromptPreflightState | undefined,
+		nestedStartIndex: number,
+	): Promise<void> {
+		// Clear _activePromptPreflight before starting the agent loop so synchronous/microtask
+		// agent_end handlers never observe this completed preflight as active, and queue all
+		// deferred nested prompts synchronously before yielding so fast streams see them in time.
+		if (preflightState && this._activePromptPreflight === preflightState) {
+			this._activePromptPreflight = restoreActive;
+		}
+		const runPromise = this._runAgentPrompt(messages);
+		runPromise.catch(() => {});
+		this._queueNestedSync(preflightState, nestedStartIndex);
+		return runPromise;
+	}
+
+	private async _prepareFirstReadyNested(
+		preflightState: PromptPreflightState | undefined,
+	): Promise<{ firstIdx: number; messages: AgentMessage[] } | undefined> {
+		if (!preflightState || preflightState.nested.length === 0) {
+			return undefined;
+		}
+		const firstIdx = preflightState.nested.findIndex((entry) => entry.ready && entry.text !== undefined);
+		if (firstIdx === -1) {
+			return undefined;
+		}
+		const first = preflightState.nested[firstIdx];
+		const messages = await this._preparePromptMessages(first.text!, first.images);
+		return { firstIdx, messages };
+	}
+
+	private async _executePromptBody(
+		text: string,
+		options: PromptOptions | undefined,
+		expandPromptTemplates: boolean,
+		preflightResult: ((success: boolean) => void) | undefined,
+		preflightState: PromptPreflightState | undefined,
+		restoreActive: PromptPreflightState | undefined,
+	): Promise<{ runPromise?: Promise<void>; caughtError?: { error: unknown } }> {
+		let messages: AgentMessage[] | undefined;
+		let promoted: { firstIdx: number; messages: AgentMessage[] } | undefined;
+		let wasHandled = false;
+		let wasQueued = false;
+
+		try {
 			// Backoff is idle: settle the held run before input handlers see the new prompt, so its
 			// terminal outcome is classified with its own state (a handler may reset per-request state).
 			if (!this.isStreaming && (this._heldRetryAgentEndMessages || this._heldRetryAgentEndRelease)) {
 				await this._settleIdleHeldRetry("new-input");
 			}
 
-			// Emit input event for extension interception (before skill/template expansion)
-			let currentText = text;
-			let currentImages = options?.images;
-			if (this._extensionRunner.hasHandlers("input")) {
-				const inputResult = await this._extensionRunner.emitInput(
-					currentText,
-					currentImages,
-					options?.source ?? "interactive",
-					this.isStreaming ? options?.streamingBehavior : undefined,
-				);
-				if (inputResult.action === "handled") {
-					preflightResult?.(true);
-					return;
+			const resolved = await this._runInputAndExpand(text, options, expandPromptTemplates, this.isStreaming);
+			if (!resolved) {
+				wasHandled = true;
+				if (!this.isStreaming) {
+					promoted = await this._prepareFirstReadyNested(preflightState);
 				}
-				if (inputResult.action === "transform") {
-					currentText = inputResult.text;
-					currentImages = inputResult.images ?? currentImages;
-				}
-			}
-
-			// Expand skill commands (/skill:name args) and prompt templates (/template args)
-			let expandedText = currentText;
-			if (expandPromptTemplates) {
-				expandedText = this._expandSkillCommand(expandedText);
-				expandedText = expandPromptTemplate(expandedText, [...this.promptTemplates]);
-			}
-
-			// If streaming, queue via steer() or followUp() based on option
-			if (this.isStreaming) {
+				preflightResult?.(true);
+			} else if (this.isStreaming) {
+				// If streaming, queue via steer() or followUp() based on option
 				if (!options?.streamingBehavior) {
 					throw new Error(
 						"Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message.",
 					);
 				}
 				if (options.streamingBehavior === "followUp") {
-					await this._queueFollowUp(expandedText, currentImages);
+					this._queueFollowUpSync(resolved.text, resolved.images);
 				} else {
-					await this._queueSteer(expandedText, currentImages);
+					this._queueSteerSync(resolved.text, resolved.images);
 				}
 				preflightResult?.(true);
-				return;
-			}
-
-			// Flush any pending bash messages before the new prompt
-			this._flushPendingBashMessages();
-
-			// Validate model
-			if (!this.model) {
-				throw new Error(formatNoModelSelectedMessage());
-			}
-
-			if (!this._modelRegistry.hasConfiguredAuth(this.model)) {
-				const isOAuth = this._modelRegistry.isUsingOAuth(this.model);
-				if (isOAuth) {
-					throw new Error(
-						`Authentication failed for "${this.model.provider}". ` +
-							`Credentials may have expired or network is unavailable. ` +
-							`Run '/login ${this.model.provider}' to re-authenticate.`,
-					);
-				}
-				throw new Error(formatNoApiKeyFoundMessage(this.model.provider));
-			}
-
-			// Backoff is idle: a submitted prompt starts a separate request.
-			// Usually a no-op after the settle before emitInput; it covers a held retry that an input handler started.
-			if (this._heldRetryAgentEndMessages || this._heldRetryAgentEndRelease) {
-				await this._settleIdleHeldRetry("new-input");
-			}
-
-			// Check if we need to compact before sending (catches aborted responses).
-			// The user's new prompt is sent below, so do not call agent.continue() here.
-			const lastAssistant = this._findLastAssistantMessage();
-			if (lastAssistant) {
-				await this._checkCompaction(lastAssistant, false);
-			}
-
-			// Build messages array (custom message if any, then user message)
-			messages = [];
-
-			// Add user message
-			const userContent: (TextContent | ImageContent)[] = [{ type: "text", text: expandedText }];
-			if (currentImages) {
-				userContent.push(...currentImages);
-			}
-			messages.push({
-				role: "user",
-				content: userContent,
-				timestamp: Date.now(),
-			});
-
-			// Inject any pending "nextTurn" messages as context alongside the user message
-			for (const msg of this._pendingNextTurnMessages) {
-				messages.push(msg);
-			}
-			this._pendingNextTurnMessages = [];
-
-			// Emit before_agent_start extension event
-			const result = await this._extensionRunner.emitBeforeAgentStart(
-				expandedText,
-				currentImages,
-				this._baseSystemPrompt,
-				this._baseSystemPromptOptions,
-			);
-			// Add all custom messages from extensions
-			if (result?.messages) {
-				for (const msg of result.messages) {
-					messages.push({
-						role: "custom",
-						customType: msg.customType,
-						// Untyped extensions can pass null/missing content; normalize at ingestion.
-						content: msg.content ?? [],
-						display: msg.display,
-						details: msg.details,
-						timestamp: Date.now(),
-					});
-				}
-			}
-			// Apply extension-modified system prompt, or reset to base
-			if (result?.systemPrompt !== undefined) {
-				this._systemPromptOverride = result.systemPrompt;
-				this.agent.state.systemPrompt = result.systemPrompt;
+				wasQueued = true;
 			} else {
-				// Ensure we're using the base prompt (in case previous turn had modifications)
-				this._systemPromptOverride = undefined;
-				this.agent.state.systemPrompt = this._baseSystemPrompt;
+				messages = await this._preparePromptMessages(resolved.text, resolved.images);
+				preflightResult?.(true);
 			}
 		} catch (error) {
 			preflightResult?.(false);
-			throw error;
+			if (!this.isStreaming && !wasHandled && preflightState) {
+				try {
+					const fallbackPromoted = await this._prepareFirstReadyNested(preflightState);
+					if (fallbackPromoted) {
+						const runPromise = this._launchRunAndDrainNested(
+							fallbackPromoted.messages,
+							preflightState,
+							restoreActive,
+							fallbackPromoted.firstIdx + 1,
+						);
+						return { runPromise, caughtError: { error } };
+					}
+				} catch {
+					// Keep the primary preflight error.
+				}
+			}
+			return { caughtError: { error } };
 		}
 
+		if (wasHandled) {
+			if (this.isStreaming) {
+				this._queueNestedSync(preflightState, 0);
+				return {};
+			}
+			if (!promoted) {
+				return {};
+			}
+			return {
+				runPromise: this._launchRunAndDrainNested(
+					promoted.messages,
+					preflightState,
+					restoreActive,
+					promoted.firstIdx + 1,
+				),
+			};
+		}
+		if (wasQueued) {
+			this._queueNestedSync(preflightState, 0);
+			return {};
+		}
 		if (!messages) {
-			return;
+			return {};
 		}
 
-		preflightResult?.(true);
-		await this._runAgentPrompt(messages);
+		return {
+			runPromise: this._launchRunAndDrainNested(messages, preflightState, restoreActive, 0),
+		};
 	}
 
 	/**
@@ -1666,7 +1919,7 @@ export class AgentSession {
 	/**
 	 * Internal: Queue a steering message (already expanded, no extension command check).
 	 */
-	private async _queueSteer(text: string, images?: ImageContent[]): Promise<void> {
+	private _queueSteerSync(text: string, images?: ImageContent[]): void {
 		this._steeringMessages.push(text);
 		this._emitQueueUpdate();
 		const content: (TextContent | ImageContent)[] = [{ type: "text", text }];
@@ -1680,10 +1933,14 @@ export class AgentSession {
 		});
 	}
 
+	private async _queueSteer(text: string, images?: ImageContent[]): Promise<void> {
+		this._queueSteerSync(text, images);
+	}
+
 	/**
 	 * Internal: Queue a follow-up message (already expanded, no extension command check).
 	 */
-	private async _queueFollowUp(text: string, images?: ImageContent[]): Promise<void> {
+	private _queueFollowUpSync(text: string, images?: ImageContent[]): void {
 		this._followUpMessages.push(text);
 		this._emitQueueUpdate();
 		const content: (TextContent | ImageContent)[] = [{ type: "text", text }];
@@ -1695,6 +1952,10 @@ export class AgentSession {
 			content,
 			timestamp: Date.now(),
 		});
+	}
+
+	private async _queueFollowUp(text: string, images?: ImageContent[]): Promise<void> {
+		this._queueFollowUpSync(text, images);
 	}
 
 	/**
