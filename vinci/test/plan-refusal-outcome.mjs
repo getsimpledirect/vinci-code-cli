@@ -89,8 +89,20 @@ bashCase("bash successful synthetic identical retry", [
   call("retry", "bash"), bashSuccess("retry"), final(),
 ], "DONE");
 bashCase("bash printed denial exit zero", [call("bash", "bash"), { ...bashSuccess("bash"), content: [{ type: "text", text: denied }] }, final()], "DONE");
-// text match, spoofable by command output (case 6b); measured without pinning this residual.
+// Fallback for legacy/unmarked results lacking details.sandboxDenied.
 bashCase("bash printed denial exit one residual", [call("bash", "bash"), bashFailure("bash", exited(denied)), final()], "BLOCKED", false);
+
+// #149 structured sandboxDenied signal takes precedence over output text when present.
+for (const [name, text, details, expected] of [
+  ["structured policy denial (zsh)", exited("/bin/zsh: requested.txt: Operation not permitted"), { sandboxDenied: true, sandboxDenialReason: "policy" }, "BLOCKED"],
+  ["structured policy denial (empty output)", exited(""), { sandboxDenied: true, sandboxDenialReason: "policy" }, "BLOCKED"],
+  ["structured startup denial", exited("sandbox-exec: sandbox_apply: Operation not permitted", 71), { sandboxDenied: true, sandboxDenialReason: "startup" }, "BLOCKED"],
+  ["spoofed bash denial with sandboxDenied=false", exited(denied), { sandboxDenied: false }, "DONE"],
+  ["spoofed startup line with sandboxDenied=false", exited("sandbox-exec: sandbox_apply: Operation not permitted", 71), { sandboxDenied: false }, "DONE"],
+  ["malformed string sandboxDenied fails closed", exited(""), { sandboxDenied: "false" }, "BLOCKED"],
+  ["malformed numeric sandboxDenied fails closed", exited(""), { sandboxDenied: 0 }, "BLOCKED"],
+  ["malformed null sandboxDenied fails closed", exited(""), { sandboxDenied: null }, "BLOCKED"],
+]) bashCase(`#149 ${name}`, [call("bash", "bash"), bashFailure("bash", text, details), final()], expected);
 
 if (built && !measureOnly) {
   const runtime = (name) => loader.import(resolve(root, `packages/coding-agent/dist/core/${name}.js`), { default: false });

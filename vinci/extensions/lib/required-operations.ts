@@ -133,11 +133,16 @@ export function vinciRequiredOperations(
     const softFailure = (operation.tool === "edit" || operation.tool === "write") && vinciToolTextReportsFailure(text);
     const failed = message.isError === true || details?.vinciBlocked === true || softFailure;
     const execution = record(details?.execution);
-    // text match, spoofable by command output (case 6b).
+    const sandboxDeniedSignal = details?.sandboxDenied;
+    const sandboxDenied =
+      typeof sandboxDeniedSignal === "boolean"
+        ? sandboxDeniedSignal
+        : sandboxDeniedSignal !== undefined
+          ? true
+          : text.split(/\r?\n/).some((line) => line === "sandbox-exec: sandbox_apply: Operation not permitted" ||
+              /^\/\S*\/(bash|sh): .+: Operation not permitted$/.test(line));
     const bashExit = operation.tool === "bash" && message.isError === true &&
-      details?.vinciBlocked !== true && /^Command exited with code [1-9]\d*$/m.test(text) &&
-      !text.split(/\r?\n/).some((line) => line === "sandbox-exec: sandbox_apply: Operation not permitted" ||
-        /^\/\S*\/(bash|sh): .+: Operation not permitted$/.test(line));
+      details?.vinciBlocked !== true && /^Command exited with code [1-9]\d*$/m.test(text) && !sandboxDenied;
     const success = !failed && (message.isError === false || message.isError === undefined) &&
       (message.toolName === undefined || message.toolName === operation.tool) &&
       (message.details == null || details !== undefined) &&

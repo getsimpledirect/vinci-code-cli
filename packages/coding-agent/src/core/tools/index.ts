@@ -1,4 +1,5 @@
 export {
+	BashExecutionError,
 	type BashOperations,
 	type BashSpawnContext,
 	type BashSpawnHook,
