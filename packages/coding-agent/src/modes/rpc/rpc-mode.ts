@@ -36,7 +36,7 @@ import {
 	vinciMaskViewTree,
 } from "../../core/vinci-stream-mask.ts";
 import { killTrackedDetachedChildren } from "../../utils/shell.ts";
-import { type Theme, theme } from "../interactive/theme/theme.ts";
+import { getPlainTheme, type Theme } from "../interactive/theme/theme.ts";
 import { attachJsonlLineReader, serializeJsonLine } from "./jsonl.ts";
 import type {
 	RpcCommand,
@@ -317,7 +317,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 		},
 
 		get theme() {
-			return theme;
+			return getPlainTheme();
 		},
 
 		getAllThemes() {

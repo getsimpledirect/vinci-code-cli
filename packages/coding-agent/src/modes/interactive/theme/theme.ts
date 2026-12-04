@@ -159,7 +159,7 @@ export type ThemeBg =
 	| "toolSuccessBg"
 	| "toolErrorBg";
 
-type ColorMode = "truecolor" | "256color";
+type ColorMode = "truecolor" | "256color" | "none";
 
 // ============================================================================
 // Color Utilities
@@ -258,6 +258,7 @@ function hexTo256(hex: string): number {
 }
 
 function fgAnsi(color: string | number, mode: ColorMode): string {
+	if (mode === "none") return "";
 	if (color === "") return "\x1b[39m";
 	if (typeof color === "number") return `\x1b[38;5;${color}m`;
 	if (color.startsWith("#")) {
@@ -273,6 +274,7 @@ function fgAnsi(color: string | number, mode: ColorMode): string {
 }
 
 function bgAnsi(color: string | number, mode: ColorMode): string {
+	if (mode === "none") return "";
 	if (color === "") return "\x1b[49m";
 	if (typeof color === "number") return `\x1b[48;5;${color}m`;
 	if (color.startsWith("#")) {
@@ -350,45 +352,52 @@ export class Theme {
 
 	fg(color: ThemeColor, text: string): string {
 		const ansi = this.fgColors.get(color);
-		if (!ansi) throw new Error(`Unknown theme color: ${color}`);
+		if (ansi === undefined) throw new Error(`Unknown theme color: ${color}`);
+		if (this.mode === "none") return text;
 		return `${ansi}${text}\x1b[39m`; // Reset only foreground color
 	}
 
 	bg(color: ThemeBg, text: string): string {
 		const ansi = this.bgColors.get(color);
-		if (!ansi) throw new Error(`Unknown theme background color: ${color}`);
+		if (ansi === undefined) throw new Error(`Unknown theme background color: ${color}`);
+		if (this.mode === "none") return text;
 		return `${ansi}${text}\x1b[49m`; // Reset only background color
 	}
 
 	bold(text: string): string {
+		if (this.mode === "none") return text;
 		return chalk.bold(text);
 	}
 
 	italic(text: string): string {
+		if (this.mode === "none") return text;
 		return chalk.italic(text);
 	}
 
 	underline(text: string): string {
+		if (this.mode === "none") return text;
 		return chalk.underline(text);
 	}
 
 	inverse(text: string): string {
+		if (this.mode === "none") return text;
 		return chalk.inverse(text);
 	}
 
 	strikethrough(text: string): string {
+		if (this.mode === "none") return text;
 		return chalk.strikethrough(text);
 	}
 
 	getFgAnsi(color: ThemeColor): string {
 		const ansi = this.fgColors.get(color);
-		if (!ansi) throw new Error(`Unknown theme color: ${color}`);
+		if (ansi === undefined) throw new Error(`Unknown theme color: ${color}`);
 		return ansi;
 	}
 
 	getBgAnsi(color: ThemeBg): string {
 		const ansi = this.bgColors.get(color);
-		if (!ansi) throw new Error(`Unknown theme background color: ${color}`);
+		if (ansi === undefined) throw new Error(`Unknown theme background color: ${color}`);
 		return ansi;
 	}
 
@@ -631,6 +640,16 @@ export function getThemeByName(name: string): Theme | undefined {
 	} catch {
 		return undefined;
 	}
+}
+
+let plainThemeInstance: Theme | undefined;
+
+/** Returns a cached ANSI-free theme instance for non-interactive/plain modes such as RPC. */
+export function getPlainTheme(): Theme {
+	if (!plainThemeInstance) {
+		plainThemeInstance = createTheme(getBuiltinThemes().dark, "none");
+	}
+	return plainThemeInstance;
 }
 
 export type TerminalTheme = "dark" | "light";

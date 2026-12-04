@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
 	detectTerminalBackgroundFromEnv,
 	detectTerminalBackgroundTheme,
+	getPlainTheme,
 	getThemeByName,
 	getThemeForRgbColor,
 	parseAutoThemeSetting,
@@ -112,6 +113,22 @@ describe("theme color mode", () => {
 		if (!truecolorTheme) throw new Error("dark theme not found");
 		expect(truecolorTheme.getColorMode()).toBe("truecolor");
 		expect(truecolorTheme.getFgAnsi("accent")).toMatch(/^\x1b\[38;2;\d+;\d+;\d+m$/);
+	});
+
+	it("returns ANSI-free output for getPlainTheme()", () => {
+		const plain = getPlainTheme();
+		expect(plain.getColorMode()).toBe("none");
+		expect(plain.getFgAnsi("accent")).toBe("");
+		expect(plain.getBgAnsi("userMessageBg")).toBe("");
+		expect(plain.fg("success", "READY")).toBe("READY");
+		expect(plain.bg("toolSuccessBg", "ok")).toBe("ok");
+		expect(plain.bold("READY")).toBe("READY");
+		expect(plain.italic("READY")).toBe("READY");
+		expect(plain.underline("READY")).toBe("READY");
+		expect(plain.inverse("READY")).toBe("READY");
+		expect(plain.strikethrough("READY")).toBe("READY");
+		expect(() => plain.fg("missing" as never, "x")).toThrow("Unknown theme color: missing");
+		expect(() => plain.bg("missing" as never, "x")).toThrow("Unknown theme background color: missing");
 	});
 });
 
