@@ -557,12 +557,19 @@ export class ExtensionRunner {
 		return this.shortcutDiagnostics;
 	}
 
+	sharesRuntimeWith(other: ExtensionRunner): boolean {
+		return this.runtime === other.runtime;
+	}
+
 	invalidate(
 		message = "This extension ctx is stale after session replacement or reload. Do not use a captured pi or command ctx after ctx.newSession(), ctx.fork(), ctx.switchSession(), or ctx.reload(). For newSession, fork, and switchSession, move post-replacement work into withSession and use the ctx passed to withSession. For reload, do not use the old ctx after await ctx.reload().",
+		options?: { skipRuntime?: boolean },
 	): void {
 		if (!this.staleMessage) {
 			this.staleMessage = message;
-			this.runtime.invalidate(message);
+			if (!options?.skipRuntime) {
+				this.runtime.invalidate(message);
+			}
 		}
 	}
 
@@ -809,15 +816,17 @@ export class ExtensionRunner {
 	}
 
 	async emit<TEvent extends RunnerEmitEvent>(event: TEvent): Promise<RunnerEmitResult<TEvent>> {
+		let result: SessionBeforeEventResult | undefined;
+		if (this.staleMessage) return result as RunnerEmitResult<TEvent>;
 		if (event.type === "agent_start") this.headlessExitHint = undefined;
 		const ctx = this.createContext();
-		let result: SessionBeforeEventResult | undefined;
 
 		for (const ext of this.extensions) {
 			const handlers = ext.handlers.get(event.type);
 			if (!handlers || handlers.length === 0) continue;
 
 			for (const handler of handlers) {
+				if (this.staleMessage) return result as RunnerEmitResult<TEvent>;
 				try {
 					const handlerResult = await handler(event, ctx);
 

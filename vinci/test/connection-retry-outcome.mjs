@@ -1961,6 +1961,78 @@ const cases = {
       selfFixture.close();
     }
   },
+  async B42(mode) {
+    const name = "B42 reload after a timed-out retry settle invalidates the old runner so a stalled handler cannot write after reload";
+    let releaseDelivery;
+    const delivery = new Promise((resolve) => { releaseDelivery = resolve; });
+    let markStalled;
+    const stalled = new Promise((resolve) => { markStalled = resolve; });
+    let oldPi;
+    let captureFirstExtension = true;
+    let stalls = 1;
+    let ctxErr = "";
+    let piErr = "";
+    const f = await fixture(mode, {
+      baseDelayMs: 60_000,
+      captureExtensionErrors: true,
+      configureExtension(pi) {
+        if (captureFirstExtension) {
+          captureFirstExtension = false;
+          oldPi = pi;
+        }
+      },
+      async terminalDelivery(_event, ctx) {
+        if (stalls-- <= 0) return;
+        markStalled();
+        await delivery;
+        try {
+          ctx.sessionManager.getLeafId();
+        } catch (error) {
+          ctxErr = error instanceof Error ? error.message : String(error);
+        }
+        try {
+          oldPi.appendEntry("stale-reload-write", { from: "A" });
+        } catch (error) {
+          piErr = error instanceof Error ? error.message : String(error);
+        }
+      },
+    });
+    let completion;
+    try {
+      await assertWithin((async () => {
+        const started = new Promise((resolve) => f.session.subscribe((event) => {
+          if (event.type === "auto_retry_start") resolve();
+        }));
+        f.faux.setResponses([connectionError(), fauxAssistantMessage("Request B is complete.")]);
+        completion = f.session.prompt("Complete request A.");
+        await started;
+        await delay(0);
+        const reloading = f.session.reload();
+        await assertWithin(stalled, 2_000, `${name}: A did not reach terminal delivery during settleRetry`);
+        await reloading;
+        await assertWithin(f.session.prompt("Complete request B."), 2_000, `${name}: request B waited on A's stalled delivery`);
+      })(), 9_000, `${name}: did not finish within 9 s`);
+      const outcomesAfterB = f.outcomes();
+      assert.ok(outcomesAfterB.length >= 1, `${name}: request B recorded its own outcome before A resumed`);
+      releaseDelivery();
+      await assertWithin(Promise.resolve(completion), 2_000, `${name}: A completion did not settle after delivery release`);
+      await delay(20);
+      assert.match(ctxErr, /This extension ctx is stale after session replacement or reload/, `${name}: old ctx must fail closed after reload`);
+      assert.match(piErr, /This extension ctx is stale after session replacement or reload/, `${name}: old pi must fail closed after reload`);
+      assert.equal(
+        f.session.sessionManager.getEntries().some((entry) => entry.type === "custom" && entry.customType === "stale-reload-write"),
+        false,
+        `${name}: stale runner must not append entries after reload`,
+      );
+      assert.deepEqual(f.outcomes(), outcomesAfterB, `${name}: stalled receipt from A must not append after B`);
+      assert.deepEqual(f.extensionErrors, [], `${name}: old runner must not run trailing receipt handler into stale errors`);
+    } finally {
+      releaseDelivery();
+      f.session.abortRetry();
+      await completion?.catch(() => {});
+      f.close();
+    }
+  },
 };
 
 let failures = 0;

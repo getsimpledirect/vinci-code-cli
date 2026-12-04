@@ -271,4 +271,79 @@ describe("regression #2860: replaced session callbacks", () => {
 			"assistant:switch reply",
 		]);
 	});
+
+	it("invalidates stale pi/ctx after ctx.reload() (#178)", async () => {
+		let oldCtx: ExtensionCommandContext | undefined;
+		let oldPi: ExtensionAPI | undefined;
+		let reloadCount = 0;
+		let staleCtxErr = "";
+		let stalePiErr = "";
+		let staleSendErr = "";
+		let freshCommandRan = false;
+		let reloadedPi: ExtensionAPI | undefined;
+
+		const { runtime } = await createRuntimeForTest(
+			(pi) => {
+				const generation = ++reloadCount;
+				if (generation === 1) {
+					oldPi = pi;
+				} else {
+					reloadedPi = pi;
+					pi.registerCommand("fresh-check", {
+						description: "fresh-check",
+						handler: async () => {
+							freshCommandRan = true;
+						},
+					});
+				}
+				pi.registerCommand("reload-it", {
+					description: "reload-it",
+					handler: async (_args, ctx) => {
+						if (generation === 1) {
+							oldCtx = ctx;
+						}
+						await ctx.reload();
+					},
+				});
+			},
+			["post-reload reply"],
+		);
+
+		await runtime.session.prompt("/reload-it");
+		expect(reloadCount).toBe(2);
+
+		try {
+			oldCtx?.sessionManager.getSessionFile();
+		} catch (error) {
+			staleCtxErr = error instanceof Error ? error.message : String(error);
+		}
+		try {
+			oldPi?.appendEntry("stale-write", { from: "old" });
+		} catch (error) {
+			stalePiErr = error instanceof Error ? error.message : String(error);
+		}
+		try {
+			oldPi?.sendUserMessage("stale send");
+		} catch (error) {
+			staleSendErr = error instanceof Error ? error.message : String(error);
+		}
+
+		expect(staleCtxErr).toMatch(/This extension ctx is stale after session replacement or reload/);
+		expect(stalePiErr).toMatch(/This extension ctx is stale after session replacement or reload/);
+		expect(staleSendErr).toMatch(/This extension ctx is stale after session replacement or reload/);
+		expect(
+			runtime.session.sessionManager
+				.getEntries()
+				.some((entry) => entry.type === "custom" && entry.customType === "stale-write"),
+		).toBe(false);
+
+		reloadedPi?.appendEntry("fresh-write", { from: "new" });
+		expect(
+			runtime.session.sessionManager
+				.getEntries()
+				.some((entry) => entry.type === "custom" && entry.customType === "fresh-write"),
+		).toBe(true);
+		await runtime.session.prompt("/fresh-check");
+		expect(freshCommandRan).toBe(true);
+	});
 });
