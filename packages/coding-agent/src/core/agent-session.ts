@@ -276,8 +276,8 @@ function estimateMessagesTokens(messages: AgentMessage[]): number {
 /** Standard thinking levels */
 const THINKING_LEVELS: ThinkingLevel[] = ["off", "minimal", "low", "medium", "high"];
 const DISPOSE_INVALIDATION_TIMEOUT_MS = 5_000;
-/** The held terminal delivery whose handlers the current async call chain runs inside, if any. */
-const heldAgentEndDelivery = new AsyncLocalStorage<object>();
+/** The terminal deliveries whose handlers the current async call chain runs inside, if any. */
+const heldAgentEndDelivery = new AsyncLocalStorage<ReadonlySet<Promise<void>>>();
 
 // ============================================================================
 // AgentSession Class
@@ -320,10 +320,8 @@ export class AgentSession {
 	private _heldRetryAgentEndRelease: Promise<void> | undefined = undefined;
 	/** Retry generation when the current run's agent_end was held; a later settle changes it. */
 	private _heldRetryGeneration: number | undefined = undefined;
-	/** Identifies the held terminal delivery in flight; nested calls from its handlers carry it. */
-	private _heldAgentEndDelivery: object | undefined = undefined;
-	/** Every held terminal delivery still running (a handler may start a nested request whose own
-	 *  delivery runs inside it); disposal waits for all of them, bounded. */
+	/** Every terminal agent_end delivery still running (retried or direct); disposal, teardown,
+	 *  compaction, and tree navigation wait for all of them, bounded. */
 	private _activeHeldDeliveries = new Set<Promise<void>>();
 
 	// Bash execution state
@@ -638,13 +636,11 @@ export class AgentSession {
 		const held = this._heldRetryAgentEndMessages;
 		if (!held) {
 			// A run started from inside the held delivery's handlers must not wait on that delivery.
-			const delivery = this._heldAgentEndDelivery;
-			if (delivery !== undefined && heldAgentEndDelivery.getStore() === delivery) return undefined;
-			return this._heldRetryAgentEndRelease;
+			const release = this._heldRetryAgentEndRelease;
+			if (release !== undefined && heldAgentEndDelivery.getStore()?.has(release)) return undefined;
+			return release;
 		}
 		this._heldRetryAgentEndMessages = undefined;
-		const delivery = {};
-		this._heldAgentEndDelivery = delivery;
 		// Publish the delivery before any handler runs: a handler that disposes synchronously must
 		// still see it in flight.
 		let settle!: { resolve: () => void; reject: (error: unknown) => void };
@@ -654,13 +650,14 @@ export class AgentSession {
 		this._heldRetryAgentEndRelease = release;
 		this._activeHeldDeliveries.add(release);
 		const finish = () => {
-			if (this._heldAgentEndDelivery === delivery) this._heldAgentEndDelivery = undefined;
 			if (this._heldRetryAgentEndRelease === release) this._heldRetryAgentEndRelease = undefined;
 			this._activeHeldDeliveries.delete(release);
 		};
+		const chain = new Set(heldAgentEndDelivery.getStore());
+		chain.add(release);
 		let emitted: Promise<unknown>;
 		try {
-			emitted = heldAgentEndDelivery.run(delivery, () =>
+			emitted = heldAgentEndDelivery.run(chain, () =>
 				this._extensionRunner.emit({
 					type: "agent_end",
 					messages: held.length > 0 ? held : fallback,
@@ -687,17 +684,16 @@ export class AgentSession {
 
 	/** Run a terminal delivery published as in flight before its handlers run (see _releaseHeldAgentEnd). */
 	private async _runTrackedDelivery(emit: () => Promise<unknown>): Promise<void> {
-		const delivery = {};
-		this._heldAgentEndDelivery = delivery;
 		let done!: () => void;
 		const release = new Promise<void>((resolve) => {
 			done = resolve;
 		});
 		this._activeHeldDeliveries.add(release);
+		const chain = new Set(heldAgentEndDelivery.getStore());
+		chain.add(release);
 		try {
-			await heldAgentEndDelivery.run(delivery, emit);
+			await heldAgentEndDelivery.run(chain, emit);
 		} finally {
-			if (this._heldAgentEndDelivery === delivery) this._heldAgentEndDelivery = undefined;
 			this._activeHeldDeliveries.delete(release);
 			done();
 		}
@@ -798,9 +794,9 @@ export class AgentSession {
 						heldRunMessages: held,
 						exhaustedRetryTries: this._exhaustedRetryTries(event),
 					});
-				// The final agent_end of a retried run is a held request's terminal delivery: disposal waits on it.
-				if (held === undefined) await emitFinal();
-				else await this._runTrackedDelivery(emitFinal);
+				// Every terminal agent_end delivery is tracked so disposal, teardown, compaction, and
+				// tree navigation wait for in-flight handlers (bounded) before changing session state.
+				await this._runTrackedDelivery(emitFinal);
 			}
 		} else if (event.type === "turn_start") {
 			const extensionEvent: TurnStartEvent = {
@@ -3045,26 +3041,35 @@ export class AgentSession {
 	private async _settleIdleHeldRetry(retryCancelled?: AgentEndEvent["retryCancelled"]): Promise<void> {
 		// A terminal handler must not wait on the delivery that is awaiting that handler. Only calls
 		// made from inside that delivery skip; any other caller waits for it (bounded where public).
-		const delivery = this._heldAgentEndDelivery;
-		if (delivery !== undefined && heldAgentEndDelivery.getStore() === delivery) return;
+		const release = this._heldRetryAgentEndRelease;
+		if (
+			this._heldRetryAgentEndMessages === undefined &&
+			this._retryAbortController === undefined &&
+			release !== undefined &&
+			heldAgentEndDelivery.getStore()?.has(release)
+		) {
+			return;
+		}
 		this._retryGeneration++;
 		this.abortRetry();
 		this._retryAttempt = 0;
 		await this._releaseHeldAgentEnd([], retryCancelled);
 	}
 
-	/** Cancel backoff and allow bounded terminal delivery before reload, teardown, or compaction. */
+	/** Cancel backoff and allow bounded terminal delivery before reload, teardown, compaction, or tree navigation. */
 	async settleRetry(retryCancelled?: AgentEndEvent["retryCancelled"]): Promise<void> {
-		const outsideDelivery = heldAgentEndDelivery.getStore() === undefined;
+		const currentDeliveries = heldAgentEndDelivery.getStore();
+		const otherDeliveries = () =>
+			[...this._activeHeldDeliveries].filter((release) => !currentDeliveries?.has(release));
 		// A live retry run owns its terminal agent_end and retry budget; only an idle held retry settles here.
 		if (!this._hasIdleHeldRetry()) {
-			// A retried run's final delivery is still in flight: teardown (quit, reload, session switch)
-			// and compaction wait for it, bounded, so its receipt persists first. Calls from inside a
-			// delivery do not wait on it.
-			if (this._activeHeldDeliveries.size > 0 && outsideDelivery) {
+			// A terminal agent_end delivery is still in flight: teardown (quit, reload, session switch),
+			// compaction, and tree navigation wait for it, bounded, so its receipt persists on its source
+			// branch first. Calls from inside that delivery do not wait on it.
+			const awaited = otherDeliveries();
+			if (awaited.length > 0) {
 				let bound: ReturnType<typeof setTimeout> | undefined;
 				let timedOut = false;
-				const awaited = [...this._activeHeldDeliveries];
 				try {
 					await Promise.race([
 						Promise.allSettled(awaited),
@@ -3086,10 +3091,9 @@ export class AgentSession {
 		}
 		let timeout: ReturnType<typeof setTimeout> | undefined;
 		let timedOut = false;
-		const priorDeliveries = outsideDelivery ? [...this._activeHeldDeliveries] : [];
+		const priorDeliveries = otherDeliveries();
 		const settling = this._settleIdleHeldRetry(retryCancelled);
-		// The delivery this call waits on (started by the settle above, or already in flight).
-		const delivery = this._heldAgentEndDelivery;
+		// The held delivery this call waits on (started by the settle above, or already in flight).
 		const release = this._heldRetryAgentEndRelease;
 		try {
 			await Promise.race([
@@ -3110,9 +3114,10 @@ export class AgentSession {
 		if (timedOut) {
 			// Disposal does not wait the bound again on a delivery already detached here.
 			for (const prior of priorDeliveries) this._activeHeldDeliveries.delete(prior);
-			if (release !== undefined) this._activeHeldDeliveries.delete(release);
-			if (this._heldRetryAgentEndRelease === release) this._heldRetryAgentEndRelease = undefined;
-			if (this._heldAgentEndDelivery === delivery) this._heldAgentEndDelivery = undefined;
+			if (release !== undefined && !currentDeliveries?.has(release)) {
+				this._activeHeldDeliveries.delete(release);
+				if (this._heldRetryAgentEndRelease === release) this._heldRetryAgentEndRelease = undefined;
+			}
 		}
 	}
 
@@ -3284,7 +3289,7 @@ export class AgentSession {
 		targetId: string,
 		options: { summarize?: boolean; customInstructions?: string; replaceInstructions?: boolean; label?: string } = {},
 	): Promise<{ editorText?: string; cancelled: boolean; aborted?: boolean; summaryEntry?: BranchSummaryEntry }> {
-		if (this._hasIdleHeldRetry()) await this._settleIdleHeldRetry();
+		await this.settleRetry();
 		const oldLeafId = this.sessionManager.getLeafId();
 
 		// No-op if already at target

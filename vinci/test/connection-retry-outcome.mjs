@@ -1824,6 +1824,143 @@ const cases = {
       selfFixture.close();
     }
   },
+  async B41(mode) {
+    const name = "B41 tree navigation waits boundedly for an in-flight terminal agent_end delivery (#185)";
+    for (const row of ["direct", "retried"]) {
+      let armed = false;
+      let markDeliveryStarted;
+      const deliveryStarted = new Promise((resolve) => { markDeliveryStarted = resolve; });
+      let openGate;
+      const gate = new Promise((resolve) => { openGate = resolve; });
+      let beforeTreeCalled = false;
+      let outcomesAtBeforeTree = -1;
+      const f = await fixture(mode, {
+        async firstAgentEnd(event) {
+          if (!armed || event.willRetry) return;
+          markDeliveryStarted();
+          await gate;
+        },
+        configureExtension(pi) {
+          pi.on("session_before_tree", () => {
+            if (!armed) return;
+            beforeTreeCalled = true;
+            outcomesAtBeforeTree = f.outcomes().length;
+          });
+        },
+      });
+      let completion;
+      try {
+        f.faux.setResponses([
+          fauxAssistantMessage("The saved read-only task is complete."),
+          ...(row === "retried" ? [connectionError()] : []),
+          fauxAssistantMessage("Request A is complete."),
+        ]);
+        await f.session.prompt("Complete a saved read-only request.");
+        const targetId = f.session.sessionManager.getLeafId();
+        const priorOutcomes = f.outcomes();
+        armed = true;
+        completion = f.session.prompt("Complete request A.");
+        await assertWithin(deliveryStarted, 3_000, `${name} (${row}): A did not reach terminal delivery`);
+        const oldLeafId = f.session.sessionManager.getLeafId();
+        assert.equal(f.outcomes().length, priorOutcomes.length, `${name} (${row}): receipt not yet persisted while handler waits`);
+        const nav = f.session.navigateTree(targetId);
+        await delay(50);
+        assert.equal(beforeTreeCalled, false, `${name} (${row}): navigateTree must wait for in-flight agent_end delivery`);
+        assert.equal(f.session.sessionManager.getLeafId(), oldLeafId, `${name} (${row}): branch must not switch before delivery settles`);
+        openGate();
+        const [navResult] = await assertWithin(Promise.all([nav, completion]), 4_000, `${name} (${row}): navigateTree and A did not complete`);
+        assert.equal(navResult.cancelled, false, `${name} (${row}): navResult.cancelled`);
+        assert.equal(beforeTreeCalled, true, `${name} (${row}): session_before_tree ran after delivery settled`);
+        assert.equal(outcomesAtBeforeTree, priorOutcomes.length + 1, `${name} (${row}): receipt persisted before session_before_tree`);
+        const recorded = f.session.sessionManager.getEntries()
+          .filter((entry) => entry.type === "custom" && entry.customType === "vinci-task-outcome")
+          .at(-1);
+        assert.equal(recorded?.data?.state, "DONE", `${name} (${row}): A's receipt recorded`);
+        assert.equal(recorded?.parentId, oldLeafId, `${name} (${row}): receipt landed on A's source branch`);
+        assert.equal(f.session.sessionManager.getLeafId(), targetId, `${name} (${row}): leaf moved to targetId`);
+        assert.deepEqual(f.outcomes(), priorOutcomes, `${name} (${row}): destination branch excludes A's receipt`);
+        assert.deepEqual(f.extensionErrors, []);
+      } finally {
+        openGate();
+        f.session.abortRetry();
+        await completion?.catch(() => {});
+        f.close();
+      }
+    }
+
+    if (mode === "tui") {
+      let armed = false;
+      let markDeliveryStarted;
+      const deliveryStarted = new Promise((resolve) => { markDeliveryStarted = resolve; });
+      let openGate;
+      const gate = new Promise((resolve) => { openGate = resolve; });
+      const stalled = await fixture(mode, {
+        captureExtensionErrors: true,
+        async firstAgentEnd(event) {
+          if (!armed || event.willRetry) return;
+          markDeliveryStarted();
+          await gate;
+        },
+      });
+      let stalledCompletion;
+      try {
+        stalled.faux.setResponses([
+          fauxAssistantMessage("The saved read-only task is complete."),
+          fauxAssistantMessage("Request A is complete."),
+        ]);
+        await stalled.session.prompt("Complete a saved read-only request.");
+        const targetId = stalled.session.sessionManager.getLeafId();
+        armed = true;
+        stalledCompletion = stalled.session.prompt("Complete request A.");
+        await assertWithin(deliveryStarted, 3_000, `${name} (bound): A did not reach terminal delivery`);
+        const startedAt = Date.now();
+        const result = await assertWithin(stalled.session.navigateTree(targetId), 8_000, `${name} (bound): navigateTree wait is unbounded`);
+        const elapsedMs = Date.now() - startedAt;
+        assert.ok(elapsedMs >= 4_500, `${name} (bound): navigateTree waited the bound (${elapsedMs} ms)`);
+        assert.equal(result.cancelled, false, `${name} (bound): result.cancelled`);
+        assert.equal(stalled.session.sessionManager.getLeafId(), targetId, `${name} (bound): stalled leaf moved to targetId`);
+      } finally {
+        openGate();
+        stalled.session.abortRetry();
+        await stalledCompletion?.catch(() => {});
+        stalled.close();
+      }
+    }
+
+    let selfArmed = false;
+    let selfNavMs;
+    let selfNavLeaf;
+    let targetId;
+    const selfFixture = await fixture(mode, {
+      captureExtensionErrors: true,
+      async firstAgentEnd(event) {
+        if (!selfArmed || event.willRetry) return;
+        const started = Date.now();
+        await selfFixture.session.navigateTree(targetId);
+        selfNavMs = Date.now() - started;
+        selfNavLeaf = selfFixture.session.sessionManager.getLeafId();
+      },
+    });
+    let selfCompletion;
+    try {
+      selfFixture.faux.setResponses([
+        fauxAssistantMessage("The saved read-only task is complete."),
+        fauxAssistantMessage("Request A is complete."),
+      ]);
+      await selfFixture.session.prompt("Complete a saved read-only request.");
+      targetId = selfFixture.session.sessionManager.getLeafId();
+      selfArmed = true;
+      selfCompletion = selfFixture.session.prompt("Complete request A.");
+      await assertWithin(selfCompletion, 4_000, `${name} (self-navigate): A did not finish`);
+      assert.equal(typeof selfNavMs, "number", `${name} (self-navigate): navigateTree() ran in handler`);
+      assert.ok(selfNavMs < 1_000, `${name} (self-navigate): returned in ${selfNavMs} ms without self-waiting`);
+      assert.equal(selfNavLeaf, targetId, `${name} (self-navigate): navigateTree moved leaf to targetId`);
+    } finally {
+      selfFixture.session.abortRetry();
+      await selfCompletion?.catch(() => {});
+      selfFixture.close();
+    }
+  },
 };
 
 let failures = 0;
