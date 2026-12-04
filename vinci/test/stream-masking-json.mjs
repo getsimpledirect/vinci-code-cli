@@ -31,6 +31,7 @@ import {
 	keyMarkers,
 	multiLineArguments,
 	multiLineToolCalls,
+	normalisationBypassCases,
 	PLACEHOLDER,
 	partialArgumentTexts,
 	probeBashCallEvents,
@@ -3213,3 +3214,38 @@ test("json #224: interrupted non-built-in tool call over-masks cut partial argum
 	const completedEnd = completed.events.find((e) => e.type === "message_end")?.message?.content?.[0];
 	assert.deepEqual(completedEnd?.arguments, { note: "plain note" });
 });
+
+// #222: control-sequence, zero-width/format, and custom-tool JSON-escaped normalization rows.
+{
+	const { secret, textAndToolCases, customToolRawJsonCases } = normalisationBypassCases();
+	for (const entry of textAndToolCases) {
+		test(`json #222 (${entry.shape}): ${entry.label} in assistant stream`, async () => {
+			const { events } = streamEvents([entry.text]);
+			const out = await runJson(events);
+			assertNoRawSecret(out.stdout, secret, `json #222 (${entry.shape}, assistant)`);
+			if (entry.expectsPlaceholder) {
+				assert.ok(out.stdout.includes(PLACEHOLDER), `json #222 (${entry.shape}, assistant): expected placeholder`);
+			}
+			assertCompleted(out, ["message_end"], `json #222 (${entry.shape}, assistant)`);
+		});
+		if (entry.testTool) {
+			test(`json #222 (${entry.shape}): ${entry.label} in tool output`, async () => {
+				const out = await runJson(probeToolResultEvents([{ type: "text", text: entry.text }], {}));
+				assertNoRawSecret(out.stdout, secret, `json #222 (${entry.shape}, tool)`);
+				if (entry.expectsPlaceholder) {
+					assert.ok(out.stdout.includes(PLACEHOLDER), `json #222 (${entry.shape}, tool): expected placeholder`);
+				}
+				assertCompleted(out, ["tool_execution_end"], `json #222 (${entry.shape}, tool)`);
+			});
+		}
+	}
+	for (const entry of customToolRawJsonCases) {
+		test(`json #222 (${entry.shape}): ${entry.label}`, async () => {
+			const { events } = toolCallEvents("extension_tool", [entry.rawJson], { keepPartialOnEnd: true, finals: true });
+			const out = await runJson(events);
+			assertNoRawSecret(out.stdout, secret, `json #222 (${entry.shape})`);
+			assert.ok(out.stdout.includes(PLACEHOLDER), `json #222 (${entry.shape}): expected placeholder`);
+			assertCompleted(out, ["message_end", "turn_end", "agent_end"], `json #222 (${entry.shape})`);
+		});
+	}
+}
