@@ -2295,6 +2295,10 @@ try {
     // These controls distinguish the comment and escape rules from the conservative fallback.
     ["C-comment", "true # '\necho tee", false],
     ["C-esc", "true \\& echo x 2>&1 > f", false],
+    // Safety-side closure for the escape rule (#241): pre-#168 main=false, head=true, M-esc=false.
+    ["R-esc", "echo \\\" 2>&1 > f \\\"", true],
+    // Positive pin (#241): pre-#168 main already classified this form as a write.
+    ["P-esc", "echo \\\"> f \\\"", true],
     ["C-nest3", "x=$(true $(true $(true)))", false],
     // Read-only shapes the tokenizer must not refuse, each beside a write that must stay a write.
     ["D1", "echo x >&2-", false],
