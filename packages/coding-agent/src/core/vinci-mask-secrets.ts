@@ -463,6 +463,7 @@ function maskPrivateKeys(text: string, render: SecretRenderer): string {
 		} else {
 			let start = match.index;
 			while (start > last && /[A-Za-z0-9+/=\s]/.test(text[start - 1])) start--;
+			while (start < match.index && /\s/.test(text[start])) start++;
 			const end = match.index + match[0].length;
 			if (match.index - start >= 20) {
 				rebuilt += `${text.slice(last, start)}${render(text.slice(start, end), "private-key")}`;

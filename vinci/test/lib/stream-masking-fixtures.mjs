@@ -1003,7 +1003,11 @@ export function cutHoldCrossCheckInputs() {
 		{ construct: "encoded run", opened: "Note: see the docs.\n", closed: `Note: see the docs.\n${base64[1]}\n`, changes: false, release: true },
 		{ construct: "open ${", opened: `password=${"$"}{\n`, closed: `password=${"$"}{\nx}\n`, changes: true },
 		{ construct: "open ${", opened: `${here}password=${"$"}{\n`, closed: `${here}password=${"$"}{\nx}\n`, changes: true },
+		{ construct: "open ${", opened: `${here}password=${"$"}{\n\n`, closed: `${here}password=${"$"}{\n\nsecret12345}\n`, changes: true, held: here.length },
+		{ construct: "open ${", opened: `${here}password=${"$"}{"}".\n`, closed: `${here}password=${"$"}{"}".\nsecret12345}\n`, changes: true, held: here.length },
+		{ construct: "open ${", opened: `${here}${"$"}{pwd:\n\n`, closed: `${here}${"$"}{pwd:\n\nval}\n`, changes: true, held: here.length },
 		{ construct: "open ${", opened: `password=${"$"}{HOME}\n`, closed: `password=${"$"}{HOME}\nx}\n`, changes: false, release: true },
+		{ construct: "open ${", opened: `${here}password=${"$"}{"}"}\n`, closed: `${here}password=${"$"}{"}"}\nx}\n`, changes: false, release: true },
 		{ construct: "chained call", opened: "password=q7;\n", closed: "password=q7;\n.x()\n", changes: true },
 		{
 			construct: "chained call",

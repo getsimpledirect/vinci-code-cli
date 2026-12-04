@@ -4299,3 +4299,74 @@ test("rpc #219: blockIndexOf resolves toolcall_end by id when contentIndex names
 	assert.deepEqual(out.events.find((e) => e.type === "agent_end")?.messages?.[0]?.content?.[0]?.arguments, vinciMaskJson(args0));
 	assert.deepEqual(msgs?.[0]?.content?.[0]?.arguments, vinciMaskJson(args0));
 });
+
+test("rpc #220: cut blocks never release a prefix that gains an extra placeholder in full text, and leading newlines terminate", async () => {
+	const endMarker = `-----END ${"PRIVATE KEY"}-----`;
+	const cases = [
+		{
+			label: "open ${ across a blank line",
+			full: `Start.\npassword=${"$"}{\n\nabc}\nDone.\n`,
+			cutAt: `Start.\npassword=${"$"}{\n\na`,
+		},
+		{
+			label: 'open ${ with quoted "}"',
+			full: `Start.\npassword=${"$"}{"}".\nsecret12345}\nDone.\n`,
+			cutAt: `Start.\npassword=${"$"}{"}".\nsec`,
+		},
+		{
+			label: "open interpolation key across a blank line",
+			full: `Start.\n${"$"}{pwd:\n\nval}\nDone.\n`,
+			cutAt: `Start.\n${"$"}{pwd:\n\nv`,
+		},
+		{
+			label: "END-only private key after a completed line",
+			full: `Start.\nAAAA1111BBBB2222CCCC3333DDDD4444\n${endMarker}\n`,
+			cutAt: "Start.\nAAAA1111BBBB2222CCC",
+		},
+	];
+	for (const { label, full, cutAt } of cases) {
+		const maskedFull = vinciMaskSecrets(full);
+		for (const [ending, stopReason, withError] of [
+			["at source error", "error", true],
+			["at message_end aborted", "aborted", false],
+			["at message_end length", "length", false],
+		]) {
+			const ended = endedWith(cutAt, stopReason);
+			const cloneEnded = () => JSON.parse(JSON.stringify(ended));
+			const entries = [{ type: "message", id: "e1", parentId: null, timestamp: "2026-01-01T00:00:00.000Z", message: cloneEnded() }];
+			const tree = [{ entry: { ...entries[0], message: cloneEnded() }, children: [] }];
+			let gotMessages;
+			let gotEntries;
+			let gotTree;
+			const out = await runRpc(earlyEndEvents(cutAt, stopReason, withError), {
+				state: {
+					messages: [cloneEnded()],
+					sessionManager: { getEntries: () => entries, getTree: () => tree, getLeafId: () => "e1" },
+				},
+				during: async ({ send }) => {
+					gotMessages = (await send({ type: "get_messages" })).response.data.messages;
+					gotEntries = (await send({ type: "get_entries" })).response.data.entries;
+					gotTree = (await send({ type: "get_tree" })).response.data.tree;
+				},
+			});
+			assert.equal(out.exitCode, 0, `${label} (${ending})`);
+			const streamed = deltasOf(out.events);
+			assert.ok(streamed.endsWith(PLACEHOLDER), `${label} (${ending}): cut output ends with placeholder`);
+			const releasedPrefix = streamed.slice(0, streamed.length - PLACEHOLDER.length);
+			assert.ok(
+				maskedFull.startsWith(releasedPrefix),
+				`${label} (${ending}): released prefix ${JSON.stringify(releasedPrefix)} must remain a strict prefix of ${JSON.stringify(maskedFull)}`,
+			);
+			for (const [type, shown] of finalTexts(out.events)) {
+				assert.equal(shown, streamed, `${label} (${ending}): ${type} matches streamed text`);
+			}
+			assert.equal(gotMessages?.[0]?.content?.[0]?.text, streamed, `${label} (${ending}): get_messages matches`);
+			assert.equal(gotEntries?.[0]?.message?.content?.[0]?.text, streamed, `${label} (${ending}): get_entries matches`);
+			assert.equal(gotTree?.[0]?.entry?.message?.content?.[0]?.text, streamed, `${label} (${ending}): get_tree matches`);
+		}
+	}
+
+	const leadingNl = await runRpc(earlyEndEvents("\npassword=<\n", "aborted", false));
+	assert.equal(leadingNl.exitCode, 0);
+	assert.equal(deltasOf(leadingNl.events), PLACEHOLDER, "leading newline with open value cuts cleanly to placeholder");
+});

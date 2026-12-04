@@ -771,22 +771,60 @@ function chainedValueOpen(text: string, from: number, end: number): boolean {
 }
 
 /**
+ * Whether an unclosed shell interpolation starting at `start` (`"${"`) stays open at `end`. Mirrors
+ * `scanInterpolationEnd` (vinci-mask-secrets.ts), tracking nested `${...}`, quotes, and backslash escapes.
+ */
+function interpolationValueOpen(text: string, start: number, end: number): boolean {
+	let depth = 0;
+	let quote = "";
+	for (let index = start; index < end; index++) {
+		const character = text[index];
+		if (quote) {
+			if (character === "\\") {
+				index++;
+			} else if (character === quote) {
+				quote = "";
+			}
+			continue;
+		}
+		if (character === '"' || character === "'" || character === "`") {
+			quote = character;
+		} else if (text.startsWith("${", index)) {
+			depth++;
+			index++;
+		} else if (character === "}") {
+			depth--;
+			if (depth === 0) return false;
+		}
+	}
+	return true;
+}
+
+/**
  * Where an assignment value the mask could still extend with later text opens in `text` before `end`: the start of
  * the line where the first such secret-name assignment starts (ASSIGNMENT_MIRROR), or -1. Its value is an environment
- * lookup not yet closed, or a value with nothing but white space after it (a chained call could follow). Fail closed:
+ * lookup not yet closed, an open `${...}` interpolation (including across blank lines, long bodies, quoted braces, or
+ * `${<key>...}` forms), or a value with nothing but white space after it (a chained call could follow). Fail closed:
  * the mask's own exceptions (a value too short, a placeholder, a code reference, its 256-character bound) are not
- * applied. A quoted value ends on its line; a `${` value is held by the hold-back (HoldScanner). An angle value
- * without its closing `>` is held here as well as by vinciOpenAngleLine.
+ * applied. A quoted value ends on its line; an angle value without its closing `>` is held here as well as by
+ * vinciOpenAngleLine.
  */
 export function vinciOpenValueLine(text: string, end = text.length): number {
 	const head = text.slice(0, end);
 	for (const match of head.matchAll(ASSIGNMENT_MIRROR)) {
 		const at = match.index ?? 0;
+		const lineStart = at > 0 ? head.lastIndexOf("\n", at - 1) + 1 : 0;
+		if (at >= 2 && head.startsWith("${", at - 2)) {
+			if (interpolationValueOpen(head, at - 2, end)) return lineStart;
+			continue;
+		}
 		const from = at + match[0].length;
 		const first = head[from];
 		if (first === undefined || first === '"' || first === "'" || first === "`") continue;
-		if (head.startsWith("${", from)) continue;
-		const lineStart = head.lastIndexOf("\n", at - 1) + 1;
+		if (head.startsWith("${", from)) {
+			if (interpolationValueOpen(head, from, end)) return lineStart;
+			continue;
+		}
 		if (first === "<") {
 			if (head.indexOf(">", from + 1) < 0) return lineStart;
 			continue;
@@ -811,7 +849,7 @@ export function vinciOpenValueLine(text: string, end = text.length): number {
 function settledEnd(text: string, end: number): number {
 	let settled = end;
 	while (settled > 0) {
-		const lineStart = text.lastIndexOf("\n", settled - 2) + 1;
+		const lineStart = settled >= 2 ? text.lastIndexOf("\n", settled - 2) + 1 : 0;
 		if (!vinciLineMayChange(text.slice(lineStart, settled - 1), false)) return settled;
 		settled = lineStart;
 	}
