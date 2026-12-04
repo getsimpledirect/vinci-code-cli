@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { globSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, globSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
@@ -602,4 +602,62 @@ run_cli_supervised 1 sleep 30 >/dev/null
 printf 'rc=%s\\n' "$?"`, {});
 	assert.equal(timedOutCli.status, 0, timedOutCli.stderr);
 	assert.equal(timedOutCli.stdout.trim(), "rc=124");
+});
+
+test("run_group passes with isolated release-candidate-extract.py and fails when pycache isolation is reverted (#140)", () => {
+	const directory = mkdtempSync(join(tmpdir(), "test-rc-pycache-guard-"));
+	try {
+		const fakeRoot = join(directory, "repo");
+		const scriptsDir = join(fakeRoot, "vinci/scripts");
+		const testDir = join(fakeRoot, "vinci/test");
+		assert.equal(shell(`mkdir -p ${quote(scriptsDir)} ${quote(testDir)}`).status, 0);
+		writeFileSync(join(fakeRoot, ".gitignore"), readFileSync(resolve(root, ".gitignore"), "utf8"));
+		writeFileSync(join(scriptsDir, "build-source-identity.mjs"), readFileSync(resolve(root, "vinci/scripts/build-source-identity.mjs"), "utf8"));
+		writeFileSync(join(scriptsDir, "first-party-test-paths.mjs"), readFileSync(resolve(root, "vinci/scripts/first-party-test-paths.mjs"), "utf8"));
+		writeFileSync(join(scriptsDir, "extract-release-candidate.py"), readFileSync(resolve(root, "vinci/scripts/extract-release-candidate.py"), "utf8"));
+		const extractTestPath = join(testDir, "release-candidate-extract.py");
+		const originalTestSource = readFileSync(resolve(root, "vinci/test/release-candidate-extract.py"), "utf8");
+		writeFileSync(extractTestPath, originalTestSource);
+
+		assert.equal(shell(`git -C ${quote(fakeRoot)} init --quiet && git -C ${quote(fakeRoot)} -c user.name=Test -c user.email=test@example.invalid -c commit.gpgsign=false add -A && git -C ${quote(fakeRoot)} -c user.name=Test -c user.email=test@example.invalid -c commit.gpgsign=false commit --quiet -m init`).status, 0);
+		const snap = join(directory, "snapshot.json");
+		const ident = join(directory, "identity.json");
+		assert.equal(shell(`node ${quote(join(scriptsDir, "build-source-identity.mjs"))} snapshot ${quote(fakeRoot)} ${quote(snap)} && node ${quote(join(scriptsDir, "build-source-identity.mjs"))} verify ${quote(fakeRoot)} ${quote(snap)} ${quote(ident)}`, {
+			VINCI_EXPECTED_SOURCE_SHA: "", VINCI_PACKAGE_REQUIRE_CLEAN_SOURCE: "0",
+		}).status, 0);
+
+		const helpers = harness.slice(harness.indexOf("GROUP_INDEX=0"), harness.indexOf("run_cli_supervised()"));
+		const fixtureZip = join(directory, "fixture-isolated.zip");
+		const cleanRun = shell(`set -uo pipefail
+ROOT=${quote(fakeRoot)}
+SOURCE_IDENTITY=${quote(ident)}
+fails=0
+${helpers}
+supervise_group() { shift; "$@"; }
+run_group release-candidate-isolated python3 -I ${quote(extractTestPath)} --fixture ${quote(fixtureZip)}`, {
+			VINCI_TEST_LIST_GROUPS: "0", VINCI_TEST_SHARD: "", VINCI_TEST_GROUPS_FILE: "",
+		});
+		assert.equal(cleanRun.status, 0, cleanRun.stderr);
+		assert.equal(existsSync(join(scriptsDir, "__pycache__")), false, "isolated import must not create source __pycache__");
+
+		const revertedTestSource = originalTestSource.replace("sys.pycache_prefix=cache", "pass");
+		assert.notEqual(revertedTestSource, originalTestSource, "expected sys.pycache_prefix assignment in release-candidate-extract.py");
+		writeFileSync(extractTestPath, revertedTestSource);
+
+		const mutantZip = join(directory, "fixture-mutant.zip");
+		const mutatedRun = shell(`set -uo pipefail
+ROOT=${quote(fakeRoot)}
+SOURCE_IDENTITY=${quote(ident)}
+fails=0
+${helpers}
+supervise_group() { shift; "$@"; }
+run_group release-candidate-unisolated python3 -I ${quote(extractTestPath)} --fixture ${quote(mutantZip)}`, {
+			VINCI_TEST_LIST_GROUPS: "0", VINCI_TEST_SHARD: "", VINCI_TEST_GROUPS_FILE: "",
+		});
+		assert.equal(mutatedRun.status, 1);
+		assert.match(mutatedRun.stderr, /group "release-candidate-unisolated" changed runtime\/build source bytes/);
+		assert.equal(existsSync(join(scriptsDir, "__pycache__")), true, "unisolated import must create source __pycache__");
+	} finally {
+		assert.equal(shell(`find ${quote(directory)} -mindepth 1 -delete && rmdir ${quote(directory)}`).status, 0);
+	}
 });

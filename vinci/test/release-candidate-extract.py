@@ -6,8 +6,10 @@ import importlib.util
 import io
 import json
 import os
+import shutil
 import stat
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -221,6 +223,59 @@ class Extraction(unittest.TestCase):
         archive(self.zip,self.values)
         with zipfile.ZipFile(self.zip,'a') as zipped:zipped.comment=b'Opaque comment PK\x06\x06 ZIP64 \x01\x00'
         self.assertTrue(self.run_extract()['reviewedReceiptMatched'])
+
+class PycacheIsolation(unittest.TestCase):
+    def _setup_fixture(self,*,revert_isolation=False):
+        temp=tempfile.TemporaryDirectory(prefix='vinci-pycache-isolation-')
+        self.addCleanup(temp.cleanup)
+        root=Path(temp.name).resolve()
+        script_dst=root/'vinci/scripts/extract-release-candidate.py'
+        test_dst=root/'vinci/test/release-candidate-extract.py'
+        script_dst.parent.mkdir(parents=True,exist_ok=True)
+        test_dst.parent.mkdir(parents=True,exist_ok=True)
+        shutil.copy2(ROOT/'vinci/scripts/extract-release-candidate.py',script_dst)
+        source=Path(__file__).resolve().read_text(encoding='utf-8')
+        if revert_isolation:
+            mutated=source.replace('sys.pycache_prefix=cache','pass',1)
+            self.assertNotEqual(mutated,source,'expected sys.pycache_prefix assignment in source')
+            source=mutated
+        test_dst.write_text(source,encoding='utf-8')
+        return root,test_dst
+
+    def _import_fixture(self,test_path,initial_prefix=None):
+        probe=(
+            'import importlib.util, json, sys\n'
+            'if sys.argv[2]: sys.pycache_prefix = sys.argv[2]\n'
+            "spec = importlib.util.spec_from_file_location('rc_extract_probe', sys.argv[1])\n"
+            'mod = importlib.util.module_from_spec(spec)\n'
+            'spec.loader.exec_module(mod)\n'
+            "print(json.dumps({'pycachePrefix': sys.pycache_prefix, 'hasExtract': callable(getattr(mod.module, 'extract', None))}))\n"
+        )
+        res=subprocess.run([sys.executable,'-I','-c',probe,str(test_path),initial_prefix or ''],capture_output=True,text=True,check=True)
+        return json.loads(res.stdout)
+
+    def test_import_keeps_source_tree_free_of_pycache_and_restores_prefix(self):
+        root,test_path=self._setup_fixture(revert_isolation=False)
+        res=self._import_fixture(test_path,initial_prefix=None)
+        self.assertTrue(res['hasExtract'])
+        self.assertIsNone(res['pycachePrefix'])
+        self.assertFalse((root/'vinci/scripts/__pycache__').exists())
+        self.assertEqual(list((root/'vinci/scripts').rglob('*.pyc')),[])
+
+        custom=tempfile.TemporaryDirectory(prefix='vinci-existing-prefix-')
+        self.addCleanup(custom.cleanup)
+        res_custom=self._import_fixture(test_path,initial_prefix=custom.name)
+        self.assertEqual(res_custom['pycachePrefix'],custom.name)
+        self.assertFalse((root/'vinci/scripts/__pycache__').exists())
+        self.assertEqual(list((root/'vinci/scripts').rglob('*.pyc')),[])
+
+    def test_reverted_isolation_writes_pycache_into_source_tree(self):
+        root,test_path=self._setup_fixture(revert_isolation=True)
+        res=self._import_fixture(test_path,initial_prefix=None)
+        self.assertTrue(res['hasExtract'])
+        pycache=root/'vinci/scripts/__pycache__'
+        self.assertTrue(pycache.exists(),'expected unisolated import to create source __pycache__')
+        self.assertGreater(len(list(pycache.glob('*.pyc'))),0)
 
 if __name__=='__main__':
     if len(sys.argv)>1 and sys.argv[1]=='--fixture':
