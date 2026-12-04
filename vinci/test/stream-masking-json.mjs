@@ -3448,6 +3448,26 @@ test("json #220: cut blocks never release a prefix that gains an extra placehold
 			full: "Start.\npassword=`abc\\\nsecret123`\nDone.\n",
 			cutAt: "Start.\npassword=`abc\\\nsec",
 		},
+		{
+			label: "Bearer token eating preceding assignment before open interpolation",
+			full: `Start.\nBearer\npassword=\npassword=${"$"}{"\n\nsecret123}\n`,
+			cutAt: `Start.\nBearer\npassword=\npassword=${"$"}{"\n\na`,
+		},
+		{
+			label: "Bearer token eating preceding assignment before backslash-continued quote",
+			full: 'Start.\nBearer\npassword=\npassword="abc\\\nsecret123"\n',
+			cutAt: 'Start.\nBearer\npassword=\npassword="abc\\\na',
+		},
+		{
+			label: "Bearer token eating quoted assignment before open delimited lookup",
+			full: "Start.\nBearer\npassword='abc\\\npassword=getenv(\n.SECRET\n",
+			cutAt: "Start.\nBearer\npassword='abc\\\npassword=getenv(\n",
+		},
+		{
+			label: "outer assignment eating inner quoted continuation before open delimited lookup",
+			full: "Start.\npassword=\npassword='abc\\\npassword=getenv(\nab.\n",
+			cutAt: "Start.\npassword=\npassword='abc\\\npassword=getenv(\na",
+		},
 	];
 	for (const { label, full, cutAt } of cases) {
 		const maskedFull = vinciMaskSecrets(full);
@@ -3501,6 +3521,7 @@ test("json #220: 4000-case seeded mixed shapes keep released cut prefixes consis
 		hexB,
 		`${hexA} `,
 		`password=${"$"}{`,
+		`password=${"$"}{"`,
 		`password=${"$"}{a`,
 		`password=${"$"}{FOO:-`,
 		`password=${"$"}{"}".`,

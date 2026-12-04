@@ -4328,6 +4328,16 @@ test("rpc #220: cut blocks never release a prefix that gains an extra placeholde
 			full: 'Start.\npassword="abc\\\nsecret123"\nDone.\n',
 			cutAt: 'Start.\npassword="abc\\\nsec',
 		},
+		{
+			label: "Bearer token eating preceding assignment before open interpolation",
+			full: `Start.\nBearer\npassword=\npassword=${"$"}{"\n\nsecret123}\n`,
+			cutAt: `Start.\nBearer\npassword=\npassword=${"$"}{"\n\na`,
+		},
+		{
+			label: "Bearer token eating quoted assignment before open delimited lookup",
+			full: "Start.\nBearer\npassword='abc\\\npassword=getenv(\n.SECRET\n",
+			cutAt: "Start.\nBearer\npassword='abc\\\npassword=getenv(\n",
+		},
 	];
 	for (const { label, full, cutAt } of cases) {
 		const maskedFull = vinciMaskSecrets(full);
