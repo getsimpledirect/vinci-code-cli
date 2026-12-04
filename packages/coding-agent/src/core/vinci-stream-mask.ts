@@ -731,17 +731,12 @@ const DELIMITED_STARTS = [
 	/^\$ENV\{/,
 ];
 
-/** Whether only white space (line breaks included) lies between `from` and `end`: the next text could start a chain. */
-function chainMayFollow(text: string, from: number, end: number): boolean {
-	return text.slice(from, end).trim() === "";
-}
-
 /**
- * Whether an environment lookup value starting at `from` (after its opening delimiter) could still take text that comes
- * after `end`: its closing delimiter is not in the text yet (the mask's scan, quotes included, goes on across lines),
- * or nothing but white space follows the word it closes (a chained call on a later line extends it).
+ * Scans a delimited environment lookup starting at `from` (after its opening delimiter). Returns `-1` when open at
+ * `end` (closing delimiter absent, or only white space follows its word before `end`, so a later line could chain onto
+ * it); otherwise returns the offset just past the closing word.
  */
-function delimitedValueOpen(text: string, from: number, close: string, end: number): boolean {
+function scanDelimitedClose(text: string, from: number, close: string, end: number, lastNonWs: number): number {
 	let quote = "";
 	for (let index = from; index < end; index++) {
 		const character = text[index];
@@ -753,28 +748,39 @@ function delimitedValueOpen(text: string, from: number, close: string, end: numb
 		} else if (character === close) {
 			let wordEnd = index + 1;
 			while (wordEnd < end && !/\s/.test(text[wordEnd])) wordEnd++;
-			return chainMayFollow(text, wordEnd, end);
+			return wordEnd > lastNonWs ? -1 : wordEnd;
 		}
 	}
-	return true;
+	return -1;
 }
 
 /**
- * Whether an unquoted value starting at `from` could still take text that comes after `end`: the mask reads it up to
- * white space or a quote, then (scanChainedCodeReferenceEnd) skips white space, line breaks included, and joins a
- * chained call (`.x`, `[`, `(`, `?`, `->`, `::`) that follows. Only white space after it, to `end`: a later line could.
+ * Scans a quoted assignment value starting at `start` (its opening quote) up to `end`, mirroring `scanAssignmentValue`
+ * (`vinci-mask-secrets.ts`). Returns `-1` when the value remains open past `end` (an unescaped trailing `\` before
+ * `\n`/`\r` continues onto the next line, or no quote/line break closes it before `end`); otherwise returns the offset
+ * where the value closed (`quote` + 1, or the line break offset).
  */
-function chainedValueOpen(text: string, from: number, end: number): boolean {
-	let wordEnd = from;
-	while (wordEnd < end && !/[\s"'`]/.test(text[wordEnd])) wordEnd++;
-	return wordEnd > from && chainMayFollow(text, wordEnd, end);
+function scanQuotedClose(text: string, start: number, end: number): number {
+	const quote = text[start];
+	let index = start + 1;
+	while (index < end && text[index] !== "\n" && text[index] !== "\r") {
+		if (text[index] === "\\") {
+			index += 2;
+		} else if (text[index] === quote) {
+			return index + 1;
+		} else {
+			index++;
+		}
+	}
+	return index < end ? index : -1;
 }
 
 /**
- * Whether an unclosed shell interpolation starting at `start` (`"${"`) stays open at `end`. Mirrors
- * `scanInterpolationEnd` (vinci-mask-secrets.ts), tracking nested `${...}`, quotes, and backslash escapes.
+ * Scans a shell interpolation starting at `start` (`"${"`) up to `end`, mirroring `scanInterpolationEnd`
+ * (`vinci-mask-secrets.ts`), tracking nested `${...}`, quotes, and backslash escapes. Returns `-1` when still open at
+ * `end`, otherwise the offset just past its closing `"}"`.
  */
-function interpolationValueOpen(text: string, start: number, end: number): boolean {
+function scanInterpolationClose(text: string, start: number, end: number): number {
 	let depth = 0;
 	let quote = "";
 	for (let index = start; index < end; index++) {
@@ -794,49 +800,71 @@ function interpolationValueOpen(text: string, start: number, end: number): boole
 			index++;
 		} else if (character === "}") {
 			depth--;
-			if (depth === 0) return false;
+			if (depth === 0) return index + 1;
 		}
 	}
-	return true;
+	return -1;
 }
 
 /**
  * Where an assignment value the mask could still extend with later text opens in `text` before `end`: the start of
  * the line where the first such secret-name assignment starts (ASSIGNMENT_MIRROR), or -1. Its value is an environment
  * lookup not yet closed, an open `${...}` interpolation (including across blank lines, long bodies, quoted braces, or
- * `${<key>...}` forms), or a value with nothing but white space after it (a chained call could follow). Fail closed:
- * the mask's own exceptions (a value too short, a placeholder, a code reference, its 256-character bound) are not
- * applied. A quoted value ends on its line; an angle value without its closing `>` is held here as well as by
- * vinciOpenAngleLine.
+ * `${<key>...}` forms), a quoted value whose `\` line continuation extends past `end`, or a value with nothing but
+ * white space after it (a chained call could follow). Fail closed: the mask's own exceptions (a value too short, a
+ * placeholder, a code reference, its 256-character bound) are not applied. An angle value without its closing `>` is
+ * held here as well as by vinciOpenAngleLine.
  */
 export function vinciOpenValueLine(text: string, end = text.length): number {
 	const head = text.slice(0, end);
-	for (const match of head.matchAll(ASSIGNMENT_MIRROR)) {
-		const at = match.index ?? 0;
+	let lastNonWs = end - 1;
+	while (lastNonWs >= 0 && /\s/.test(head[lastNonWs])) lastNonWs--;
+	const assignment = new RegExp(ASSIGNMENT_MIRROR.source, "gi");
+	for (let match = assignment.exec(head); match !== null; match = assignment.exec(head)) {
+		const at = match.index;
 		const lineStart = at > 0 ? head.lastIndexOf("\n", at - 1) + 1 : 0;
 		if (at >= 2 && head.startsWith("${", at - 2)) {
-			if (interpolationValueOpen(head, at - 2, end)) return lineStart;
+			const closeEnd = scanInterpolationClose(head, at - 2, end);
+			if (closeEnd < 0) return lineStart;
+			assignment.lastIndex = closeEnd;
 			continue;
 		}
 		const from = at + match[0].length;
 		const first = head[from];
-		if (first === undefined || first === '"' || first === "'" || first === "`") continue;
-		if (head.startsWith("${", from)) {
-			if (interpolationValueOpen(head, from, end)) return lineStart;
-			continue;
-		}
-		if (first === "<") {
-			if (head.indexOf(">", from + 1) < 0) return lineStart;
+		if (first === undefined) continue;
+		if (first === '"' || first === "'" || first === "`") {
+			const closeEnd = scanQuotedClose(head, from, end);
+			if (closeEnd < 0) return lineStart;
+			assignment.lastIndex = closeEnd;
 			continue;
 		}
 		const lookup = head.slice(from, from + 256);
 		const delimited = DELIMITED_STARTS.map((start) => start.exec(lookup)).find((found) => found !== null);
 		if (delimited) {
 			const close = delimited[0].endsWith("(") ? ")" : delimited[0].endsWith("[") ? "]" : "}";
-			if (delimitedValueOpen(head, from + delimited[0].length, close, end)) return lineStart;
+			const closeEnd = scanDelimitedClose(head, from + delimited[0].length, close, end, lastNonWs);
+			if (closeEnd < 0) return lineStart;
+			assignment.lastIndex = Math.min(closeEnd, from + 256);
 			continue;
 		}
-		if (chainedValueOpen(head, from, end)) return lineStart;
+		if (head.startsWith("${", from)) {
+			const closeEnd = scanInterpolationClose(head, from, end);
+			if (closeEnd < 0) return lineStart;
+			assignment.lastIndex = closeEnd;
+			continue;
+		}
+		if (first === "<") {
+			const close = head.indexOf(">", from + 1);
+			if (close < 0) return lineStart;
+			assignment.lastIndex = close + 1;
+			continue;
+		}
+		let wordEnd = from;
+		while (wordEnd < end && !/[\s"'`]/.test(head[wordEnd])) wordEnd++;
+		if (wordEnd > from) {
+			if (wordEnd > lastNonWs) return lineStart;
+			assignment.lastIndex = wordEnd;
+		}
 	}
 	return -1;
 }

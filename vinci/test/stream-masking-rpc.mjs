@@ -4323,6 +4323,11 @@ test("rpc #220: cut blocks never release a prefix that gains an extra placeholde
 			full: `Start.\nAAAA1111BBBB2222CCCC3333DDDD4444\n${endMarker}\n`,
 			cutAt: "Start.\nAAAA1111BBBB2222CCC",
 		},
+		{
+			label: "quoted assignment continued across line break via backslash",
+			full: 'Start.\npassword="abc\\\nsecret123"\nDone.\n',
+			cutAt: 'Start.\npassword="abc\\\nsec',
+		},
 	];
 	for (const { label, full, cutAt } of cases) {
 		const maskedFull = vinciMaskSecrets(full);

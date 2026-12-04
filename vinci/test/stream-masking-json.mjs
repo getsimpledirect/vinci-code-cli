@@ -3428,6 +3428,26 @@ test("json #220: cut blocks never release a prefix that gains an extra placehold
 			full: `Start.\nAAAA1111BBBB2222CCCC3333DDDD4444\n${keyEnd}\n`,
 			cutAt: "Start.\nAAAA1111BBBB2222CCC",
 		},
+		{
+			label: "double-quoted assignment continued across line break via backslash",
+			full: 'Start.\npassword="abc\\\nsecret123"\nDone.\n',
+			cutAt: 'Start.\npassword="abc\\\nsec',
+		},
+		{
+			label: "short double-quoted assignment continued across line break via backslash",
+			full: 'Start.\npassword="a\\\nsecret123"\nDone.\n',
+			cutAt: 'Start.\npassword="a\\\nsec',
+		},
+		{
+			label: "single-quoted assignment continued across line break via backslash",
+			full: "Start.\npassword='abc\\\nsecret123'\nDone.\n",
+			cutAt: "Start.\npassword='abc\\\nsec",
+		},
+		{
+			label: "backtick-quoted assignment continued across line break via backslash",
+			full: "Start.\npassword=`abc\\\nsecret123`\nDone.\n",
+			cutAt: "Start.\npassword=`abc\\\nsec",
+		},
 	];
 	for (const { label, full, cutAt } of cases) {
 		const maskedFull = vinciMaskSecrets(full);
@@ -3451,6 +3471,13 @@ test("json #220: cut blocks never release a prefix that gains an extra placehold
 	const leadingNl = await runJson(earlyEndEvents("\npassword=<\n", "aborted", false));
 	assertCompleted(leadingNl, ["message_end", "agent_end"], "json #220 leading newline");
 	assert.equal(deltasOf(leadingNl.events), PLACEHOLDER, "leading newline with open value cuts cleanly to placeholder");
+
+	const nestedAssignStart = performance.now();
+	const nestedValue = `${`password=${"$"}{`.repeat(20000)}${"}".repeat(20000)}\n`;
+	const nestedKey = `${`${"$"}{password:`.repeat(20000)}${"}".repeat(20000)}\n`;
+	assert.equal(streamMaskModule.vinciCutHeadEnd(nestedValue), nestedValue.length);
+	assert.equal(streamMaskModule.vinciCutHeadEnd(nestedKey), nestedKey.length);
+	assert.ok(performance.now() - nestedAssignStart < 2000, "deeply nested closed ${...} assignments scan in linear time");
 });
 
 test("json #220: 4000-case seeded mixed shapes keep released cut prefixes consistent with full masking", () => {
@@ -3505,6 +3532,10 @@ test("json #220: 4000-case seeded mixed shapes keep released cut prefixes consis
 		"ab.",
 		"a>b",
 		"a<b",
+		'password="a\\',
+		'password="abc\\',
+		"password='abc\\",
+		'secret123"',
 	];
 	let seed = 0x220a1b;
 	const rand = () => {

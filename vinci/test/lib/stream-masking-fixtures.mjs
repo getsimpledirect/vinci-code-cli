@@ -982,9 +982,8 @@ export function encodedRunLines() {
  * 206t (D01): inputs for the cross-check of the cut block's hold against the mask, one group per construct of the mask
  * that lets later text change how earlier complete lines are masked. `opened`: complete lines as a cut leaves them;
  * `closed`: the same lines and what the construct could still take. `changes`: what the mask does (the masked closed
- * text does not start with the masked opened text, trailing white space aside); `release`: a control the hold must
- * release whole; `held`: the hold must keep back the text from this offset on (a construct the mask closes at the
- * text's end, which the hold keeps back anyway).
+ * text does not start with the masked opened text); `release`: a control the hold must release whole; `held`: the hold
+ * must keep back the text from this offset on (a construct the mask closes at the text's end, which the hold keeps back anyway).
  */
 export function cutHoldCrossCheckInputs() {
 	const { begin, end } = keyMarkers();
