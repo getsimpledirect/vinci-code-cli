@@ -179,6 +179,10 @@ jobs:
         run: bash vinci/build.sh
       - name: Run sandbox integration
         run: node --experimental-strip-types vinci/test/sandbox-integration.mjs
+      - name: Run guard integration (macOS sandbox rows)
+        env:
+          VINCI_REQUIRE_MACOS_SANDBOX: "1"
+        run: node vinci/test/guard-integration.mjs
 
   offline-shard:
     # Pinned: ubuntu-26.04 lacks the bwrap-userns-restrict AppArmor profile the Bubblewrap step loads (#244).

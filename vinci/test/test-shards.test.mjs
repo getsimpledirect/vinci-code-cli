@@ -661,3 +661,16 @@ run_group release-candidate-unisolated python3 -I ${quote(extractTestPath)} --fi
 		assert.equal(shell(`find ${quote(directory)} -mindepth 1 -delete && rmdir ${quote(directory)}`).status, 0);
 	}
 });
+
+test("sandbox-macos runs guard-integration with VINCI_REQUIRE_MACOS_SANDBOX=1 (#234)", () => {
+	const job = parseWorkflow(workflow).jobs["sandbox-macos"];
+	assert.ok(job, "the sandbox-macos job must exist");
+	const guardSteps = (job.steps ?? []).filter(
+		(step) => typeof step.run === "string" && /\bnode\s+vinci\/test\/guard-integration\.mjs\b/.test(step.run),
+	);
+	assert.equal(guardSteps.length, 1, "sandbox-macos must contain exactly one guard-integration step");
+	const step = guardSteps[0];
+	assert.equal(step.env?.VINCI_REQUIRE_MACOS_SANDBOX, "1", "guard-integration step must enforce VINCI_REQUIRE_MACOS_SANDBOX=1");
+	assert.notEqual(step["continue-on-error"], true, "guard-integration step must not tolerate failure");
+	assert.equal(step.if, undefined, "guard-integration step must not have a skip condition");
+});
