@@ -100,8 +100,11 @@ async function runRpc(events, { masking = true, during, state = {}, signal = fal
 	});
 	const signalHandlersBefore = process.listeners("SIGTERM");
 	let listener;
+	let boundExtensions;
 	const session = {
-		bindExtensions: async () => {},
+		bindExtensions: async (opts) => {
+			boundExtensions = opts;
+		},
 		subscribe(fn) {
 			listener = fn;
 			return () => {
@@ -153,7 +156,15 @@ async function runRpc(events, { masking = true, during, state = {}, signal = fal
 				throw new assert.AssertionError({ message: `a response to ${command.type} within 1000 turns` });
 			};
 			// 206s: `emit` hands one more event to the session listener (rows that move a fake clock between events).
-			await during({ stdout: () => capture.join(""), rebind: () => rebind(), send, emit: (event) => listener?.(event) });
+			await during({
+				stdout: () => capture.join(""),
+				rebind: () => rebind(),
+				send,
+				emit: (event) => listener?.(event),
+				uiContext: boundExtensions?.uiContext,
+				onError: boundExtensions?.onError,
+				writeStdin: (line) => stdin.write(line),
+			});
 		}
 		if (signal) {
 			const handler = process.listeners("SIGTERM").find((candidate) => !signalHandlersBefore.includes(candidate));
@@ -1568,6 +1579,127 @@ test("rpc command census: every command in the rpc-mode switch has a masking ver
 	}
 });
 
+// Strip // and /* */ comments while preserving string/template literals.
+function stripTsComments(source) {
+	let out = "";
+	let i = 0;
+	while (i < source.length) {
+		const ch = source[i];
+		const next = source[i + 1];
+		if (ch === "'" || ch === '"' || ch === "`") {
+			const quote = ch;
+			out += ch;
+			i++;
+			while (i < source.length) {
+				const c = source[i];
+				out += c;
+				i++;
+				if (c === "\\" && i < source.length) {
+					out += source[i];
+					i++;
+				} else if (c === quote) {
+					break;
+				}
+			}
+			continue;
+		}
+		if (ch === "/" && next === "/") {
+			while (i < source.length && source[i] !== "\n") i++;
+			continue;
+		}
+		if (ch === "/" && next === "*") {
+			i += 2;
+			while (i < source.length && !(source[i] === "*" && source[i + 1] === "/")) i++;
+			i += 2;
+			continue;
+		}
+		out += ch;
+		i++;
+	}
+	return out;
+}
+
+// Slice from a top-level TS declaration start regex until the next top-level declaration or EOF.
+function sliceTopLevelType(cleanSource, startPattern, label) {
+	const match = startPattern.exec(cleanSource);
+	assert.ok(match, `fixture sanity: ${label} declaration found`);
+	const start = match.index;
+	let depth = 0;
+	for (let i = start + match[0].length; i < cleanSource.length; i++) {
+		const ch = cleanSource[i];
+		if (ch === "'" || ch === '"' || ch === "`") {
+			const quote = ch;
+			i++;
+			while (i < cleanSource.length) {
+				if (cleanSource[i] === "\\") i++;
+				else if (cleanSource[i] === quote) break;
+				i++;
+			}
+			continue;
+		}
+		if (ch === "{") depth++;
+		else if (ch === "}") depth = Math.max(0, depth - 1);
+		else if (depth === 0 && ch === "\n") {
+			const tail = cleanSource.slice(i + 1);
+			if (/^(?:export\s+|interface\s+|type\s+|class\s+|function\s+|const\s+|let\s+)/.test(tail)) {
+				return cleanSource.slice(start, i);
+			}
+		}
+	}
+	return cleanSource.slice(start);
+}
+
+// Extract top-level union member literal values for `fieldKey` (supports "a", 'a', `a`, and "a" | "b").
+function extractTopLevelUnionLiterals(body, fieldKey) {
+	const values = [];
+	const seenFields = [];
+	let depth = 0;
+	let i = 0;
+	const fieldRe = new RegExp(`^\\b${fieldKey}\\s*:\\s*`);
+	while (i < body.length) {
+		const ch = body[i];
+		if (ch === "'" || ch === '"' || ch === "`") {
+			const quote = ch;
+			i++;
+			while (i < body.length) {
+				if (body[i] === "\\") i++;
+				else if (body[i] === quote) break;
+				i++;
+			}
+			i++;
+			continue;
+		}
+		if (ch === "{") {
+			depth++;
+			i++;
+			continue;
+		}
+		if (ch === "}") {
+			depth = Math.max(0, depth - 1);
+			i++;
+			continue;
+		}
+		if (depth === 1 && (i === 0 || !/[A-Za-z0-9_$]/.test(body[i - 1]))) {
+			const tail = body.slice(i);
+			const fm = fieldRe.exec(tail);
+			if (fm) {
+				seenFields.push(tail.slice(0, 60));
+				let rest = tail.slice(fm[0].length);
+				while (true) {
+					const lm = /^(?:["'`]([^"'`]+)["'`])(?:\s*\|\s*)?/.exec(rest);
+					if (!lm) break;
+					values.push(lm[1]);
+					rest = rest.slice(lm[0].length);
+					if (!/\|\s*$/.test(lm[0])) break;
+				}
+			}
+		}
+		i++;
+	}
+	assert.equal(seenFields.length > 0 && values.length >= seenFields.length, true, `parsed all ${fieldKey} literals`);
+	return values;
+}
+
 // Every streamed session/agent event type and direct JSON/RPC emit type, with its masking verdict (#210).
 // Any new AgentEvent / AgentSessionEvent / mode emit type fails the census below until classified here.
 const STREAM_EVENT_CENSUS = {
@@ -1608,25 +1740,31 @@ const RPC_EXTENSION_UI_CENSUS = {
 };
 
 test("stream event census: every AgentEvent, AgentSessionEvent, and JSON/RPC stream event has a masking verdict", () => {
-	const agentTypesSource = readFileSync(resolve(packages, "agent/src/types.ts"), "utf8");
-	const agentEventStart = agentTypesSource.indexOf("export type AgentEvent =");
-	const nextExportAfterAgent = agentTypesSource.indexOf("\nexport ", agentEventStart + 1);
-	const agentEventEnd = nextExportAfterAgent >= 0 ? nextExportAfterAgent : agentTypesSource.length;
-	assert.ok(agentEventStart >= 0 && agentEventEnd > agentEventStart, "fixture sanity: AgentEvent union found");
-	const agentEventBody = agentTypesSource.slice(agentEventStart, agentEventEnd);
+	const agentTypesClean = stripTsComments(readFileSync(resolve(packages, "agent/src/types.ts"), "utf8"));
+	const agentEventBody = sliceTopLevelType(agentTypesClean, /export type AgentEvent =/, "AgentEvent");
 
-	const sessionSource = readFileSync(resolve(packages, "coding-agent/src/core/agent-session.ts"), "utf8");
-	const sessionEventStart = sessionSource.indexOf("export type AgentSessionEvent =");
-	const sessionEventEnd = sessionSource.indexOf("export type AgentSessionEventListener", sessionEventStart);
-	assert.ok(sessionEventStart >= 0 && sessionEventEnd > sessionEventStart, "fixture sanity: AgentSessionEvent union found");
-	const sessionEventBody = sessionSource.slice(sessionEventStart, sessionEventEnd);
+	const sessionClean = stripTsComments(readFileSync(resolve(packages, "coding-agent/src/core/agent-session.ts"), "utf8"));
+	const sessionEventBody = sliceTopLevelType(sessionClean, /export type AgentSessionEvent =/, "AgentSessionEvent");
 
-	const rpcSource = readFileSync(resolve(packages, "coding-agent/src/modes/rpc/rpc-mode.ts"), "utf8");
-	const printSource = readFileSync(resolve(packages, "coding-agent/src/modes/print-mode.ts"), "utf8");
+	const sessionManagerClean = stripTsComments(readFileSync(resolve(packages, "coding-agent/src/core/session-manager.ts"), "utf8"));
+	const sessionHeaderBody = sliceTopLevelType(sessionManagerClean, /export interface SessionHeader\b/, "SessionHeader");
 
-	const unionTypes = [...agentEventBody.matchAll(/\btype:\s*["']([^"']+)["']/g), ...sessionEventBody.matchAll(/\btype:\s*["']([^"']+)["']/g)].map((m) => m[1]);
-	// Include direct out-of-band stream types emitted by rpc-mode.ts / print-mode.ts.
-	const found = [...new Set([...unionTypes, "extension_error", "extension_ui_request", "session"])];
+	const rpcClean = stripTsComments(readFileSync(resolve(packages, "coding-agent/src/modes/rpc/rpc-mode.ts"), "utf8"));
+	const printClean = stripTsComments(readFileSync(resolve(packages, "coding-agent/src/modes/print-mode.ts"), "utf8"));
+
+	const unionTypes = [
+		...extractTopLevelUnionLiterals(agentEventBody, "type"),
+		...extractTopLevelUnionLiterals(sessionEventBody, "type"),
+	];
+	// Discover out-of-band emitted stream types dynamically from rpc-mode.ts, print-mode.ts, and SessionHeader.
+	const rpcOutTypes = [...rpcClean.matchAll(/\boutput\s*\(\s*\{[\s\S]{0,160}?\btype:\s*["'`]([^"'`]+)["'`]/g)]
+		.map((m) => m[1])
+		.filter((t) => t !== "response");
+	const printOutTypes = [
+		...(printClean.includes("writeJsonEvent(header)") ? extractTopLevelUnionLiterals(sessionHeaderBody, "type") : []),
+		...[...printClean.matchAll(/\bwriteJsonEvent\s*\(\s*\{[\s\S]{0,160}?\btype:\s*["'`]([^"'`]+)["'`]/g)].map((m) => m[1]),
+	];
+	const found = [...new Set([...unionTypes, ...rpcOutTypes, ...printOutTypes])];
 	assert.ok(found.length > 0, "fixture sanity: stream event types discovered");
 	assert.deepEqual(
 		found.filter((eventType) => !Object.hasOwn(STREAM_EVENT_CENSUS, eventType)),
@@ -1646,59 +1784,60 @@ test("stream event census: every AgentEvent, AgentSessionEvent, and JSON/RPC str
 		);
 	}
 
-	// Verify rpc-mode and json-mode output paths actually enforce masking for every subscribed/emitted record.
+	// Verify rpc-mode routes ALL JSON output through output() (no direct writeRawStdout/process.stdout.write bypasses).
 	assert.match(
-		rpcSource,
+		rpcClean,
 		/const output = \([^)]*\) => \{\s*writeRawStdout\(serializeJsonLine\(vinciMaskEnabled\(\) \? vinciMaskStreamJson\(obj\) : obj\)\);/,
 		"rpc-mode output() routes every RPC record through vinciMaskStreamJson when masking is on",
 	);
+	assert.equal(rpcClean.match(/\bwriteRawStdout\s*\(/g)?.length, 1, "rpc-mode has no writeRawStdout() calls outside output()");
+	assert.equal(rpcClean.match(/\bprocess\.stdout\.write\b/g), null, "rpc-mode has no direct process.stdout.write bypass");
 	assert.match(
-		rpcSource,
+		rpcClean,
 		/for \(const out of streamMask\.process\(event\)\) output\(vinciMaskViewEvent\(out\)\);/,
 		"rpc-mode outputEvent() holds and masks AgentSessionEvent via VinciStreamMask and vinciMaskViewEvent",
 	);
 	assert.match(
-		rpcSource,
+		rpcClean,
 		/session\.subscribe\(\(event\) => \{\s*outputEvent\(event\);/,
 		"rpc-mode subscribes session events through outputEvent()",
 	);
+
+	// Verify print-mode JSON/text writes have no unguarded stdout bypasses.
 	assert.match(
-		rpcSource,
-		/output\(\{\s*type:\s*"extension_error"/,
-		"rpc-mode routes extension_error through output()",
-	);
-	assert.match(
-		printSource,
+		printClean,
 		/const writeJsonEvent = \(event: object\): void => \{\s*writeRawStdout\(`\$\{JSON\.stringify\(vinciMaskStreamJson\(event\)\)\}\\n`\);/,
 		"print-mode writeJsonEvent() masks JSON events through vinciMaskStreamJson",
 	);
 	assert.match(
-		printSource,
-		/if \(vinciMaskEnabled\(\)\) \{\s*for \(const out of streamMask\.process\(event\)\) writeJsonEvent\(out\);/,
-		"print-mode json subscriber routes events through streamMask.process and writeJsonEvent",
+		printClean,
+		/if \(vinciMaskEnabled\(\)\) \{\s*for \(const out of streamMask\.process\(event\)\) writeJsonEvent\(out\);\s*\} else \{\s*writeRawStdout\(`\$\{JSON\.stringify\(event\)\}\\n`\);/,
+		"print-mode json subscriber masks via streamMask.process + writeJsonEvent when masking is on",
 	);
 	assert.match(
-		printSource,
-		/if \(vinciMaskEnabled\(\)\) \{\s*writeJsonEvent\(header\);/,
+		printClean,
+		/if \(vinciMaskEnabled\(\)\) \{\s*writeJsonEvent\(header\);\s*\} else \{\s*writeRawStdout\(`\$\{JSON\.stringify\(header\)\}\\n`\);/,
 		"print-mode json header routes through writeJsonEvent when masking is on",
 	);
+	assert.match(
+		printClean,
+		/writeRawStdout\(`\$\{vinciMaskEnabled\(\) \? vinciMaskSecrets\(content\.text\) : content\.text\}\\n`\);/,
+		"print-mode text fallback masks through vinciMaskSecrets when masking is on",
+	);
+	assert.equal(printClean.match(/\bwriteRawStdout\s*\(/g)?.length, 4, "print-mode has no extra unguarded writeRawStdout() calls");
 });
 
 test("rpc extension UI census: every extension_ui_request method has a masking verdict", () => {
-	const rpcTypesSource = readFileSync(resolve(packages, "coding-agent/src/modes/rpc/rpc-types.ts"), "utf8");
-	const uiStart = rpcTypesSource.indexOf("export type RpcExtensionUIRequest =");
-	const uiEnd = rpcTypesSource.indexOf("export type RpcExtensionUIResponse =", uiStart);
-	assert.ok(uiStart >= 0 && uiEnd > uiStart, "fixture sanity: RpcExtensionUIRequest union found");
-	const uiBody = rpcTypesSource.slice(uiStart, uiEnd);
+	const rpcTypesClean = stripTsComments(readFileSync(resolve(packages, "coding-agent/src/modes/rpc/rpc-types.ts"), "utf8"));
+	const uiBody = sliceTopLevelType(rpcTypesClean, /export type RpcExtensionUIRequest =/, "RpcExtensionUIRequest");
 
-	const rpcSource = readFileSync(resolve(packages, "coding-agent/src/modes/rpc/rpc-mode.ts"), "utf8");
-	const uiCtxStart = rpcSource.indexOf("const createExtensionUIContext =");
-	const uiCtxEnd = rpcSource.indexOf("runtimeHost.setRebindSession", uiCtxStart);
-	assert.ok(uiCtxStart >= 0 && uiCtxEnd > uiCtxStart, "fixture sanity: createExtensionUIContext found");
-	const uiCtxBody = rpcSource.slice(uiCtxStart, uiCtxEnd);
+	const rpcClean = stripTsComments(readFileSync(resolve(packages, "coding-agent/src/modes/rpc/rpc-mode.ts"), "utf8"));
+	const uiCtxBody = sliceTopLevelType(rpcClean, /const createExtensionUIContext =/, "createExtensionUIContext");
 
-	const declaredMethods = [...uiBody.matchAll(/\bmethod:\s*["']([^"']+)["']/g)].map((m) => m[1]);
-	const emittedMethods = [...uiCtxBody.matchAll(/\bmethod:\s*["']([^"']+)["']/g)].map((m) => m[1]);
+	const declaredMethods = extractTopLevelUnionLiterals(uiBody, "method");
+	const emittedMethods = [
+		...uiCtxBody.matchAll(/(?:createDialogPromise\([^,]+,[^,]+,\s*\{|output\s*\(\s*\{)[\s\S]{0,160}?\bmethod:\s*["'`]([^"'`]+)["'`]/g),
+	].map((m) => m[1]);
 	const found = [...new Set([...declaredMethods, ...emittedMethods])];
 	assert.ok(found.length > 0, "fixture sanity: extension UI methods discovered");
 	assert.deepEqual(
@@ -1715,10 +1854,161 @@ test("rpc extension UI census: every extension_ui_request method has a masking v
 		assert.match(verdict, /^masked by output\(\): .+/, `${method}: routed through masked output()`);
 	}
 	assert.match(
-		rpcSource,
+		rpcClean,
 		/output\(\{\s*type:\s*"extension_ui_request",\s*id,\s*\.\.\.request\s*\}\s*as RpcExtensionUIRequest\)/,
 		"createDialogPromise routes dialog extension UI requests through output()",
 	);
+	for (const method of ["select", "confirm", "input"]) {
+		assert.match(
+			uiCtxBody,
+			new RegExp(`\\bcreateDialogPromise\\([^;]*?\\bmethod:\\s*["'\`]${method}["'\`]`),
+			`${method}: routes through createDialogPromise -> output()`,
+		);
+	}
+	for (const method of ["editor", "notify", "setStatus", "setWidget", "setTitle", "set_editor_text"]) {
+		assert.match(
+			uiCtxBody,
+			new RegExp(`\\boutput\\(\\s*\\{[\\s\\S]{0,160}?\\btype:\\s*["'\`]extension_ui_request["'\`][\\s\\S]{0,160}?\\bmethod:\\s*["'\`]${method}["'\`]`),
+			`${method}: emits extension_ui_request through output()`,
+		);
+	}
+});
+
+test("rpc: every remaining AgentEvent and AgentSessionEvent masks secrets and preserves sibling fields", async () => {
+	const token = inlineToken();
+	const noTextEvents = [
+		{ type: "agent_start" },
+		{ type: "turn_start" },
+		{ type: "compaction_start", reason: "threshold", tokens: 1234 },
+		{ type: "thinking_level_changed", level: "high" },
+	];
+	const secretEvents = [
+		{ type: "tool_hooks_start", toolCallId: "tc-hook-1", toolName: `tool-${token}` },
+		{ type: "queue_update", steering: [`steer-${token}`, "safe-steer"], followUp: [`follow-${token}`, "safe-follow"] },
+		{
+			type: "entry_appended",
+			entry: {
+				type: "custom",
+				customType: "vinci-note",
+				id: "ent-1",
+				parentId: null,
+				timestamp: "2026-01-01T00:00:00.000Z",
+				data: { note: `secret=${token}`, count: 42 },
+			},
+		},
+		{ type: "session_info_changed", name: `session-${token}` },
+		{
+			type: "compaction_end",
+			reason: "overflow",
+			result: { summary: `summary ${token}`, firstKeptEntryId: "ent-0", tokensBefore: 5000 },
+			aborted: false,
+			willRetry: true,
+			errorMessage: `compaction-err ${token}`,
+		},
+		{ type: "auto_retry_start", attempt: 2, maxAttempts: 5, delayMs: 250, errorMessage: `retry ${token}` },
+		{ type: "auto_retry_end", success: false, attempt: 3, finalError: `final ${token}` },
+	];
+
+	const out = await runRpc([...noTextEvents, ...secretEvents]);
+	assert.equal(out.exitCode, 0);
+	assertNoRawSecret(out.stdout, token, "rpc remaining session events");
+	for (const expected of noTextEvents) {
+		assert.deepEqual(
+			out.events.find((e) => e.type === expected.type),
+			expected,
+			`rpc no-model-text ${expected.type} stays intact`,
+		);
+	}
+	const byType = Object.fromEntries(out.events.map((e) => [e.type, e]));
+	assert.equal(byType.tool_hooks_start.toolCallId, "tc-hook-1");
+	assert.ok(byType.tool_hooks_start.toolName.includes(PLACEHOLDER));
+	assert.equal(byType.queue_update.steering[1], "safe-steer");
+	assert.ok(byType.queue_update.steering[0].includes(PLACEHOLDER));
+	assert.equal(byType.queue_update.followUp[1], "safe-follow");
+	assert.ok(byType.queue_update.followUp[0].includes(PLACEHOLDER));
+	assert.equal(byType.entry_appended.entry.id, "ent-1");
+	assert.equal(byType.entry_appended.entry.data.count, 42);
+	assert.ok(byType.entry_appended.entry.data.note.includes(PLACEHOLDER));
+	assert.ok(byType.session_info_changed.name.includes(PLACEHOLDER));
+	assert.equal(byType.compaction_end.reason, "overflow");
+	assert.equal(byType.compaction_end.aborted, false);
+	assert.equal(byType.compaction_end.willRetry, true);
+	assert.equal(byType.compaction_end.result.firstKeptEntryId, "ent-0");
+	assert.equal(byType.compaction_end.result.tokensBefore, 5000);
+	assert.ok(byType.compaction_end.result.summary.includes(PLACEHOLDER));
+	assert.ok(byType.compaction_end.errorMessage.includes(PLACEHOLDER));
+	assert.equal(byType.auto_retry_start.attempt, 2);
+	assert.equal(byType.auto_retry_start.maxAttempts, 5);
+	assert.equal(byType.auto_retry_start.delayMs, 250);
+	assert.ok(byType.auto_retry_start.errorMessage.includes(PLACEHOLDER));
+	assert.equal(byType.auto_retry_end.success, false);
+	assert.equal(byType.auto_retry_end.attempt, 3);
+	assert.ok(byType.auto_retry_end.finalError.includes(PLACEHOLDER));
+});
+
+test("rpc: extension_error and all 9 extension_ui_request methods mask secrets and preserve sibling fields", async () => {
+	const token = inlineToken();
+	const respondCancelled = async (stdout, writeStdin, method, pendingPromise) => {
+		let req;
+		for (let i = 0; i < 1000 && !req; i++) {
+			req = parseLines(stdout()).find((e) => e.type === "extension_ui_request" && e.method === method);
+			if (!req) await new Promise((r) => setImmediate(r));
+		}
+		assert.ok(req, `${method}: extension_ui_request written to stdout`);
+		writeStdin(`${JSON.stringify({ type: "extension_ui_response", id: req.id, cancelled: true })}\n`);
+		await pendingPromise;
+	};
+
+	const out = await runRpc([], {
+		during: async ({ uiContext, onError, stdout, writeStdin }) => {
+			assert.ok(uiContext && onError && writeStdin, "rpc harness bound extension UI and error handlers");
+			onError({ extensionPath: `/ext/${token}.ts`, event: "turn_end", error: `boom ${token}` });
+
+			await respondCancelled(stdout, writeStdin, "select", uiContext.select(`sel ${token}`, [`opt ${token}`, "safe-opt"]));
+			await respondCancelled(stdout, writeStdin, "confirm", uiContext.confirm(`conf ${token}`, `msg ${token}`));
+			await respondCancelled(stdout, writeStdin, "input", uiContext.input(`inp ${token}`, `ph ${token}`));
+			await respondCancelled(stdout, writeStdin, "editor", uiContext.editor(`ed ${token}`, `pre ${token}`));
+
+			uiContext.notify(`note ${token}`, "warning");
+			uiContext.setStatus("k-status", `st ${token}`);
+			uiContext.setWidget("k-widget", [`w ${token}`, "safe-w"], { placement: "aboveEditor" });
+			uiContext.setTitle(`title ${token}`);
+			uiContext.setEditorText(`edtext ${token}`);
+			await waitForRawStdoutBackpressure();
+		},
+	});
+	assert.equal(out.exitCode, 0);
+	assertNoRawSecret(out.stdout, token, "rpc extension error and UI requests");
+
+	const errEv = out.events.find((e) => e.type === "extension_error");
+	assert.ok(errEv, "extension_error emitted");
+	assert.equal(errEv.event, "turn_end");
+	assert.ok(errEv.extensionPath.includes(PLACEHOLDER));
+	assert.ok(errEv.error.includes(PLACEHOLDER));
+
+	const uiRequests = Object.fromEntries(
+		out.events.filter((e) => e.type === "extension_ui_request").map((e) => [e.method, e]),
+	);
+	assert.deepEqual(Object.keys(uiRequests).sort(), Object.keys(RPC_EXTENSION_UI_CENSUS).sort());
+	assert.ok(uiRequests.select.title.includes(PLACEHOLDER));
+	assert.equal(uiRequests.select.options[1], "safe-opt");
+	assert.ok(uiRequests.select.options[0].includes(PLACEHOLDER));
+	assert.ok(uiRequests.confirm.title.includes(PLACEHOLDER));
+	assert.ok(uiRequests.confirm.message.includes(PLACEHOLDER));
+	assert.ok(uiRequests.input.title.includes(PLACEHOLDER));
+	assert.ok(uiRequests.input.placeholder.includes(PLACEHOLDER));
+	assert.ok(uiRequests.editor.title.includes(PLACEHOLDER));
+	assert.ok(uiRequests.editor.prefill.includes(PLACEHOLDER));
+	assert.equal(uiRequests.notify.notifyType, "warning");
+	assert.ok(uiRequests.notify.message.includes(PLACEHOLDER));
+	assert.equal(uiRequests.setStatus.statusKey, "k-status");
+	assert.ok(uiRequests.setStatus.statusText.includes(PLACEHOLDER));
+	assert.equal(uiRequests.setWidget.widgetKey, "k-widget");
+	assert.equal(uiRequests.setWidget.widgetPlacement, "aboveEditor");
+	assert.equal(uiRequests.setWidget.widgetLines[1], "safe-w");
+	assert.ok(uiRequests.setWidget.widgetLines[0].includes(PLACEHOLDER));
+	assert.ok(uiRequests.setTitle.title.includes(PLACEHOLDER));
+	assert.ok(uiRequests.set_editor_text.text.includes(PLACEHOLDER));
 });
 
 // Events that name no call (an out-of-range content index, no usable id): every tool call of that message is
