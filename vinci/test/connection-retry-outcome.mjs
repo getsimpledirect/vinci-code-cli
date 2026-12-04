@@ -1479,8 +1479,8 @@ const cases = {
   },
   async B34(mode) {
     const name = "B34 a retry ended without new input leaves the receipt unchanged";
-    for (const row of ["abortRetry", "settleRetry", "exhausted", "recovered"]) {
-      const f = await fixture(mode, { baseDelayMs: row === "abortRetry" || row === "settleRetry" ? 60_000 : 1 });
+    for (const row of ["abortRetry", "settleRetry", "customMessage", "exhausted", "recovered"]) {
+      const f = await fixture(mode, { baseDelayMs: row === "abortRetry" || row === "settleRetry" || row === "customMessage" ? 60_000 : 1 });
       let completion;
       try {
         const started = new Promise((resolve) => f.session.subscribe((event) => {
@@ -1490,11 +1490,12 @@ const cases = {
           ? [connectionError(), connectionError(), connectionError()]
           : [connectionError(), fauxAssistantMessage("Request A is complete.")]);
         completion = f.session.prompt("Complete request A.");
-        if (row === "abortRetry" || row === "settleRetry") {
+        if (row === "abortRetry" || row === "settleRetry" || row === "customMessage") {
           await assertWithin(started, 3_000, `${name}: A did not enter backoff`);
           await delay(0);
           if (row === "abortRetry") f.session.abortRetry();
-          else await f.session.settleRetry();
+          else if (row === "settleRetry") await f.session.settleRetry();
+          else await f.session.sendCustomMessage({ customType: "ext-note", content: "Passive note.", display: false });
         }
         await assertWithin(completion, 3_000, `${name}: A did not finish (${row})`);
         const terminal = f.extensionEvents.filter((event) => event.type === "agent_end" && !event.willRetry);
@@ -1503,7 +1504,7 @@ const cases = {
         assert.equal(terminal.length, 1);
         assert.equal(Object.hasOwn(terminal[0], "retryCancelled"), false, `${name}: ${row}: the field is absent`);
         assert.equal(f.outcomes().length, 1);
-        if (row === "abortRetry" || row === "settleRetry") assert.deepEqual({ state: a.state, reason: a.reason }, { state: "BLOCKED", reason: "Connection error." }, `${name}: ${row}: the raw error, as before`);
+        if (row === "abortRetry" || row === "settleRetry" || row === "customMessage") assert.deepEqual({ state: a.state, reason: a.reason }, { state: "BLOCKED", reason: "Connection error." }, `${name}: ${row}: the raw error, as before`);
         if (row === "exhausted") assert.match(a.reason, /^Vinci could not reach the model after 3 tries \(Connection error\.\)\. Type continue to resume\.$/, `${name}: exhausted wording unchanged`);
         if (row === "recovered") assert.equal(a.state, "DONE");
       } finally {
@@ -1669,6 +1670,55 @@ const cases = {
       assert.doesNotMatch(outcome.reason, /could not reach the model/, "B8 OUTCOME: a non-retryable final error is not reported as exhausted connection retries");
       assert.match(outcome.reason, /401/);
     } finally { f.close(); }
+  },
+  async B39(mode) {
+    const name = "B39 compaction or an extension-triggered turn during backoff names the cancelled retry (#183)";
+    const rows = [
+      ["compaction", "compaction", "Connection error. The retry was cancelled because compaction started during the retry wait."],
+      ["extension-turn", "extension-turn", "Connection error. The retry was cancelled because an extension started a new turn during the retry wait."],
+    ];
+    for (const [row, expectedCancel, expectedReason] of rows) {
+      const f = await fixture(mode, { baseDelayMs: 60_000 });
+      let completion;
+      try {
+        const started = new Promise((resolve) => f.session.subscribe((event) => {
+          if (event.type === "auto_retry_start") resolve();
+        }));
+        f.faux.setResponses([connectionError(), fauxAssistantMessage("Extension turn B is complete.")]);
+        completion = f.session.prompt("Complete request A.");
+        await assertWithin(started, 3_000, `${name}: A did not enter backoff`);
+        await delay(0);
+        assert.equal(f.session.isRetrying, true);
+        assert.equal(f.session.isStreaming, false);
+        if (row === "compaction") {
+          await assert.rejects(f.session.compact(), /Nothing to compact|Already compacted/, `${name}: session too small to compact`);
+        } else {
+          await f.session.sendCustomMessage(
+            { customType: "ext-turn", content: "Complete request B.", display: true },
+            { triggerTurn: true, newRequest: true },
+          );
+        }
+        await assertWithin(completion, 2_000, `${name}: A did not finish after ${row}`);
+        const terminal = f.extensionEvents.filter((event) => event.type === "agent_end" && !event.willRetry);
+        const a = f.outcomes()[0];
+        console.log(`${name} ${mode} ${row}: ${JSON.stringify({ outcomes: f.outcomes().map(({ state, reason }) => ({ state, reason })), retryCancelled: terminal.map((event) => event.retryCancelled ?? null), calls: f.faux.state.callCount })}`);
+        assert.equal(terminal[0]?.retryCancelled, expectedCancel, `${name}: ${row}: A's terminal agent_end sets retryCancelled`);
+        assert.equal(a?.state, "BLOCKED", `${name}: ${row}: A stays BLOCKED`);
+        assert.equal(a.reason, expectedReason, `${name}: ${row}: A's receipt names why its retry ended`);
+        const ranTurnB = row === "extension-turn";
+        assert.equal(f.outcomes().length, ranTurnB ? 2 : 1, `${name}: ${row}: one receipt per request`);
+        assert.equal(f.faux.state.callCount, ranTurnB ? 2 : 1, `${name}: ${row}: A is never retried`);
+        if (ranTurnB) {
+          assert.equal(f.outcomes()[1].state, "DONE", `${name}: ${row}: B's own receipt`);
+          assert.equal(terminal[1]?.retryCancelled, undefined, `${name}: ${row}: B's agent_end carries no cancellation`);
+        }
+        assert.deepEqual(f.extensionErrors, []);
+      } finally {
+        f.session.abortRetry();
+        await completion?.catch(() => {});
+        f.close();
+      }
+    }
   },
 };
 

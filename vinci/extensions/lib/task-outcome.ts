@@ -442,8 +442,12 @@ export function vinciFinalMessageAsksUser(text: string): boolean {
 }
 
 /** Why a pending auto-retry was cancelled before it ran (see the session's agent_end). */
-export type VinciRetryCancelled = "new-input";
-const RETRY_CANCELLED_BY_NEW_INPUT = "The retry was cancelled because new input arrived during the retry wait.";
+export type VinciRetryCancelled = "new-input" | "compaction" | "extension-turn";
+const RETRY_CANCELLED_REASONS: Record<VinciRetryCancelled, string> = {
+  "new-input": "The retry was cancelled because new input arrived during the retry wait.",
+  "compaction": "The retry was cancelled because compaction started during the retry wait.",
+  "extension-turn": "The retry was cancelled because an extension started a new turn during the retry wait.",
+};
 
 export function classifyVinciLocalTaskState(
   messages: readonly unknown[],
@@ -500,14 +504,15 @@ export function classifyVinciLocalTaskState(
       };
     }
     const failure = error ? userFacingFailure(error) : "The task stopped before completion.";
-    // New input superseded the pending retry: say so, rather than present the provider error alone.
+    // A caller superseded the pending retry: say so, rather than present the provider error alone.
     // The 240-character bound shortens the provider text, never the cancellation sentence.
-    if (retryCancelled === "new-input") {
+    const cancellationNote = retryCancelled ? RETRY_CANCELLED_REASONS[retryCancelled] : undefined;
+    if (cancellationNote) {
       const lead = `${failure}${/[.!?]$/.test(failure) ? "" : "."}`;
-      const room = 240 - RETRY_CANCELLED_BY_NEW_INPUT.length - 1;
+      const room = 240 - cancellationNote.length - 1;
       return {
         state: "BLOCKED",
-        reason: `${lead.length > room ? `${lead.slice(0, room - 1)}…` : lead} ${RETRY_CANCELLED_BY_NEW_INPUT}`,
+        reason: `${lead.length > room ? `${lead.slice(0, room - 1)}…` : lead} ${cancellationNote}`,
       };
     }
     return { state: "BLOCKED", reason: failure };

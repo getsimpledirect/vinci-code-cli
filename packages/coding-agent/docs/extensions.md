@@ -557,8 +557,8 @@ pi.on("agent_start", async (event, ctx) => {
 
 pi.on("agent_end", async (event, ctx) => {
   // event.messages - messages from this prompt
-  // event.retryCancelled - "new-input" when a pending auto-retry was cancelled because a prompt,
-  //   extension command, steer or follow-up arrived during the retry wait; absent otherwise
+  // event.retryCancelled - "new-input" (prompt/command/steer/followUp), "compaction" (compact()),
+  //   or "extension-turn" (idle sendMessage with triggerTurn) when it cancelled a pending auto-retry; absent otherwise
 });
 ```
 
