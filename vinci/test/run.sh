@@ -139,6 +139,38 @@ terminate_process_group() {
   done
 }
 
+# Single-process watchdog timer (avoids bash 3.2 wait+trap signal races and orphaned sleep processes
+# on macOS, while keeping stdin/stdout/stderr detached so piped callers never hang).
+start_watchdog_timer() {
+  local timeout_seconds="$1"
+  local timeout_marker="$2"
+  local pgid="$3"
+  perl -MTime::HiRes=time -e '
+    use strict;
+    use warnings;
+    my ($secs, $marker, $pgid) = @ARGV;
+    exit 0 unless defined $secs && $secs =~ /^\d+(?:\.\d+)?$/;
+    my $end = time + $secs;
+    while ((my $rem = $end - time) > 0) {
+      select(undef, undef, undef, $rem);
+    }
+    if (open(my $fh, ">", $marker)) {
+      close($fh);
+    }
+    kill("TERM", -$pgid);
+    for (1..20) {
+      last unless kill(0, -$pgid);
+      select(undef, undef, undef, 0.1);
+    }
+    for (1..50) {
+      last unless kill(0, -$pgid);
+      kill("KILL", -$pgid);
+      select(undef, undef, undef, 0.1);
+    }
+  ' "${timeout_seconds}" "${timeout_marker}" "${pgid}" </dev/null >/dev/null 2>&1 &
+  timer_pid=$!
+}
+
 # Bounded run of ONE test group as its own process group, stdio inherited so its output still streams
 # live. Returns the group's exit status, or 124 if the ceiling was hit. Same supervision shape as
 # run_cli_supervised below, minus the output file: a group writes to the harness's own stdout (an
@@ -169,21 +201,7 @@ supervise_group() (
 
   perl -MPOSIX=setsid -e 'setsid() or die "setsid failed: $!"; exec @ARGV' "$@" &
   command_pid=$!
-  (
-    sleep_pid=""
-    killed=0
-    trap 'killed=1; [ -n "${sleep_pid}" ] && kill "${sleep_pid}" 2>/dev/null || true; exit 0' TERM INT HUP
-    sleep "${timeout_seconds}" &
-    sleep_pid=$!
-    if [ "${killed}" -eq 1 ]; then
-      kill "${sleep_pid}" 2>/dev/null || true
-      exit 0
-    fi
-    wait "${sleep_pid}" || exit 0
-    : >"${timeout_marker}"
-    terminate_process_group "${command_pid}"
-  ) </dev/null >/dev/null 2>&1 &
-  timer_pid=$!
+  start_watchdog_timer "${timeout_seconds}" "${timeout_marker}" "${command_pid}"
 
   local status
   if wait "${command_pid}"; then
@@ -285,21 +303,7 @@ run_cli_supervised() (
   # terminates the whole group so no descendant can retain an output pipe and hang this harness.
   perl -MPOSIX=setsid -e 'setsid() or die "setsid failed: $!"; exec @ARGV' "$@" >"${output_file}" 2>&1 &
   command_pid=$!
-  (
-    sleep_pid=""
-    killed=0
-    trap 'killed=1; [ -n "${sleep_pid}" ] && kill "${sleep_pid}" 2>/dev/null || true; exit 0' TERM INT HUP
-    sleep "${timeout_seconds}" &
-    sleep_pid=$!
-    if [ "${killed}" -eq 1 ]; then
-      kill "${sleep_pid}" 2>/dev/null || true
-      exit 0
-    fi
-    wait "${sleep_pid}" || exit 0
-    : >"${timeout_marker}"
-    terminate_process_group "${command_pid}"
-  ) </dev/null >/dev/null 2>&1 &
-  timer_pid=$!
+  start_watchdog_timer "${timeout_seconds}" "${timeout_marker}" "${command_pid}"
 
   # The timer terminates the whole group on timeout, so this wait returns for any KILLABLE wedge (the
   # real #12 failure mode — an idle-in-run-loop hang). A SIGKILL-immune process (kernel D-state: stuck

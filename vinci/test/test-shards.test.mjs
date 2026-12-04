@@ -547,35 +547,59 @@ run_group dirty-group true`, { VINCI_TEST_LIST_GROUPS: "0", VINCI_TEST_SHARD: ""
 	}
 });
 
-test("all direct supervise_group and SMOKE run_cli_supervised calls invoke check_source_identity (#138)", () => {
-	for (const label of ["packaged-setup", "native-pty", "smoke-respond", "smoke-tool-use"]) {
-		assert.match(harness, new RegExp(`check_source_identity "${label}"`), `missing check_source_identity "${label}"`);
+test("every non-run_group supervise_group and run_cli_supervised call in run.sh checks source identity (#138)", () => {
+	const lines = harness.split("\n");
+	const directCalls = lines
+		.map((line, idx) => ({ line, lineNum: idx + 1 }))
+		.filter(({ line }) =>
+			/^\s*(?:out="\$\(run_cli_supervised\b|run_cli_supervised\b|supervise_group\b)/.test(line),
+		)
+		.filter(({ line }) =>
+			!/^\s*(?:supervise_group|run_cli_supervised)\(\)/.test(line) &&
+			!/supervise_group "\$\{GROUP_TIMEOUT_SECONDS\}" "\$@"/.test(line),
+		);
+	assert.equal(directCalls.length, 4, `unexpected count of direct supervise_group/run_cli_supervised calls: ${JSON.stringify(directCalls)}`);
+	for (const { lineNum } of directCalls) {
+		const windowText = lines.slice(lineNum, lineNum + 4).join("\n");
+		assert.match(windowText, /check_source_identity "/, `missing check_source_identity after run.sh line ${lineNum}`);
 	}
 });
 
-test("supervise_group and run_cli_supervised clean up timer sleeps and never block piped stdout (#138)", () => {
+test("supervise_group and run_cli_supervised leave zero orphan watchdogs across fast exits, never block pipes, and enforce timeouts (#138)", () => {
 	const helpers = harness.slice(harness.indexOf("terminate_process_group()"), harness.indexOf("\nrun_test_groups()"));
+	assert.ok(helpers.includes("start_watchdog_timer()"), "helpers slice must include start_watchdog_timer");
 	assert.ok(helpers.includes("supervise_group()"), "helpers slice must include supervise_group");
 	assert.ok(helpers.includes("run_cli_supervised()"), "helpers slice must include run_cli_supervised");
-	const piped = shell(`set -uo pipefail
-${helpers}
-out="$(supervise_group 637 echo "supervised-ok" | grep -F "supervised-ok")"
-printf '%s\\n' "$out"`, {});
-	assert.equal(piped.status, 0, piped.stderr);
-	assert.equal(piped.stdout.trim(), "supervised-ok");
 
-	const cli = shell(`set -uo pipefail
+	const tag = "987654";
+	const stress = shell(`set -uo pipefail
 ${helpers}
-out="$(run_cli_supervised 637 echo "cli-ok")"
-rc=$?
-printf 'rc=%s out=%s\\n' "$rc" "$out"`, {});
-	assert.equal(cli.status, 0, cli.stderr);
-	assert.equal(cli.stdout.trim(), "rc=0 out=cli-ok");
+out="$(supervise_group ${tag} echo "supervised-ok" | grep -F "supervised-ok")"
+[ "$out" = "supervised-ok" ] || exit 11
+for _ in $(seq 1 50); do
+  supervise_group ${tag} true || exit 12
+  cli_out="$(run_cli_supervised ${tag} echo "cli-ok")"
+  [ "$cli_out" = "cli-ok" ] || exit 13
+done
+printf 'STRESS_OK\n'`, {});
+	assert.equal(stress.status, 0, stress.stderr);
+	assert.equal(stress.stdout.trim(), "STRESS_OK");
 
-	const timedOut = shell(`set -uo pipefail
+	const ps = shell(`ps -eo pid,ppid,command | awk -v tag="${tag}" 'index($0, " " tag " ") && ($0 ~ /perl/ || $0 ~ /sleep/) && $0 !~ /awk/'`, {});
+	assert.equal(ps.status, 0, ps.stderr);
+	assert.equal(ps.stdout.trim(), "", `unexpected surviving watchdog/sleep processes:\n${ps.stdout}`);
+
+	const timedOutGroup = shell(`set -uo pipefail
 ${helpers}
 supervise_group 1 sleep 30
 printf 'rc=%s\\n' "$?"`, {});
-	assert.equal(timedOut.status, 0, timedOut.stderr);
-	assert.equal(timedOut.stdout.trim(), "rc=124");
+	assert.equal(timedOutGroup.status, 0, timedOutGroup.stderr);
+	assert.equal(timedOutGroup.stdout.trim(), "rc=124");
+
+	const timedOutCli = shell(`set -uo pipefail
+${helpers}
+run_cli_supervised 1 sleep 30 >/dev/null
+printf 'rc=%s\\n' "$?"`, {});
+	assert.equal(timedOutCli.status, 0, timedOutCli.stderr);
+	assert.equal(timedOutCli.stdout.trim(), "rc=124");
 });
