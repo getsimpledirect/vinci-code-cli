@@ -6,6 +6,7 @@ import { dirname, join, resolve } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import {
+	classifyStderrSignatures,
 	createTsxSafeTmpDir,
 	launcherDiagnostics,
 	launcherEnvironment,
@@ -242,4 +243,63 @@ test("byok-launcher-integration wires createTsxSafeTmpDir cleanly when parent TM
 		env: { PATH: path, HOME: root, TMPDIR: longTmp },
 	});
 	assert.equal(r.status, 0, `long TMPDIR launch failed: ${JSON.stringify(r.diagnostic)}`);
+});
+
+test("stderr diagnostic surfaces allowlisted listen/launcher signatures without leaking secrets or paths (#140)", () => {
+	const noisyStderr = `Error: listen EINVAL: invalid argument /var/folders/${canary}/tsx-501/12345.pipe\n${canary} https://example.invalid/?token=${canary}\u001b]52;c;bad\u0007`;
+	const noisyStdout = `Error: listen EINVAL /tmp/${canary}/stdout.pipe\n`;
+	const diagnostic = launcherDiagnostics({ code: 1, message: noisyStderr, cmd: noisyStderr }, noisyStdout, noisyStderr, 12, 60_000);
+	assert.equal(diagnostic.includes(canary), false, "secrets must still be omitted");
+	assert.equal(diagnostic.includes("tsx-501"), false, "paths must still be omitted");
+	assert.equal(diagnostic.includes("example.invalid"), false, "URLs must still be omitted");
+	assert.equal(/[\u0000-\u001f]/.test(diagnostic), false, "terminal controls must still be omitted");
+	assert.equal(diagnostic.length < 512, true, "diagnostics stay bounded");
+	const parsed = JSON.parse(diagnostic);
+	assert.equal(parsed.stderr.kind, "omitted");
+	assert.deepEqual(parsed.stderr.signatures, ["listen-einval"]);
+	assert.equal("signatures" in parsed.stdout, false, "stdout signatures must not be surfaced");
+
+	const cases = [
+		["listen EPERM: operation not permitted /tmp/tsx-501/1.pipe", ["listen-eperm"]],
+		["listen EACCES: permission denied /tmp/tsx-501/1.pipe", ["listen-eacces"]],
+		["listen ENAMETOOLONG /tmp/very/long/tsx-501/1.pipe", ["listen-enametoolong"]],
+		["listen EADDRINUSE: address already in use", ["listen-eaddrinuse"]],
+		["✗ Other providers are off. Vinci models: auto, mezzo, forte", ["other-providers-off"]],
+		["✗ Unknown Vinci model: invalid-model", ["unknown-vinci-model"]],
+		["Error [ERR_MODULE_NOT_FOUND]: Cannot find package 'x'", ["module-not-found"]],
+		["Error: Cannot find module './missing.js' (MODULE_NOT_FOUND)", ["module-not-found"]],
+	];
+	for (const [sample, expectedSignatures] of cases) {
+		assert.deepEqual(classifyStderrSignatures(sample), expectedSignatures);
+	}
+	assert.deepEqual(classifyStderrSignatures("arbitrary unallowlisted error"), []);
+	assert.equal("signatures" in JSON.parse(launcherDiagnostics({ code: 1 }, "", "arbitrary error", 5, 60_000)).stderr, false);
+
+	const combined = [
+		"listen EINVAL /tmp/1.pipe",
+		...cases.slice(0, -1).map(([sample]) => sample),
+	].join("\n");
+	const worstCaseDiagnostic = launcherDiagnostics({ code: 1 }, "", combined, 99_999, 60_000);
+	assert.equal(worstCaseDiagnostic.length < 512, true, `all signatures together exceeded 512 bytes: ${worstCaseDiagnostic.length}`);
+	assert.deepEqual(JSON.parse(worstCaseDiagnostic).stderr.signatures, [
+		"listen-einval",
+		"listen-eperm",
+		"listen-eacces",
+		"listen-enametoolong",
+		"listen-eaddrinuse",
+		"other-providers-off",
+		"unknown-vinci-model",
+		"module-not-found",
+	]);
+});
+
+test("actual byok-launcher-integration failure surfaces allowlisted stderr signature without leaking child output (#140)", async t => {
+	const root = fixture(t, `process.stderr.write(${JSON.stringify(`Error: listen EINVAL: invalid argument /tmp/${canary}/tsx-501/999.pipe\n`)});process.exit(1)`);
+	const r = await execute(process.execPath, [join(root, "vinci/test/byok-launcher-integration.mjs"), "--forte-only"], {
+		env: { PATH: path, HOME: root, TMPDIR: root },
+	});
+	assert.equal(r.status, 1, "failing child must still fail integration test");
+	assert.equal((r.stdout + r.stderr).includes(canary), false, "failure output must omit synthetic secret");
+	assert.equal(r.stderr.includes("tsx-501"), false, "failure output must omit socket path");
+	assert.equal(r.stderr.includes('"signatures":["listen-einval"]'), true, `expected allowlisted stderr signature in diagnostic: ${r.stderr}`);
 });

@@ -35,13 +35,35 @@ export function createTsxSafeTmpDir(preferredDir, options = {}) {
 	};
 }
 
+const stderrSignatures = [
+	["listen-einval", /\blisten\s+EINVAL\b/],
+	["listen-eperm", /\blisten\s+EPERM\b/],
+	["listen-eacces", /\blisten\s+EACCES\b/],
+	["listen-enametoolong", /\blisten\s+ENAMETOOLONG\b/],
+	["listen-eaddrinuse", /\blisten\s+EADDRINUSE\b/],
+	["other-providers-off", /Other providers are off\./],
+	["unknown-vinci-model", /Unknown Vinci model:/],
+	["module-not-found", /\b(?:ERR_MODULE_NOT_FOUND|MODULE_NOT_FOUND)\b/],
+];
+
+export function classifyStderrSignatures(value) {
+	if (typeof value !== "string" || value.length === 0) return [];
+	const matches = [];
+	for (const [label, pattern] of stderrSignatures) {
+		if (pattern.test(value)) matches.push(label);
+	}
+	return matches;
+}
+
 // Output is untrusted even in --version tests. Classify it; never print a prefix, error.message,
 // command, environment, path or raw line. Pattern-based secret masking misses unknown key shapes.
-function outputSummary(value) {
+function outputSummary(value, { allowSignatures = false } = {}) {
 	const text = typeof value === "string" ? value : "";
+	const signatures = allowSignatures ? classifyStderrSignatures(text) : [];
 	return {
 		bytes: Buffer.byteLength(text),
 		kind: text.length === 0 ? "empty" : text.length < 64 && /^\d+\.\d+\.\d+\s*$/.test(text) ? "version" : "omitted",
+		...(signatures.length > 0 ? { signatures } : {}),
 	};
 }
 
@@ -67,7 +89,7 @@ export function launcherDiagnostics(error, stdout, stderr, elapsedMs, timeoutMs)
 			? elapsedMs >= timeoutMs ? "deadline-consistent" : "termination-before-deadline"
 			: "not-observed",
 		stdout: outputSummary(stdout),
-		stderr: outputSummary(stderr),
+		stderr: outputSummary(stderr, { allowSignatures: true }),
 	});
 }
 
