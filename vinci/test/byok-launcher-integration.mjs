@@ -4,12 +4,28 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { availableParallelism, tmpdir } from "node:os";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { launcherDiagnostics, launcherEnvironment, launcherStatus } from "./launcher-diagnostics.mjs";
+import { createTsxSafeTmpDir, launcherDiagnostics, launcherEnvironment, launcherStatus } from "./launcher-diagnostics.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = resolve(here, "../..");
 const launcher = resolve(root, "vinci/bin/vinci");
 const home = mkdtempSync(resolve(tmpdir(), "vinci-byok-version-"));
+let tsxTmp;
+let cleaned = false;
+function cleanup() {
+	if (cleaned) return;
+	cleaned = true;
+	tsxTmp?.cleanup();
+	rmSync(home, { recursive: true, force: true });
+}
+process.on("exit", cleanup);
+for (const signal of ["SIGINT", "SIGTERM"]) {
+	process.on(signal, () => {
+		cleanup();
+		process.exit(signal === "SIGINT" ? 130 : 143);
+	});
+}
+tsxTmp = createTsxSafeTmpDir(home);
 // Managed flags must reach the launcher's NORMAL dispatch, which runs the built runtime
 // (node packages/coding-agent/dist/cli.js): the path the release ships. CI and the release job
 // build it with vinci/build.sh before this suite runs; the assert below refuses to run without it,
@@ -20,9 +36,8 @@ const home = mkdtempSync(resolve(tmpdir(), "vinci-byok-version-"));
 // one users run and starts about 3x faster, so this test measures it.
 assert.equal(existsSync(resolve(root, "packages/coding-agent/dist/cli.js")), true,
 	"byok-launcher-integration needs the built runtime: run bash vinci/build.sh first");
-const baseEnv = launcherEnvironment(process.env.PATH ?? "/usr/bin:/bin", home);
+const baseEnv = launcherEnvironment(process.env.PATH ?? "/usr/bin:/bin", home, tsxTmp.dir);
 delete baseEnv.VINCI_SOURCE_CLI;
-process.on("exit", () => rmSync(home, { recursive: true, force: true }));
 const timeoutMs = 60_000;
 
 const flagCases = [

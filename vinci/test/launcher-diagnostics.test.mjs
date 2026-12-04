@@ -1,11 +1,18 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { launcherDiagnostics, launcherEnvironment, launcherStatus } from "./launcher-diagnostics.mjs";
+import {
+	createTsxSafeTmpDir,
+	launcherDiagnostics,
+	launcherEnvironment,
+	launcherStatus,
+	MACOS_UNIX_SOCKET_MAX_BYTES,
+	projectedTsxSocketPath,
+} from "./launcher-diagnostics.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const canary = "TESTONLY_SYNTHETIC_CREDENTIAL_MUST_NEVER_APPEAR";
@@ -168,3 +175,71 @@ for (const [name, childSource] of [
 		assert.equal(r.stderr.includes('"kind":"omitted"'), true);
 	});
 }
+
+test("createTsxSafeTmpDir preserves preferredDir on Linux and short darwin paths", () => {
+	const longDir = "/var/folders/long/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+	const linux = createTsxSafeTmpDir(longDir, { platform: "linux", uid: 501 });
+	assert.equal(linux.dir, longDir);
+	linux.cleanup();
+
+	const shortDir = "/tmp/vt-ok";
+	const shortDarwin = createTsxSafeTmpDir(shortDir, { platform: "darwin", uid: 501 });
+	assert.equal(shortDarwin.dir, shortDir);
+	shortDarwin.cleanup();
+});
+
+test("createTsxSafeTmpDir allocates a private short dir on darwin when TMPDIR exceeds sun_path bound (#139)", () => {
+	const fallback = mkdtempSync(join("/tmp", "vt-base-"));
+	let res;
+	try {
+		const longPreferred = join(fallback, "a".repeat(95));
+		mkdirSync(longPreferred, { recursive: true });
+		res = createTsxSafeTmpDir(longPreferred, { platform: "darwin", uid: 501, fallbackRoot: "/tmp" });
+		assert.notEqual(res.dir, longPreferred);
+		assert.equal(existsSync(res.dir), true);
+		assert.equal(statSync(res.dir).mode & 0o777, 0o700);
+		assert.equal(
+			Buffer.byteLength(projectedTsxSocketPath(res.dir, 501)) <= MACOS_UNIX_SOCKET_MAX_BYTES,
+			true,
+			`projected socket path too long: ${projectedTsxSocketPath(res.dir, 501)}`,
+		);
+	} finally {
+		res?.cleanup();
+		rmSync(fallback, { recursive: true, force: true });
+	}
+	assert.equal(existsSync(res.dir), false, "cleanup must remove allocated short temp directory");
+});
+
+test("createTsxSafeTmpDir fails clearly without leaking when fallbackRoot also exceeds sun_path bound (#139)", () => {
+	const longFallback = mkdtempSync(join("/tmp", `vt-over-${"x".repeat(80)}-`));
+	try {
+		assert.throws(
+			() => createTsxSafeTmpDir(longFallback, { platform: "darwin", uid: 501, fallbackRoot: longFallback }),
+			(error) => {
+				assert.match(error.message, /Projected tsx IPC socket path/);
+				assert.match(error.message, /bytes \(macOS sun_path max 103\); set a shorter TMPDIR/);
+				return true;
+			},
+		);
+		assert.equal(existsSync(longFallback), true);
+	} finally {
+		rmSync(longFallback, { recursive: true, force: true });
+	}
+});
+
+test("launcherEnvironment allows explicit TMPDIR override within the 13-key allowlist (#139)", () => {
+	const env = launcherEnvironment(path, "/synthetic-home", "/tmp/vt-123456");
+	assert.equal(Object.keys(env).length, 13);
+	assert.equal(env.HOME, "/synthetic-home");
+	assert.equal(env.TMPDIR, "/tmp/vt-123456");
+});
+
+test("byok-launcher-integration wires createTsxSafeTmpDir cleanly when parent TMPDIR exceeds 90 bytes (#139)", async t => {
+	const root = fixture(t, 'process.stdout.write("0.0.58\\n")');
+	const longTmp = join(root, "long-parent-tmpdir-0123456789abcdef0123456789abcdef0123456789abcdef");
+	mkdirSync(longTmp, { recursive: true });
+	const r = await execute(process.execPath, [join(root, "vinci/test/byok-launcher-integration.mjs"), "--forte-only"], {
+		env: { PATH: path, HOME: root, TMPDIR: longTmp },
+	});
+	assert.equal(r.status, 0, `long TMPDIR launch failed: ${JSON.stringify(r.diagnostic)}`);
+});
