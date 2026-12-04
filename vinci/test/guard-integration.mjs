@@ -427,6 +427,43 @@ async function shellWriteWrapperChecks() {
     "zsh -n -o exec -c 'echo x > out.txt'",
     "zsh -o noexec +o NO_EXEC -c 'echo x > out.txt'",
     "zsh -n +o no_exec -c 'echo x > out.txt'",
+    // #189: fish options taking a value before -c, plus -C/--init-command execution and --command.
+    "fish -C 'set x 1' -c 'echo x > out.txt'",
+    "fish -C 'echo x > out.txt' -c 'echo ok'",
+    "fish -C 'echo x 2>&1 > out.txt'",
+    "fish -d ast -c 'echo x > out.txt'",
+    "fish -dast -c 'echo x > out.txt'",
+    "fish -f qmark-noglob -c 'echo x > out.txt'",
+    "fish -p prof.txt -c 'echo x > out.txt'",
+    "fish -o debug.log -c 'echo x > out.txt'",
+    "fish -o noexec -c 'echo x > out.txt'",
+    "fish -Nc 'echo x > out.txt'",
+    "fish -c'echo x > out.txt'",
+    "fish -c 'echo ok' -c 'echo x > out.txt'",
+    "fish --init-command 'set x 1' -c 'echo x > out.txt'",
+    "fish --init-command='set x 1' -c 'echo x > out.txt'",
+    "fish --init-command 'echo x > out.txt'",
+    "fish --debug ast -c 'echo x > out.txt'",
+    "fish --debug=ast -c 'echo x > out.txt'",
+    "fish --debug-output debug.log -c 'echo x > out.txt'",
+    "fish --debug-stack-frames 5 -c 'echo x > out.txt'",
+    "fish --features qmark-noglob -c 'echo x > out.txt'",
+    "fish --features=qmark-noglob -c 'echo x > out.txt'",
+    "fish --profile prof.txt -c 'echo x > out.txt'",
+    "fish --profile=prof.txt -c 'echo x > out.txt'",
+    "fish --profile-startup start.txt -c 'echo x > out.txt'",
+    "fish --command 'echo x > out.txt'",
+    "fish --command='echo x > out.txt'",
+    "/usr/bin/fish -N -d ast -p prof.txt -c 'echo x > out.txt'",
+    "env FOO=1 fish -d ast -c 'echo x > out.txt'",
+    "fish --init 'echo x > out.txt'",
+    "fish --com 'echo x > out.txt'",
+    "fish --debug-o debug.log -c 'echo x > out.txt'",
+    "fish --f qmark-noglob -c 'echo x > out.txt'",
+    "fish -C 'set x \\' -c 'echo x > out.txt'",
+    "fish -C 'ls \\' -c 'echo x > out.txt'",
+    "fish -C 'set x \"it' -c 'echo x > out.txt' -c '\"'",
+    "fish $'-d' ast $'-c' $'echo x > out.txt'",
   ]) {
     const dialogsBefore = wrapperDialogs.length;
     const result = await toolCall("bash", { command }, wrapperCtx);
@@ -447,6 +484,7 @@ async function shellWriteWrapperChecks() {
   const clusterStarted = Date.now();
   guard.isShellFileWrite(`bash -${"n".repeat(50000)}1 -c 'ls'`);
   guard.isShellFileWrite(`bash -${"c".repeat(50000)}1 'ls'`);
+  guard.isShellFileWrite(`fish -${"N".repeat(50000)}c 'ls'`);
   assert.ok(Date.now() - clusterStarted < 2000, "a long option cluster is classified quickly");
   {
     // Every sed in-place spelling is a file write: -i inside a short-option cluster, -i with a glued
@@ -499,7 +537,20 @@ async function shellWriteWrapperChecks() {
     "bash -n -c 'echo x > out.txt'", "sh -nc 'echo x > out.txt'", "bash -o noexec -c 'echo x > out.txt'",
     "bash -c -n 'echo x > out.txt'", "bash +n -n -c 'echo x > out.txt'", "zsh -o NO_EXEC -c 'echo x > out.txt'",
     // Words after the command text are its arguments, not commands.
-    "fish -c 'echo ok' 'echo x > out.txt'"]) {
+    "fish -c 'echo ok' 'echo x > out.txt'",
+    // #189: read-only / non-executing fish controls, valued -d consuming -c, and post-operand -c.
+    "fish -d ast -c 'echo ok'",
+    "fish -p prof.txt -f qmark-noglob -c 'echo ok'",
+    "fish -n -c 'echo x > out.txt'",
+    "fish --no-execute -c 'echo x > out.txt'",
+    "fish --no-e -c 'echo x > out.txt'",
+    "fish -c 'echo x > out.txt' -n",
+    "fish -C 'echo x > out.txt' --no-execute",
+    "fish -p prof.txt script.fish",
+    "fish -- -c 'echo x > out.txt'",
+    "fish -d -c 'echo x > out.txt'",
+    "fish script.fish -c 'echo x > out.txt'",
+  ]) {
     assert.equal(guard.isShellFileWrite(command), false, `No content writer, no shell write: ${command}`);
     const result = await toolCall("bash", { command }, wrapperCtx);
     assert.ok(!result?.block || !/^Vinci blocked a shell-based file write/.test(result.reason), `No shell-write refusal: ${command}`);
