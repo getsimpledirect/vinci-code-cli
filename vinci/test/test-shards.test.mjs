@@ -183,7 +183,7 @@ test("run_group uses round-robin selection, times passing groups and preserves n
 	const calls = 'for label in alpha beta gamma delta epsilon; do run_group "$label" true; done';
 	const executed = [];
 	for (let shard = 1; shard <= 3; shard++) {
-		const result = shell(`set -uo pipefail\nfails=0\n${helpers}\nsupervise_group() { printf 'EXEC %s\\n' "$2"; }\n${calls}`, {
+		const result = shell(`set -uo pipefail\nfails=0\n${helpers}\ncheck_source_identity() { return 0; }\nsupervise_group() { printf 'EXEC %s\\n' "$2"; }\n${calls}`, {
 			VINCI_TEST_SHARD: `${shard}/3`, VINCI_TEST_LIST_GROUPS: "0", VINCI_TEST_GROUPS_FILE: "",
 		});
 		assert.equal(result.status, 0, result.stderr);
@@ -193,7 +193,7 @@ test("run_group uses round-robin selection, times passing groups and preserves n
 	}
 	assert.equal(new Set(executed).size, 5);
 	for (const [status, message] of [[9, "FAILED (exit 9)"], [124, "TIMED OUT"]]) {
-		const result = shell(`set -uo pipefail\nfails=0\n${helpers}\nsupervise_group() { return ${status}; }\nrun_group alpha true\nprintf 'fails=%s\\n' "$fails"`, {
+		const result = shell(`set -uo pipefail\nfails=0\n${helpers}\ncheck_source_identity() { return 0; }\nsupervise_group() { return ${status}; }\nrun_group alpha true\nprintf 'fails=%s\\n' "$fails"`, {
 			VINCI_TEST_SHARD: "", VINCI_TEST_LIST_GROUPS: "0", VINCI_TEST_GROUPS_FILE: "",
 		});
 		assert.ok(result.stdout.includes(`alpha: ${message}`));
@@ -234,6 +234,7 @@ test("record_group_pass writes only selected successful groups and reports artif
 			const result = shell(`set -uo pipefail
 fails=0
 ${helpers}
+check_source_identity() { return 0; }
 supervise_group() { case "$3" in beta) return 9;; gamma) return 124;; esac; return 0; }
 for label in alpha beta gamma delta epsilon; do run_group "$label" true "$label"; done
 printf 'fails=%s\\n' "$fails"`, {
@@ -250,6 +251,7 @@ printf 'fails=%s\\n' "$fails"`, {
 		const error = shell(`set -uo pipefail
 fails=0
 ${helpers}
+check_source_identity() { return 0; }
 supervise_group() { return 0; }
 run_group alpha true
 status=$?
@@ -480,4 +482,100 @@ test("offline shard records are bound and missing uploads fail", () => {
 	assert.equal(uploads[0].uses, "actions/upload-artifact@v4", "the shard must upload its records");
 	assert.equal(uploads[0].with?.path, harnessSteps[0].env.VINCI_TEST_GROUPS_FILE, "the upload must consume the bound record path");
 	assert.equal(uploads[0].with?.["if-no-files-found"], "error", "the upload must fail when its record file is absent");
+});
+
+test("check_source_identity fails closed when SOURCE_IDENTITY is unset or missing (#138)", () => {
+	const helpers = harness.slice(harness.indexOf("GROUP_INDEX=0"), harness.indexOf("run_cli_supervised()"));
+	const unsetRun = shell(`set -uo pipefail
+unset SOURCE_IDENTITY
+fails=0
+${helpers}
+supervise_group() { return 0; }
+run_group alpha true`, { VINCI_TEST_LIST_GROUPS: "0", VINCI_TEST_SHARD: "", VINCI_TEST_GROUPS_FILE: "" });
+	assert.equal(unsetRun.status, 1);
+	assert.match(unsetRun.stderr, /SOURCE_IDENTITY is unset or missing after "alpha"/);
+
+	const missingFileRun = shell(`set -uo pipefail
+SOURCE_IDENTITY="/nonexistent/vinci-source-identity.json"
+fails=0
+${helpers}
+supervise_group() { return 0; }
+run_group alpha true`, { VINCI_TEST_LIST_GROUPS: "0", VINCI_TEST_SHARD: "", VINCI_TEST_GROUPS_FILE: "" });
+	assert.equal(missingFileRun.status, 1);
+	assert.match(missingFileRun.stderr, /SOURCE_IDENTITY is unset or missing after "alpha"/);
+});
+
+test("run_group catches source mutation after a passing group using real build-source-identity (#138)", () => {
+	const directory = mkdtempSync(join(tmpdir(), "test-source-guard-"));
+	try {
+		const fakeRoot = join(directory, "repo");
+		const scriptsDir = join(fakeRoot, "vinci/scripts");
+		const extDir = join(fakeRoot, "vinci/extensions");
+		assert.equal(shell(`mkdir -p ${quote(scriptsDir)} ${quote(extDir)}`).status, 0);
+		writeFileSync(join(scriptsDir, "build-source-identity.mjs"), readFileSync(resolve(root, "vinci/scripts/build-source-identity.mjs"), "utf8"));
+		writeFileSync(join(scriptsDir, "first-party-test-paths.mjs"), readFileSync(resolve(root, "vinci/scripts/first-party-test-paths.mjs"), "utf8"));
+		const tracked = join(extDir, "entry.mjs");
+		writeFileSync(tracked, "export const v = 1;\n");
+		assert.equal(shell(`git -C ${quote(fakeRoot)} init --quiet && git -C ${quote(fakeRoot)} -c user.name=Test -c user.email=test@example.invalid -c commit.gpgsign=false add -A && git -C ${quote(fakeRoot)} -c user.name=Test -c user.email=test@example.invalid -c commit.gpgsign=false commit --quiet -m init`).status, 0);
+		const snap = join(directory, "snapshot.json");
+		const ident = join(directory, "identity.json");
+		assert.equal(shell(`node ${quote(join(scriptsDir, "build-source-identity.mjs"))} snapshot ${quote(fakeRoot)} ${quote(snap)} && node ${quote(join(scriptsDir, "build-source-identity.mjs"))} verify ${quote(fakeRoot)} ${quote(snap)} ${quote(ident)}`, {
+			VINCI_EXPECTED_SOURCE_SHA: "", VINCI_PACKAGE_REQUIRE_CLEAN_SOURCE: "0",
+		}).status, 0);
+
+		const helpers = harness.slice(harness.indexOf("GROUP_INDEX=0"), harness.indexOf("run_cli_supervised()"));
+		const cleanRun = shell(`set -uo pipefail
+ROOT=${quote(fakeRoot)}
+SOURCE_IDENTITY=${quote(ident)}
+fails=0
+${helpers}
+supervise_group() { return 0; }
+run_group clean-group true`, { VINCI_TEST_LIST_GROUPS: "0", VINCI_TEST_SHARD: "", VINCI_TEST_GROUPS_FILE: "" });
+		assert.equal(cleanRun.status, 0, cleanRun.stderr);
+
+		const mutatedRun = shell(`set -uo pipefail
+ROOT=${quote(fakeRoot)}
+SOURCE_IDENTITY=${quote(ident)}
+fails=0
+${helpers}
+supervise_group() { printf 'export const v = 2;\\n' > ${quote(tracked)}; return 0; }
+run_group dirty-group true`, { VINCI_TEST_LIST_GROUPS: "0", VINCI_TEST_SHARD: "", VINCI_TEST_GROUPS_FILE: "" });
+		assert.equal(mutatedRun.status, 1);
+		assert.match(mutatedRun.stderr, /group "dirty-group" changed runtime\/build source bytes/);
+	} finally {
+		assert.equal(shell(`find ${quote(directory)} -mindepth 1 -delete && rmdir ${quote(directory)}`).status, 0);
+	}
+});
+
+test("all direct supervise_group and SMOKE run_cli_supervised calls invoke check_source_identity (#138)", () => {
+	for (const label of ["packaged-setup", "native-pty", "smoke-respond", "smoke-tool-use"]) {
+		assert.match(harness, new RegExp(`check_source_identity "${label}"`), `missing check_source_identity "${label}"`);
+	}
+});
+
+test("supervise_group and run_cli_supervised clean up timer sleeps and never block piped stdout (#138)", () => {
+	const helpers = harness.slice(harness.indexOf("terminate_process_group()"), harness.indexOf("\nrun_test_groups()"));
+	assert.ok(helpers.includes("supervise_group()"), "helpers slice must include supervise_group");
+	assert.ok(helpers.includes("run_cli_supervised()"), "helpers slice must include run_cli_supervised");
+	const piped = shell(`set -uo pipefail
+${helpers}
+out="$(supervise_group 637 echo "supervised-ok" | grep -F "supervised-ok")"
+printf '%s\\n' "$out"`, {});
+	assert.equal(piped.status, 0, piped.stderr);
+	assert.equal(piped.stdout.trim(), "supervised-ok");
+
+	const cli = shell(`set -uo pipefail
+${helpers}
+out="$(run_cli_supervised 637 echo "cli-ok")"
+rc=$?
+printf 'rc=%s out=%s\\n' "$rc" "$out"`, {});
+	assert.equal(cli.status, 0, cli.stderr);
+	assert.equal(cli.stdout.trim(), "rc=0 out=cli-ok");
+
+	const timedOut = shell(`set -uo pipefail
+${helpers}
+supervise_group 1 sleep 30
+printf 'rc=%s\\n' "$?"`, {});
+	assert.equal(timedOut.status, 0, timedOut.stderr);
+	assert.equal(timedOut.stdout.trim(), "rc=124");
 });
