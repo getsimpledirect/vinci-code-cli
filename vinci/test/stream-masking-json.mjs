@@ -2056,6 +2056,8 @@ for (const [variant, body, stopReason, withError] of [
 	["length, -", "see the release-candidate-\nnotes", "length", false],
 	["error, -", "see the release-candidate-\nnotes", "error", true],
 	["length, _", "see the release_candidate_\nnotes", "length", false],
+	["trailing whitespace, -", "see the release-candidate- \t\nnotes", "length", false],
+	["trailing whitespace, _", "see the release_candidate_ \t\nnotes", "length", false],
 ]) {
 	test(`json 207 (S-R1n, ${variant}): a held line is cut as one placeholder, never raw`, async () => {
 		const where = `207 (S-R1n, json, ${variant})`;
@@ -2073,10 +2075,10 @@ for (const [variant, body, stopReason, withError] of [
 	});
 }
 
-// Pins #207's releasesWhole path for a complete value; missing indexes keep the call interrupted.
-// Its toolcall_end retains complete JSON, so closedValueStrings marks the value complete at the length cut.
-test("json 207 (S-T1, length): a complete tool-call argument ending in \"-\" and a line break is the placeholder in a cut call", async () => {
-	const where = "207 (S-T1, json, length)";
+// Synthetic, defensive coverage of #207's hold-back check: missing indexes keep the call interrupted while
+// toolcall_end retains complete JSON, so closedValueStrings marks the value complete at the length cut (#237).
+test("json 207 (S-T1, synthetic): missing-index cut with retained complete argument ending in \"-\" and a line break becomes the placeholder", async () => {
+	const where = "207 (S-T1, synthetic, json, length)";
 	const args = { command: "see the release-\n" };
 	const json = JSON.stringify(args);
 	const { events, final } = toolCallEvents("bash", fragmentsOf(json, toolFragment), {
