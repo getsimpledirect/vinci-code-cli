@@ -911,6 +911,8 @@ run_group todo-stall-integration node "${ROOT}/vinci/test/todo-stall-integration
 run_group loopbreak-integration node "${ROOT}/vinci/test/loopbreak-integration.mjs"
 run_group loopbreak-continue-grant node "${ROOT}/vinci/test/loopbreak-continue-grant.mjs"
 run_group loopbreak-ceiling-continue node "${ROOT}/vinci/test/loopbreak-ceiling-continue.mjs"
+run_group cli4-action-cap node "${ROOT}/vinci/test/cli4-action-cap.mjs"
+run_group cli4-queue-coexistence node "${ROOT}/vinci/test/cli4-queue-coexistence.mjs"
 run_group verification-compound-preblock node "${ROOT}/vinci/test/verification-compound-preblock.mjs"
 # A focused pass beside a failed or unrun required check is labeled partially verified, never complete.
 run_group verification-partial-label node --test "${ROOT}/vinci/test/verification-partial-label.mjs"
