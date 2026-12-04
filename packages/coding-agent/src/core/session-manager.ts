@@ -234,7 +234,9 @@ export type ReadonlySessionManager = Pick<
 	| "hadCorruptEntries"
 	| "getTree"
 	| "getSessionName"
->;
+> & {
+	getBranchRevision?(): number;
+};
 
 function createSessionId(): string {
 	return uuidv7();
@@ -1156,6 +1158,7 @@ export class SessionManager {
 	private labelsById: Map<string, string> = new Map();
 	private labelTimestampsById: Map<string, string> = new Map();
 	private leafId: string | null = null;
+	private branchRevision: number = 0;
 	private needsRecordSeparator: boolean = false;
 
 	private constructor(
@@ -1359,11 +1362,15 @@ export class SessionManager {
 	}
 
 	private _appendEntry(entry: SessionEntry): void {
+		this._appendEntryKeepingLeaf(entry);
+		this.leafId = entry.id;
+	}
+
+	private _appendEntryKeepingLeaf(entry: SessionEntry): void {
 		this.fileEntries.push(entry);
 		this.byId.set(entry.id, entry);
 		this.nextRecordLineNumber++;
 		this.recordLineNumbersById.set(entry.id, this.nextRecordLineNumber);
-		this.leafId = entry.id;
 		this._persist(entry);
 	}
 
@@ -1435,17 +1442,29 @@ export class SessionManager {
 		return entry.id;
 	}
 
-	/** Append a custom entry (for extensions) as child of current leaf, then advance leaf. Returns entry id. */
-	appendCustomEntry(customType: string, data?: unknown): string {
+	/** Append a custom entry (for extensions). Defaults to current leaf and advances leaf unless options override parentId/keepLeaf. Returns entry id. */
+	appendCustomEntry(
+		customType: string,
+		data?: unknown,
+		options?: { parentId?: string | null; keepLeaf?: boolean },
+	): string {
+		const parentId = options?.parentId !== undefined ? options.parentId : this.leafId;
+		if (parentId !== null && !this.byId.has(parentId)) {
+			throw new Error(`Parent entry ${parentId} not found`);
+		}
 		const entry: CustomEntry = {
 			type: "custom",
 			customType,
 			data,
 			id: generateId(this.byId),
-			parentId: this.leafId,
+			parentId,
 			timestamp: new Date().toISOString(),
 		};
-		this._appendEntry(entry);
+		if (options?.keepLeaf) {
+			this._appendEntryKeepingLeaf(entry);
+		} else {
+			this._appendEntry(entry);
+		}
 		return entry.id;
 	}
 
@@ -1511,6 +1530,11 @@ export class SessionManager {
 
 	getLeafId(): string | null {
 		return this.leafId;
+	}
+
+	/** Monotonic counter incremented when leaf changes via branching/navigation rather than append. */
+	getBranchRevision(): number {
+		return this.branchRevision;
 	}
 
 	getLeafEntry(): SessionEntry | undefined {
@@ -1704,6 +1728,7 @@ export class SessionManager {
 			throw new Error(`Entry ${branchFromId} not found`);
 		}
 		this.leafId = branchFromId;
+		this.branchRevision++;
 	}
 
 	/**
@@ -1713,6 +1738,7 @@ export class SessionManager {
 	 */
 	resetLeaf(): void {
 		this.leafId = null;
+		this.branchRevision++;
 	}
 
 	/**
@@ -1725,6 +1751,7 @@ export class SessionManager {
 			throw new Error(`Entry ${branchFromId} not found`);
 		}
 		this.leafId = branchFromId;
+		this.branchRevision++;
 		const entry: BranchSummaryEntry = {
 			type: "branch_summary",
 			id: generateId(this.byId),
