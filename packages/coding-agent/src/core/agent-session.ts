@@ -1751,7 +1751,7 @@ export class AgentSession {
 			}
 		} else if (options?.triggerTurn) {
 			if (!this.isStreaming && (this._heldRetryAgentEndMessages || this._heldRetryAgentEndRelease)) {
-				await this._settleIdleHeldRetry();
+				await this._settleIdleHeldRetry("extension-turn");
 			}
 			this._nextAgentStartNewRequest = options.newRequest === true;
 			try {
@@ -2085,7 +2085,7 @@ export class AgentSession {
 	 */
 	async compact(customInstructions?: string): Promise<CompactionResult> {
 		if (!this.isStreaming && (this._heldRetryAgentEndMessages || this._heldRetryAgentEndRelease)) {
-			await this._settleIdleHeldRetry();
+			await this._settleIdleHeldRetry("compaction");
 		}
 
 		this._disconnectFromAgent();
@@ -3036,7 +3036,7 @@ export class AgentSession {
 		);
 	}
 
-	/** [vinci] `retryCancelled` names why the held request ends; set only when new input supersedes it. */
+	/** [vinci] `retryCancelled` names why the held request ends when new input, compaction, or an extension turn supersedes it. */
 	private async _settleIdleHeldRetry(retryCancelled?: AgentEndEvent["retryCancelled"]): Promise<void> {
 		// A terminal handler must not wait on the delivery that is awaiting that handler. Only calls
 		// made from inside that delivery skip; any other caller waits for it (bounded where public).

@@ -743,9 +743,11 @@ export interface AgentEndEvent {
 	 *  that ended with willRetry. */
 	heldRunMessages?: AgentMessage[];
 	/** [vinci] On the terminal agent_end of a request whose pending auto-retry was cancelled: why.
-	 *  "new-input" means a prompt, extension command, steer or follow-up arrived during the retry wait and superseded it.
+	 *  "new-input" means a prompt, extension command, steer or follow-up arrived during the retry wait;
+	 *  "compaction" means manual compaction started during the retry wait;
+	 *  "extension-turn" means an extension triggered a new turn while idle during the retry wait.
 	 *  Absent in every other case. */
-	retryCancelled?: "new-input";
+	retryCancelled?: "new-input" | "compaction" | "extension-turn";
 }
 
 /** Fired at the start of each turn */
