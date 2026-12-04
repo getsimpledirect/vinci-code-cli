@@ -22,6 +22,7 @@ import {
   hasVinciZeroCollectionAttempt,
   vinciCheckWarrantedPath,
   getVinciLockedPassCommand,
+  getVinciRequiredCheckStatus,
   vinciRequiredVerificationCommand,
   vinciVerificationCommand,
   vinciIncompleteBehavioralAttemptSummary,
@@ -657,11 +658,11 @@ export function buildVinciTaskOutcome(input: BuildOutcomeInput): VinciTaskOutcom
   // assistant message and is excluded from the supplemental snapshot before totals are combined.
   const supplementalUsage = getVinciTaskUsageSnapshot(input.taskId, responseKeys);
   const declineCount = gitCheckpointDeclines.get(input.taskId) ?? 0;
-  const requiredCommand = vinciRequiredVerificationCommand(input.verification);
-  const requiredStatus = input.verification.status;
-  const lockedPass = getVinciLockedPassCommand();
+  const requiredCommand = vinciRequiredVerificationCommand(input.verification).trim();
+  const requiredStatus = getVinciRequiredCheckStatus(input.verification);
+  const lockedPass = getVinciLockedPassCommand(input.verification).trim();
   const requiredCheck =
-    requiredCommand && (requiredStatus === "failed" || requiredStatus === "stale")
+    terminal.state !== "DONE" && requiredCommand && requiredStatus
       ? { command: requiredCommand, status: requiredStatus, ...(lockedPass ? { passed: lockedPass } : {}) }
       : undefined;
   return {
@@ -686,6 +687,10 @@ export function buildVinciTaskOutcome(input: BuildOutcomeInput): VinciTaskOutcom
     ...(requiredCheck ? { requiredCheck } : {}),
     recordedAt: (input.now ?? new Date()).toISOString(),
   };
+}
+
+function isTrimmedNonBlank(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0 && value.trim() === value;
 }
 
 export function isVinciTaskOutcome(value: unknown): value is VinciTaskOutcome {
@@ -724,11 +729,12 @@ export function isVinciTaskOutcome(value: unknown): value is VinciTaskOutcome {
     && (candidate.requiredOperations === undefined ||
       (Array.isArray(candidate.requiredOperations) && candidate.requiredOperations.every(isVinciRequiredOperation)))
     && (candidate.requiredCheck === undefined ||
-      (typeof requiredCheck?.command === "string" &&
-        requiredCheck.command !== "" &&
+      (!Array.isArray(candidate.requiredCheck) &&
+        candidate.state !== "DONE" &&
+        (candidate.verificationStatus === "failed" || candidate.verificationStatus === "stale") &&
+        isTrimmedNonBlank(requiredCheck?.command) &&
         (requiredCheck.status === "failed" || requiredCheck.status === "stale") &&
-        (requiredCheck.passed === undefined ||
-          (typeof requiredCheck.passed === "string" && requiredCheck.passed !== ""))))
+        (requiredCheck.passed === undefined || isTrimmedNonBlank(requiredCheck.passed))))
   );
 }
 
@@ -894,8 +900,9 @@ export function taskStateLabel(state: VinciTaskState): string {
 // DISPLAY ONLY, like taskStateLabel: the receipt line for a task whose narrower check passed while
 // the required check failed or was not rerun after a change. The state enum is untouched.
 export function partialVerificationLine(outcome: Readonly<VinciTaskOutcome>): string | undefined {
+  if (outcome.state === "DONE") return undefined;
   const check = outcome.requiredCheck;
-  if (!check?.passed) return undefined;
+  if (!check?.passed?.trim() || !check.command?.trim()) return undefined;
   if (check.status === "failed") return `Partially verified: required check \`${check.command}\` failed`;
   if (check.status === "stale") return `Partially verified: required check \`${check.command}\` not run`;
   return undefined;

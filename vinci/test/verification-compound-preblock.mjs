@@ -892,5 +892,76 @@ for (const [id, seed] of [["N12-passed", "passed"], ["N12-none", "none"]]) {
   });
 }
 
+// ── #249 item 2: scoped compound undo preserves remembered narrower pass & freshness ─────────────
+await measure("T13-scoped-undo-memo", async (make) => {
+  const f = await make();
+  await f.start();
+  assert.equal((await f.bash("npm test", { output: RED, isError: true })).spy, 1, "T13: red required run");
+  assert.equal((await f.bash("npm test -- money.test.js", { output: GREEN })).spy, 1, "T13: green narrower run");
+  assert.equal(stateModule.getVinciLockedPassCommand(), "npm test -- money.test.js", "T13: precondition, narrower pass memoized");
+  assert.equal(stateModule.getVinciRequiredCheckStatus(), "failed", "T13: precondition, required check fresh");
+  const before = snapshot(f);
+  assertStopped("T13", await f.bash("npm test; echo done"), "npm test", "echo done");
+  const after = snapshot(f);
+  const deep = (a, b) => isDeepStrictEqual(JSON.parse(a), JSON.parse(b));
+  assert.ok(deep(after.state, before.state), "T13: in-memory verification state deep-equal");
+  assert.ok(deep(after.lastEntry, before.lastEntry), "T13: last persisted verification entry deep-equal");
+  assert.ok(deep(after.selected, before.selected), "T13: selectSharedVinciVerificationState deep-equal");
+  assert.equal(after.evidence, before.evidence, "T13: grader verificationEvidenceFromBranch equal");
+  assert.equal(
+    stateModule.getVinciLockedPassCommand(),
+    "npm test -- money.test.js",
+    "T13: compound preblock undo preserves the remembered narrower pass",
+  );
+  assert.equal(
+    stateModule.getVinciRequiredCheckStatus(),
+    "failed",
+    "T13: compound preblock undo preserves required-check freshness",
+  );
+  // Durable restore still clears the memo.
+  stateModule.restoreVinciVerificationState(JSON.parse(before.state));
+  assert.equal(stateModule.getVinciLockedPassCommand(), "", "T13: durable restore still clears the memo");
+});
+
+// ── #249 item 8: stale required checks refuse narrower reruns without completion control ─────────
+for (const [id, withPartialMemo] of [["T14-stale-required", false], ["T14-stale-required-memo", true]]) {
+  await measure(id, async (make) => {
+    const f = await make();
+    await f.start();
+    await f.mutate();
+    stateModule.recordVinciVerification("npm test", false, "1 failed", false, "behavioral", "npm test", true, f.cwd);
+    if (withPartialMemo) {
+      stateModule.recordVinciVerification("npm test -- money.test.js", true, "3 passed", false, "behavioral", "npm test -- money.test.js", true, f.cwd);
+    }
+    await f.mutate();
+    const current = stateModule.getVinciVerificationState();
+    assert.equal(current.status, "stale", `${id}: precondition, edit stales failed required check`);
+    assert.equal(current.requiredCommand, "npm test", `${id}: precondition, requiredCommand preserved`);
+    if (withPartialMemo) {
+      assert.equal(stateModule.getVinciLockedPassCommand(), "npm test -- money.test.js", `${id}: precondition, partial memo preserved`);
+    }
+    const controlsBefore = f.controls.length;
+    for (const command of ["npm test -- other.test.js", "npm test -- other.test.js; echo done"]) {
+      const obs = await f.bash(command);
+      assert.equal(obs.spy, 0, `${id} ${command}: spy 0 (narrower check refused)`);
+      assertNoCompoundReason(`${id} ${command}`, obs);
+      assert.equal(
+        obs.reason,
+        "The required check `npm test` has not been rerun since the latest change; a narrower check cannot replace it. Rerun `npm test` or report that it has not been run.",
+        `${id} ${command}: names the stale required check`,
+      );
+    }
+    const controlTypes = f.controls.slice(controlsBefore).map((entry) => entry.message.customType);
+    assert.ok(
+      !controlTypes.includes("vinci-verification-complete"),
+      `${id}: no vinci-verification-complete sent (got: ${controlTypes.join(", ")})`,
+    );
+    // Exact required rerun still runs.
+    const exact = await f.bash("npm test", { output: GREEN });
+    assert.equal(exact.spy, 1, `${id}: exact required check still runs`);
+    assert.equal(stateModule.getVinciVerificationState().status, "passed", `${id}: exact rerun clears latch`);
+  });
+}
+
 console.log(`verification-compound-preblock: ${ran - failures}/${ran} passed`);
 process.exitCode = failures === 0 && ran > 0 ? 0 : 1;

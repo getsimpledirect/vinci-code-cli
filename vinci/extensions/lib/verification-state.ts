@@ -55,6 +55,18 @@ const RESET_STORE_STATE = Symbol.for("vinci.verification-state.reset");
 const SET_STORE_STATE = Symbol.for("vinci.verification-state.set-internal");
 const HYDRATE_STORE_STATE = Symbol.for("vinci.verification-state.hydrate");
 const LOCKED_PASS_STORE_STATE = Symbol.for("vinci.verification-state.locked-pass");
+const REQUIRED_CHECK_MEMO_STORE_STATE = Symbol.for("vinci.verification-state.required-check-memo");
+const RESTORE_WITH_MEMO_STORE_STATE = Symbol.for("vinci.verification-state.restore-with-memo");
+
+export type VinciRequiredCheckMemo = Readonly<{
+  passed: string;
+  requiredCheckRevision: number;
+}>;
+
+const LEGACY_REQUIRED_CHECK_MEMO: VinciRequiredCheckMemo = Object.freeze({
+  passed: "",
+  requiredCheckRevision: -1,
+});
 
 type VinciVerificationStore = Readonly<{
   getState(): VinciVerificationState;
@@ -63,6 +75,8 @@ type VinciVerificationStore = Readonly<{
   [HYDRATE_STORE_STATE](state: unknown): boolean;
   [RESET_STORE_STATE](): void;
   [LOCKED_PASS_STORE_STATE](command?: string): string;
+  [REQUIRED_CHECK_MEMO_STORE_STATE](memo?: VinciRequiredCheckMemo): VinciRequiredCheckMemo;
+  [RESTORE_WITH_MEMO_STORE_STATE](state: unknown, memo: VinciRequiredCheckMemo): boolean;
 }>;
 
 type BranchEntry = {
@@ -138,11 +152,23 @@ function initialState(): VinciNormalVerificationState {
   });
 }
 
+function initialMemo(target: Readonly<VinciVerificationState>): VinciRequiredCheckMemo {
+  return Object.freeze({
+    passed: "",
+    requiredCheckRevision:
+      target.variant === "normal" && Boolean(target.requiredCommand) && target.status === "failed"
+        ? target.mutationRevision
+        : -1,
+  });
+}
+
 function createStore(state: VinciVerificationState): VinciVerificationStore {
   let current = freezeState(state);
-  // Display memo, never part of the state and never persisted: the focused check that passed while
-  // the required check stayed failed. Every accepted ingest and every reset forgets it.
-  let lockedPassCommand = "";
+  // Display/freshness memo, never part of the state and never persisted: the focused check that
+  // passed while the required check stayed failed, and the mutation revision at which the required
+  // check last ran and failed. Every durable ingest and every reset forgets the pass, while scoped
+  // tool-call undo restores both state and memo together.
+  let requiredCheckMemo: VinciRequiredCheckMemo = initialMemo(current);
   const ingest = (candidate: unknown): boolean => {
     const parsed = parseSharedVinciVerificationState(candidate);
     if (parsed === undefined) {
@@ -152,7 +178,7 @@ function createStore(state: VinciVerificationState): VinciVerificationStore {
     // functions directly, so guarding this store against hostile in-process callers buys nothing.
     // This state defends against crash/resume loss and corrupt persisted history.
     current = freezeState(parsed);
-    lockedPassCommand = "";
+    requiredCheckMemo = initialMemo(current);
     return true;
   };
   return Object.freeze({
@@ -168,11 +194,37 @@ function createStore(state: VinciVerificationState): VinciVerificationStore {
     },
     [RESET_STORE_STATE](): void {
       current = initialState();
-      lockedPassCommand = "";
+      requiredCheckMemo = initialMemo(current);
     },
     [LOCKED_PASS_STORE_STATE](command?: string): string {
-      if (command !== undefined) lockedPassCommand = command;
-      return lockedPassCommand;
+      if (command !== undefined) {
+        requiredCheckMemo = Object.freeze({
+          passed: command,
+          requiredCheckRevision: requiredCheckMemo.requiredCheckRevision,
+        });
+      }
+      return requiredCheckMemo.passed;
+    },
+    [REQUIRED_CHECK_MEMO_STORE_STATE](memo?: VinciRequiredCheckMemo): VinciRequiredCheckMemo {
+      if (memo !== undefined) {
+        requiredCheckMemo = Object.freeze({
+          passed: memo.passed,
+          requiredCheckRevision: memo.requiredCheckRevision,
+        });
+      }
+      return requiredCheckMemo;
+    },
+    [RESTORE_WITH_MEMO_STORE_STATE](candidate: unknown, memo: VinciRequiredCheckMemo): boolean {
+      const parsed = parseSharedVinciVerificationState(candidate);
+      if (parsed === undefined) {
+        return false;
+      }
+      current = freezeState(parsed);
+      requiredCheckMemo = Object.freeze({
+        passed: memo.passed,
+        requiredCheckRevision: memo.requiredCheckRevision,
+      });
+      return true;
     },
   });
 }
@@ -212,13 +264,97 @@ export function resetVinciVerificationState(): void {
   store[RESET_STORE_STATE]();
 }
 
-function setLockedPassCommand(command: string): void {
-  store[LOCKED_PASS_STORE_STATE](command);
+function readRequiredCheckMemo(): { tracked: boolean; memo: VinciRequiredCheckMemo } {
+  const accessor = (store as Partial<VinciVerificationStore>)[REQUIRED_CHECK_MEMO_STORE_STATE];
+  if (typeof accessor === "function") {
+    return { tracked: true, memo: accessor() };
+  }
+  const legacyAccessor = (store as Partial<VinciVerificationStore>)[LOCKED_PASS_STORE_STATE];
+  if (typeof legacyAccessor === "function") {
+    return {
+      tracked: false,
+      memo: Object.freeze({
+        passed: legacyAccessor(),
+        requiredCheckRevision: -1,
+      }),
+    };
+  }
+  return { tracked: false, memo: LEGACY_REQUIRED_CHECK_MEMO };
+}
+
+function writeRequiredCheckMemo(memo: VinciRequiredCheckMemo): void {
+  const accessor = (store as Partial<VinciVerificationStore>)[REQUIRED_CHECK_MEMO_STORE_STATE];
+  if (typeof accessor === "function") {
+    accessor(memo);
+    return;
+  }
+  const legacyAccessor = (store as Partial<VinciVerificationStore>)[LOCKED_PASS_STORE_STATE];
+  if (typeof legacyAccessor === "function") {
+    legacyAccessor(memo.passed);
+  }
+}
+
+function setLockedPassCommand(command: string, requiredCheckRevision?: number): void {
+  const currentMemo = readRequiredCheckMemo().memo;
+  writeRequiredCheckMemo({
+    passed: command,
+    requiredCheckRevision:
+      requiredCheckRevision !== undefined ? requiredCheckRevision : currentMemo.requiredCheckRevision,
+  });
+}
+
+function matchesLiveRequiredEvidence(
+  state: Readonly<VinciVerificationState>,
+  live: Readonly<VinciVerificationState>,
+): boolean {
+  if (state.variant !== "normal" || live.variant !== "normal") return false;
+  if (!state.requiredCommand || !live.requiredCommand) return false;
+  return (
+    state.status === live.status &&
+    state.mutationRevision === live.mutationRevision &&
+    state.verifiedRevision === live.verifiedRevision &&
+    state.command === live.command &&
+    (state.commandKey || state.command) === (live.commandKey || live.command) &&
+    state.summary === live.summary &&
+    state.requiredCommand === live.requiredCommand &&
+    (state.requiredCommandKey || state.requiredCommand) === (live.requiredCommandKey || live.requiredCommand) &&
+    state.requiredSummary === live.requiredSummary &&
+    state.checkClass === live.checkClass &&
+    state.commandCwd === live.commandCwd
+  );
 }
 
 /** Display only: the check that passed while the required check stayed failed, or "". */
-export function getVinciLockedPassCommand(): string {
-  return store[LOCKED_PASS_STORE_STATE]();
+export function getVinciLockedPassCommand(state?: Readonly<VinciVerificationState>): string {
+  const { memo } = readRequiredCheckMemo();
+  if (state === undefined) return memo.passed;
+  return matchesLiveRequiredEvidence(state, currentState()) ? memo.passed : "";
+}
+
+/** Whether a failing required check actually ran on the state's latest revision or is unrun since edits. */
+export function getVinciRequiredCheckStatus(
+  state: Readonly<VinciVerificationState> = currentState(),
+): "failed" | "stale" | undefined {
+  if (state.variant !== "normal" || !state.requiredCommand) return undefined;
+  if (state.status !== "failed" && state.status !== "stale") return undefined;
+  const { tracked, memo } = readRequiredCheckMemo();
+  if (tracked && matchesLiveRequiredEvidence(state, currentState())) {
+    return memo.requiredCheckRevision === state.mutationRevision ? "failed" : "stale";
+  }
+  return state.status;
+}
+
+export function snapshotVinciRequiredCheckMemo(): VinciRequiredCheckMemo {
+  return readRequiredCheckMemo().memo;
+}
+
+export function restoreVinciVerificationStateWithMemo(state: unknown, memo: VinciRequiredCheckMemo): void {
+  const restore = (store as Partial<VinciVerificationStore>)[RESTORE_WITH_MEMO_STORE_STATE];
+  if (typeof restore === "function") {
+    restore(state, memo);
+    return;
+  }
+  store.setState(state);
 }
 
 export function getVinciMutationDigestObservation(): VinciMutationDigestObservation {
@@ -514,7 +650,7 @@ export function recordVinciMutationFailure(summary: string): void {
     verifiedRevision: -1,
     summary: cleanSummary || "The attempted project change did not apply.",
   });
-  setLockedPassCommand("");
+  setLockedPassCommand("", -1);
 }
 
 export function recordVinciTerminalUnverifiable(): void {
@@ -538,7 +674,7 @@ export function recordVinciTerminalUnverifiable(): void {
     ...(state.remoteAcceptanceVerdicts ? { remoteAcceptanceVerdicts: state.remoteAcceptanceVerdicts } : {}),
     ...(state.remoteVerificationAttempts ? { remoteVerificationAttempts: state.remoteVerificationAttempts } : {}),
   });
-  setLockedPassCommand("");
+  setLockedPassCommand("", -1);
 }
 
 const VERIFICATION_CLASS_RANK: Readonly<Record<VinciVerificationClass, number>> = {
@@ -663,7 +799,7 @@ export function recordVinciVerification(
       behavioralAttemptCompleted: true,
       behavioralVerifiedRevision,
     });
-    setLockedPassCommand("");
+    setLockedPassCommand("", -1);
     return;
   }
   const state = current;
@@ -700,7 +836,7 @@ export function recordVinciVerification(
       behavioralAttemptCompleted:
         checkClass === "behavioral" ? false : state.behavioralAttemptCompleted,
     });
-    setLockedPassCommand("");
+    setLockedPassCommand("", -1);
     return;
   }
   const currentClass = state.checkClass;
@@ -831,9 +967,9 @@ export function recordVinciVerification(
     ...nextState,
     status: passed && evidenceIsComplete(nextState) ? "passed" : nextState.status,
   });
-  // A pass clears the required check; a fresh failure names a new one. Either way an earlier
-  // locked pass no longer describes it.
-  setLockedPassCommand("");
+  // A pass clears the required check; a fresh failure or exact rerun names the current revision's
+  // required check and clears any earlier narrower pass.
+  setLockedPassCommand("", passed ? -1 : state.mutationRevision);
 }
 
 export function recordVinciVerificationRecovery(): number {
