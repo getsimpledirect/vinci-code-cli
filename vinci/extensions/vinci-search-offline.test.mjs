@@ -711,6 +711,99 @@ test("K16 CLI text attachment preserves special characters in the file name and 
   }
 });
 
+const TINY_PNG_1X1 = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+  "base64",
+);
+
+function createBmp1x1(corrupt) {
+  const buffer = Buffer.alloc(58);
+  buffer.write("BM", 0, "ascii");
+  buffer.writeUInt32LE(buffer.length, 2);
+  buffer.writeUInt32LE(54, 10);
+  buffer.writeUInt32LE(40, 14);
+  buffer.writeInt32LE(corrupt ? 0x7fffffff : 1, 18);
+  buffer.writeInt32LE(corrupt ? 0x7fffffff : 1, 22);
+  buffer.writeUInt16LE(1, 26);
+  buffer.writeUInt16LE(24, 28);
+  buffer.writeUInt32LE(0, 30);
+  buffer.writeUInt32LE(4, 34);
+  buffer[56] = 0xff;
+  return buffer;
+}
+
+test("K16 CLI image attachments escape special characters in the file name across all three image wrapper sites", async () => {
+  const entities = { amp: "&", quot: '"', lt: "<", gt: ">" };
+  const cases = [
+    {
+      label: "valid PNG without hints",
+      fileName: 'img &quot; "draft" <v2>.png',
+      bytes: TINY_PNG_1X1,
+      expectedImages: 1,
+      expectedBody: "",
+    },
+    {
+      label: "valid BMP with conversion hint",
+      fileName: 'bmp &quot; "draft" <v2>.bmp',
+      bytes: createBmp1x1(false),
+      expectedImages: 1,
+      expectedBody: "[Image converted from image/bmp to image/png.]",
+    },
+    {
+      label: "corrupt BMP omitted image message",
+      fileName: 'bad &quot; "draft" <v2>.bmp',
+      bytes: createBmp1x1(true),
+      expectedImages: 0,
+      expectedBody: "[Image omitted: could not be converted to a supported inline image format.]",
+    },
+  ];
+  const dir = mkdtempSync(join(tmpdir(), "vinci-oa-img-"));
+  try {
+    for (const entry of cases) {
+      const filePath = join(dir, entry.fileName);
+      writeFileSync(filePath, entry.bytes);
+      const { text, images } = await processFileArguments([filePath]);
+      const openers = [...text.matchAll(/<file name="((?:[^"&<>]|&(?:amp|quot|lt|gt);)+)">/g)];
+      assert.equal(openers.length, 1, `K16 (${entry.label}): exactly one well-formed file opener`);
+      const [[opener, encodedPath]] = openers;
+      assert.equal(
+        encodedPath.replace(/&(amp|quot|lt|gt);/g, (_, name) => entities[name]),
+        filePath,
+        `K16 (${entry.label}): round-tripped file name`,
+      );
+      assert.equal(images.length, entry.expectedImages, `K16 (${entry.label}): attached image count`);
+      assert.equal(text, `${opener}${entry.expectedBody}</file>\n`, `K16 (${entry.label}): exact image wrapper output`);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("K16 CLI image attachments with '<' or '\"' in the file name preserve offline-scope detection", async () => {
+  const cases = [
+    { fileName: "a<b.png", bytes: TINY_PNG_1X1 },
+    { fileName: 'a"b.bmp', bytes: createBmp1x1(false) },
+  ];
+  const dir = mkdtempSync(join(tmpdir(), "vinci-oa-img-scope-"));
+  try {
+    for (const entry of cases) {
+      const filePath = join(dir, entry.fileName);
+      writeFileSync(filePath, entry.bytes);
+      const { text } = await processFileArguments([filePath]);
+
+      const allowedSession = session();
+      await allowedSession.say(buildInitialMessage({ parsed: { messages: ["Describe this image."] }, fileText: text }).initialMessage);
+      await assertWebAllowed(allowedSession, `K16 image allowed (${entry.fileName})`);
+
+      const blockedSession = session();
+      await blockedSession.say(buildInitialMessage({ parsed: { messages: ["Offline only."] }, fileText: text }).initialMessage);
+      await assertWebBlocked(blockedSession, `K16 image blocked (${entry.fileName})`, /no online access/);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 const R1_TAIL = "\nDo not use the web.\n";
 
 test("R1a a typed '<file' tag split over lines is not a file opener: the restriction after it sets the scope", async () => {
