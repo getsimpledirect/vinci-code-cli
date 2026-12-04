@@ -2504,6 +2504,8 @@ for (const [variant, body, stopReason, withError] of [
 	["length, -", "see the release-candidate-\nnotes", "length", false],
 	["error, -", "see the release-candidate-\nnotes", "error", true],
 	["length, _", "see the release_candidate_\nnotes", "length", false],
+	["trailing whitespace, -", "see the release-candidate- \t\nnotes", "length", false],
+	["trailing whitespace, _", "see the release_candidate_ \t\nnotes", "length", false],
 ]) {
 	test(`rpc 207 (S-R1n, ${variant}): a held line is cut as one placeholder, never raw`, async () => {
 		const where = `207 (S-R1n, rpc, ${variant})`;
@@ -2521,10 +2523,45 @@ for (const [variant, body, stopReason, withError] of [
 	});
 }
 
-// Pins #207's releasesWhole path for a complete value; missing indexes keep the call interrupted.
-// Its toolcall_end retains complete JSON, so closedValueStrings marks the value complete at the length cut.
-test("rpc 207 (S-T1, length): a complete tool-call argument ending in \"-\" and a line break is the placeholder in a cut call", async () => {
-	const where = "207 (S-T1, rpc, length)";
+// Covers the RPC transcript and get_last_assistant_text views on #207's held-line cuts, including trailing whitespace (#237).
+for (const [variant, body, stopReason, withError] of [
+	["length, -", "see the release-candidate-\nnotes", "length", false],
+	["trailing whitespace, _", "see the release_candidate_ \t\nnotes", "length", false],
+]) {
+	test(`rpc 207 (S-R1n, views, ${variant}): transcript views and get_last_assistant_text show the placeholder before and after a reload`, async () => {
+		const where = `207 (S-R1n, rpc views, ${variant})`;
+		const events = earlyEndEvents(body, stopReason, withError);
+		const ended = events.find((event) => event.type === "message_end").message;
+		let before;
+		const out = await runRpc(events, {
+			state: lastTextSession(ended),
+			during: async ({ send }) => {
+				const views = await transcriptTexts(send);
+				const last = (await send({ type: "get_last_assistant_text" })).response.data.text;
+				before = [...views, ["get_last_assistant_text", last]];
+			},
+		});
+		assertCompleted(out, ["message_end", "agent_end"], where);
+		assert.ok(!out.stdout.includes("see the release"), `${where}: no raw byte reaches stdout`);
+		let after;
+		const reloaded = await runRpc([], {
+			state: lastTextSession(JSON.parse(JSON.stringify(ended))),
+			during: async ({ send }) => {
+				const views = await transcriptTexts(send);
+				const last = (await send({ type: "get_last_assistant_text" })).response.data.text;
+				after = [...views, ["get_last_assistant_text", last]];
+			},
+		});
+		assert.ok(!reloaded.stdout.includes("see the release"), `${where}: no raw byte reaches stdout after reload`);
+		for (const [view, shown] of before) assert.equal(shown, PLACEHOLDER, `${where}: ${view} shows the placeholder`);
+		for (const [view, shown] of after) assert.equal(shown, PLACEHOLDER, `${where}: ${view} after reload shows the placeholder`);
+	});
+}
+
+// Synthetic, defensive coverage of #207's hold-back check: missing indexes keep the call interrupted while
+// toolcall_end retains complete JSON, so closedValueStrings marks the value complete at the length cut (#237).
+test("rpc 207 (S-T1, synthetic): missing-index cut with retained complete argument ending in \"-\" and a line break becomes the placeholder", async () => {
+	const where = "207 (S-T1, synthetic, rpc, length)";
 	const args = { command: "see the release-\n" };
 	const json = JSON.stringify(args);
 	const { events, final } = toolCallEvents("bash", fragmentsOf(json, toolFragment), {
