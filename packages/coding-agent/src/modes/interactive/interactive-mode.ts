@@ -2874,7 +2874,8 @@ export class InteractiveMode {
 		// Set up handlers on defaultEditor - they use this.editor for text access
 		// so they work correctly regardless of which editor is active
 		this.defaultEditor.onEscape = () => {
-			if (this.session.isStreaming) {
+			// [vinci] Treat queued/held prompts during preparation like streaming so Esc restores them to the editor (#190).
+			if (this.session.isStreaming || this.session.pendingMessageCount > 0) {
 				this.restoreQueuedMessagesToEditor({ abort: true });
 			} else if (this.session.isBashRunning) {
 				this.session.abortBash();
@@ -3132,12 +3133,18 @@ export class InteractiveMode {
 				return;
 			}
 
-			// If streaming, use prompt() with steer behavior
+			// If streaming or preparing a prompt, use prompt() with steer behavior so held prompts stay queue-visible (#190)
 			// This handles extension commands (execute immediately), prompt template expansion, and queueing
-			if (this.session.isStreaming) {
+			// [vinci] Route submissions during prompt preflight through session.prompt(..., { streamingBehavior: "steer" }) (#190).
+			if (this.session.isStreaming || this.session.isPreparingPrompt) {
 				this.editor.addToHistory?.(text);
 				this.editor.setText("");
-				await this.session.prompt(text, { streamingBehavior: "steer" });
+				try {
+					await this.session.prompt(text, { streamingBehavior: "steer" });
+				} catch (error: unknown) {
+					const errorMessage = error instanceof Error ? error.message : "Unknown error occurred";
+					this.showError(errorMessage);
+				}
 				this.updatePendingMessagesDisplay();
 				this.ui.requestRender();
 				return;
@@ -4083,10 +4090,16 @@ export class InteractiveMode {
 
 		// Alt+Enter queues a follow-up message (waits until agent finishes)
 		// This handles extension commands (execute immediately), prompt template expansion, and queueing
-		if (this.session.isStreaming) {
+		// [vinci] Also queue follow-ups during prompt preparation so held prompts stay visible and clearable (#190).
+		if (this.session.isStreaming || this.session.isPreparingPrompt) {
 			this.editor.addToHistory?.(text);
 			this.editor.setText("");
-			await this.session.prompt(text, { streamingBehavior: "followUp" });
+			try {
+				await this.session.prompt(text, { streamingBehavior: "followUp" });
+			} catch (error: unknown) {
+				const errorMessage = error instanceof Error ? error.message : "Unknown error occurred";
+				this.showError(errorMessage);
+			}
 			this.updatePendingMessagesDisplay();
 			this.ui.requestRender();
 		}
@@ -4381,6 +4394,7 @@ export class InteractiveMode {
 		if (options?.abort) {
 			this.agent.abort();
 		}
+		this.ui.requestRender();
 		return allQueued.length;
 	}
 

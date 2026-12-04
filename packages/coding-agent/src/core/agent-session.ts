@@ -284,6 +284,14 @@ interface DeferredNestedPrompt {
 	text?: string;
 	images?: ImageContent[];
 	streamingBehavior?: "steer" | "followUp";
+	cancelled?: boolean;
+	consumed?: boolean;
+}
+
+interface HeldPreflightPrompt {
+	text: string;
+	streamingBehavior: "steer" | "followUp";
+	cancelled: boolean;
 }
 
 interface PromptPreflightState {
@@ -321,6 +329,12 @@ export class AgentSession {
 	private _promptPreflightTail: Promise<void> = Promise.resolve();
 	/** Currently active preflight scope owning the FIFO gate, if any. */
 	private _activePromptPreflight: PromptPreflightState | undefined = undefined;
+	/** [vinci] Number of prompts currently preparing or queued behind preflight serialization (#190). */
+	private _preflightInFlight = 0;
+	/** [vinci] External prompts held behind an earlier prompt's preflight for queue visibility & clearQueue (#190). */
+	private _heldPreflightPrompts: HeldPreflightPrompt[] = [];
+	/** [vinci] Active preflight states from outermost to innermost so queue getters/clearQueue inspect nested prompts (#190). */
+	private _preflightStack: PromptPreflightState[] = [];
 
 	// Compaction state
 	private _compactionAbortController: AbortController | undefined = undefined;
@@ -553,11 +567,52 @@ export class AgentSession {
 		}
 	}
 
+	/** [vinci] Collect queued, deferred-nested, and held-preflight messages in execution order (#190). */
+	private _collectVisibleQueueMessages(behavior: "steer" | "followUp"): string[] {
+		const messages = [...(behavior === "steer" ? this._steeringMessages : this._followUpMessages)];
+		for (let i = this._preflightStack.length - 1; i >= 0; i--) {
+			for (const entry of this._preflightStack[i].nested) {
+				if (!entry.cancelled && !entry.consumed && entry.text !== undefined) {
+					if ((entry.streamingBehavior ?? "followUp") === behavior) {
+						messages.push(entry.text);
+					}
+				}
+			}
+		}
+		for (const entry of this._heldPreflightPrompts) {
+			if (!entry.cancelled && entry.streamingBehavior === behavior) {
+				messages.push(entry.text);
+			}
+		}
+		return messages;
+	}
+
+	/** [vinci] Remove a held preflight entry if still tracked (#190). */
+	private _removeHeldPreflightPrompt(entry: HeldPreflightPrompt, emitUpdate: boolean): boolean {
+		const idx = this._heldPreflightPrompts.indexOf(entry);
+		if (idx === -1) return false;
+		this._heldPreflightPrompts.splice(idx, 1);
+		if (emitUpdate) {
+			this._emitQueueUpdate();
+		}
+		return true;
+	}
+
+	/** [vinci] Remove a preflight scope from the active stack and notify if visible entries dropped (#190). */
+	private _popPreflightState(state: PromptPreflightState): void {
+		const idx = this._preflightStack.lastIndexOf(state);
+		if (idx === -1) return;
+		this._preflightStack.splice(idx, 1);
+		if (state.nested.some((entry) => !entry.cancelled && !entry.consumed && entry.text !== undefined)) {
+			this._emitQueueUpdate();
+		}
+	}
+
 	private _emitQueueUpdate(): void {
 		this._emit({
 			type: "queue_update",
-			steering: [...this._steeringMessages],
-			followUp: [...this._followUpMessages],
+			steering: [...this.getSteeringMessages()],
+			followUp: [...this.getFollowUpMessages()],
 		});
 	}
 
@@ -1019,6 +1074,11 @@ export class AgentSession {
 		return this.agent.state.isStreaming;
 	}
 
+	/** [vinci] Whether a prompt is currently in preflight preparation (#190). */
+	get isPreparingPrompt(): boolean {
+		return this._preflightInFlight > 0;
+	}
+
 	/** Current effective system prompt (includes any per-turn extension modifications) */
 	get systemPrompt(): string {
 		return this.agent.state.systemPrompt;
@@ -1449,11 +1509,25 @@ export class AgentSession {
 		if (inActivePreflight) {
 			if (options?.streamingBehavior) {
 				// Reserve submission order before any await (recursive nested calls append behind).
-				const slot: DeferredNestedPrompt = { ready: false };
+				// [vinci] Expose deferred nested prompts in the visible queue so clearQueue/abort can cancel them (#190).
+				const slot: DeferredNestedPrompt = {
+					ready: false,
+					text,
+					streamingBehavior: options.streamingBehavior,
+					cancelled: false,
+					consumed: false,
+				};
 				activePreflight.nested.push(slot);
+				this._emitQueueUpdate();
 				try {
 					const resolved = await this._runInputAndExpand(text, options, expandPromptTemplates, true);
+					if (slot.cancelled) {
+						preflightResult?.(true);
+						return;
+					}
 					if (!resolved) {
+						slot.cancelled = true;
+						this._emitQueueUpdate();
 						preflightResult?.(true);
 						return;
 					}
@@ -1464,9 +1538,16 @@ export class AgentSession {
 					slot.images = resolved.images;
 					slot.streamingBehavior = options.streamingBehavior;
 					slot.ready = true;
+					if (resolved.text !== text) {
+						this._emitQueueUpdate();
+					}
 					preflightResult?.(true);
 					return;
 				} catch (error) {
+					if (!slot.cancelled) {
+						slot.cancelled = true;
+						this._emitQueueUpdate();
+					}
 					preflightResult?.(false);
 					throw error;
 				}
@@ -1479,6 +1560,7 @@ export class AgentSession {
 			const childState: PromptPreflightState = { token: {}, nested: [] };
 			const childChain = new Set<object>([childState.token]);
 			this._activePromptPreflight = childState;
+			this._preflightStack.push(childState);
 			let runPromise: Promise<void> | undefined;
 			let caughtError: { error: unknown } | undefined;
 			try {
@@ -1496,6 +1578,7 @@ export class AgentSession {
 				if (this._activePromptPreflight === childState) {
 					this._activePromptPreflight = activePreflight;
 				}
+				this._popPreflightState(childState);
 			}
 			if (runPromise) await runPromise;
 			if (caughtError) throw caughtError.error;
@@ -1521,29 +1604,73 @@ export class AgentSession {
 
 		// Serialize preflight in submission order (released as soon as agent streaming begins or the
 		// input is handled/queued), so concurrent prompts do not overtake across async handlers (#188).
+		// [vinci] Track prompts held behind preflight serialization so they appear in queues and can be cleared (#190).
+		const isHeld = this._preflightInFlight > 0;
+		this._preflightInFlight++;
+		const heldEntry: HeldPreflightPrompt | undefined = isHeld
+			? {
+					text,
+					streamingBehavior: options?.streamingBehavior ?? "followUp",
+					cancelled: false,
+				}
+			: undefined;
+		if (heldEntry) {
+			this._heldPreflightPrompts.push(heldEntry);
+			this._emitQueueUpdate();
+		}
+
 		const prior = this._promptPreflightTail;
 		let releasePreflight!: () => void;
 		this._promptPreflightTail = new Promise<void>((resolve) => {
 			releasePreflight = resolve;
 		});
-		await prior;
-
-		const preflightState: PromptPreflightState = { token: {}, nested: [] };
-		const prevActive = this._activePromptPreflight;
-		this._activePromptPreflight = preflightState;
-		const chain = new Set(promptPreflightContext.getStore());
-		chain.add(preflightState.token);
 
 		let runPromise: Promise<void> | undefined;
 		let caughtError: { error: unknown } | undefined;
 		try {
-			({ runPromise, caughtError } = await promptPreflightContext.run(chain, () =>
-				this._executePromptBody(text, options, expandPromptTemplates, preflightResult, preflightState, prevActive),
-			));
-		} finally {
-			if (this._activePromptPreflight === preflightState) {
-				this._activePromptPreflight = prevActive;
+			await prior;
+			if (heldEntry?.cancelled) {
+				this._removeHeldPreflightPrompt(heldEntry, true);
+				preflightResult?.(true);
+				return;
 			}
+
+			const keepHeldDuringInput =
+				heldEntry !== undefined && this.isStreaming && options?.streamingBehavior !== undefined;
+			if (heldEntry && !keepHeldDuringInput) {
+				this._removeHeldPreflightPrompt(heldEntry, true);
+			}
+
+			const preflightState: PromptPreflightState = { token: {}, nested: [] };
+			const prevActive = this._activePromptPreflight;
+			this._activePromptPreflight = preflightState;
+			this._preflightStack.push(preflightState);
+			const chain = new Set(promptPreflightContext.getStore());
+			chain.add(preflightState.token);
+
+			try {
+				({ runPromise, caughtError } = await promptPreflightContext.run(chain, () =>
+					this._executePromptBody(
+						text,
+						options,
+						expandPromptTemplates,
+						preflightResult,
+						preflightState,
+						prevActive,
+						keepHeldDuringInput ? heldEntry : undefined,
+					),
+				));
+			} finally {
+				if (this._activePromptPreflight === preflightState) {
+					this._activePromptPreflight = prevActive;
+				}
+				this._popPreflightState(preflightState);
+			}
+		} finally {
+			if (heldEntry) {
+				this._removeHeldPreflightPrompt(heldEntry, true);
+			}
+			this._preflightInFlight--;
 			releasePreflight();
 		}
 
@@ -1680,7 +1807,8 @@ export class AgentSession {
 		let i = startIndex;
 		while (i < preflightState.nested.length) {
 			const entry = preflightState.nested[i++];
-			if (!entry.ready || entry.text === undefined) continue;
+			if (entry.cancelled || entry.consumed || !entry.ready || entry.text === undefined) continue;
+			entry.consumed = true;
 			if (entry.streamingBehavior === "followUp") {
 				this._queueFollowUpSync(entry.text, entry.images);
 			} else {
@@ -1713,11 +1841,15 @@ export class AgentSession {
 		if (!preflightState || preflightState.nested.length === 0) {
 			return undefined;
 		}
-		const firstIdx = preflightState.nested.findIndex((entry) => entry.ready && entry.text !== undefined);
+		const firstIdx = preflightState.nested.findIndex(
+			(entry) => !entry.cancelled && !entry.consumed && entry.ready && entry.text !== undefined,
+		);
 		if (firstIdx === -1) {
 			return undefined;
 		}
 		const first = preflightState.nested[firstIdx];
+		first.consumed = true;
+		this._emitQueueUpdate();
 		const messages = await this._preparePromptMessages(first.text!, first.images);
 		return { firstIdx, messages };
 	}
@@ -1729,6 +1861,7 @@ export class AgentSession {
 		preflightResult: ((success: boolean) => void) | undefined,
 		preflightState: PromptPreflightState | undefined,
 		restoreActive: PromptPreflightState | undefined,
+		heldEntry?: HeldPreflightPrompt,
 	): Promise<{ runPromise?: Promise<void>; caughtError?: { error: unknown } }> {
 		let messages: AgentMessage[] | undefined;
 		let promoted: { firstIdx: number; messages: AgentMessage[] } | undefined;
@@ -1743,7 +1876,15 @@ export class AgentSession {
 			}
 
 			const resolved = await this._runInputAndExpand(text, options, expandPromptTemplates, this.isStreaming);
+			if (heldEntry?.cancelled) {
+				this._removeHeldPreflightPrompt(heldEntry, true);
+				preflightResult?.(true);
+				return {};
+			}
 			if (!resolved) {
+				if (heldEntry) {
+					this._removeHeldPreflightPrompt(heldEntry, true);
+				}
 				wasHandled = true;
 				if (!this.isStreaming) {
 					promoted = await this._prepareFirstReadyNested(preflightState);
@@ -1756,6 +1897,9 @@ export class AgentSession {
 						"Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message.",
 					);
 				}
+				if (heldEntry) {
+					this._removeHeldPreflightPrompt(heldEntry, false);
+				}
 				if (options.streamingBehavior === "followUp") {
 					this._queueFollowUpSync(resolved.text, resolved.images);
 				} else {
@@ -1764,10 +1908,16 @@ export class AgentSession {
 				preflightResult?.(true);
 				wasQueued = true;
 			} else {
+				if (heldEntry) {
+					this._removeHeldPreflightPrompt(heldEntry, true);
+				}
 				messages = await this._preparePromptMessages(resolved.text, resolved.images);
 				preflightResult?.(true);
 			}
 		} catch (error) {
+			if (heldEntry) {
+				this._removeHeldPreflightPrompt(heldEntry, true);
+			}
 			preflightResult?.(false);
 			if (!this.isStreaming && !wasHandled && preflightState) {
 				try {
@@ -2097,10 +2247,22 @@ export class AgentSession {
 	 * @returns Object with steering and followUp arrays
 	 */
 	clearQueue(): { steering: string[]; followUp: string[] } {
-		const steering = [...this._steeringMessages];
-		const followUp = [...this._followUpMessages];
+		// [vinci] Snapshot and cancel deferred nested + held preflight prompts too (#190).
+		const steering = [...this.getSteeringMessages()];
+		const followUp = [...this.getFollowUpMessages()];
 		this._steeringMessages = [];
 		this._followUpMessages = [];
+		for (const state of this._preflightStack) {
+			for (const entry of state.nested) {
+				if (!entry.consumed) {
+					entry.cancelled = true;
+				}
+			}
+		}
+		for (const entry of this._heldPreflightPrompts) {
+			entry.cancelled = true;
+		}
+		this._heldPreflightPrompts = [];
 		this.agent.clearAllQueues();
 		this._emitQueueUpdate();
 		return { steering, followUp };
@@ -2108,17 +2270,17 @@ export class AgentSession {
 
 	/** Number of pending messages (includes both steering and follow-up) */
 	get pendingMessageCount(): number {
-		return this._steeringMessages.length + this._followUpMessages.length;
+		return this.getSteeringMessages().length + this.getFollowUpMessages().length;
 	}
 
 	/** Get pending steering messages (read-only) */
 	getSteeringMessages(): readonly string[] {
-		return this._steeringMessages;
+		return this._collectVisibleQueueMessages("steer");
 	}
 
 	/** Get pending follow-up messages (read-only) */
 	getFollowUpMessages(): readonly string[] {
-		return this._followUpMessages;
+		return this._collectVisibleQueueMessages("followUp");
 	}
 
 	get resourceLoader(): ResourceLoader {
