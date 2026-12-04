@@ -23,8 +23,11 @@
 // that forwards an unaccepted value 400s the lane's first real request while every offline test
 // stays green. That is not hypothetical -- it happened here, and only an end-to-end run caught it.
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
-import { dirname, resolve } from "node:path";
+import { spawn, spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createJiti } from "jiti/static";
 
@@ -177,27 +180,138 @@ assert.match(wrongModel.stderr, /pinned to Qwen\/Qwen3\.8-27B/);
 // Positive reachability control through the SAME entry point and environment. Without it, every
 // refusal above would still pass if the `vllm)` arm were simply `exit 2` — the lane would be
 // unreachable and the suite would stay green. With both credentials and the pinned model the
-// launcher must get PAST its guards and hand off to pi; pi then fails on the unroutable host, which
-// is a different failure with a different exit code and none of our guard messages.
-const reached = spawnSync("bash", [launcher, "-p", "hi"], {
-  cwd: root,
-  encoding: "utf8",
-  timeout: 90_000,
-  env: {
-    ...process.env,
-    VINCI_PROVIDER: "vllm",
-    VINCI_MODEL: MODEL_ID,
-    VLLM_API_KEY: "k",
-    VLLM_BASE_URL: BASE_URL,
-    VINCI_TOOL_BOOTSTRAP: "0",
-    VINCI_NO_RESUME: "1",
-    VINCI_NO_VERIFY: "1",
-  },
+// launcher must get PAST its guards and hand off to pi, reaching the stubbed vLLM endpoint with
+// the pinned model and `--thinking high` mapped to `reasoning_effort: "medium"`.
+const capturedBodies = [];
+const probeServer = createServer((req, res) => {
+  const chunks = [];
+  req.on("data", (chunk) => chunks.push(chunk));
+  req.on("end", () => {
+    if (req.method === "POST" && req.url?.endsWith("/chat/completions")) {
+      try {
+        capturedBodies.push(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+      } catch {
+        capturedBodies.push(null);
+      }
+    }
+    res.writeHead(400, { "Content-Type": "application/json", Connection: "close" });
+    res.end(JSON.stringify({ error: { message: "stubbed vllm probe" } }));
+  });
 });
+
+let probeRoot;
+let reached;
+let spawnedPid;
+const terminateChildGroup = (pid, signal) => {
+  if (!pid) return;
+  try {
+    if (process.platform !== "win32") process.kill(-pid, signal);
+    else process.kill(pid, signal);
+  } catch {
+    // Already exited.
+  }
+};
+
+try {
+  await new Promise((resolveListen, rejectListen) => {
+    probeServer.once("error", rejectListen);
+    probeServer.listen(0, "127.0.0.1", resolveListen);
+  });
+  const probeAddress = probeServer.address();
+  assert.ok(probeAddress && typeof probeAddress === "object", "stubbed vLLM probe server must bind an address");
+
+  probeRoot = mkdtempSync(join(tmpdir(), "vinci-vllm-test-"));
+  const probeHome = join(probeRoot, "home");
+  const probeAgentDir = join(probeRoot, "agent");
+  const probeTmpDir = join(probeRoot, "tmp");
+  mkdirSync(probeHome, { recursive: true });
+  mkdirSync(probeAgentDir, { recursive: true });
+  mkdirSync(probeTmpDir, { recursive: true });
+
+  const {
+    VINCI_ENV: _ignoredEnv,
+    VINCI_HOME: _ignoredHome,
+    VINCI_CODING_AGENT_DIR: _ignoredVinciAgentDir,
+    PI_CODING_AGENT_DIR: _ignoredPiAgentDir,
+    HOME: _ignoredHostHome,
+    ...probeBaseEnv
+  } = process.env;
+
+  reached = await new Promise((resolveSpawn, rejectSpawn) => {
+    const child = spawn("bash", [launcher, "--no-session", "-p", "hi"], {
+      cwd: root,
+      detached: process.platform !== "win32",
+      stdio: ["ignore", "pipe", "pipe"],
+      env: {
+        ...probeBaseEnv,
+        HOME: probeHome,
+        TMPDIR: probeTmpDir,
+        VINCI_CODING_AGENT_DIR: probeAgentDir,
+        PI_CODING_AGENT_DIR: probeAgentDir,
+        VINCI_PROVIDER: "vllm",
+        VINCI_MODEL: MODEL_ID,
+        VLLM_API_KEY: "k",
+        VLLM_BASE_URL: `http://127.0.0.1:${probeAddress.port}/v1`,
+        VINCI_SOURCE_CLI: "1",
+        VINCI_NO_BOOTSTRAP_HEAL: "1",
+        VINCI_TOOL_BOOTSTRAP: "0",
+        VINCI_UPDATE_DISABLED: "1",
+        PI_OFFLINE: "1",
+        VINCI_NO_RESUME: "1",
+        VINCI_NO_VERIFY: "1",
+      },
+    });
+    spawnedPid = child.pid;
+    let stdout = "";
+    let stderr = "";
+    let timedOut = false;
+    let killTimer;
+    child.stdout.on("data", (chunk) => {
+      stdout += String(chunk);
+    });
+    child.stderr.on("data", (chunk) => {
+      stderr += String(chunk);
+    });
+    const timer = setTimeout(() => {
+      timedOut = true;
+      terminateChildGroup(child.pid, "SIGTERM");
+      killTimer = setTimeout(() => terminateChildGroup(child.pid, "SIGKILL"), 2_000);
+      killTimer.unref?.();
+    }, 30_000);
+    child.once("error", (error) => {
+      clearTimeout(timer);
+      if (killTimer) clearTimeout(killTimer);
+      rejectSpawn(error);
+    });
+    child.once("close", (status) => {
+      clearTimeout(timer);
+      if (killTimer) clearTimeout(killTimer);
+      resolveSpawn({ status, stdout, stderr, timedOut });
+    });
+  });
+} finally {
+  terminateChildGroup(spawnedPid, "SIGKILL");
+  if (probeServer.listening) {
+    probeServer.closeAllConnections?.();
+    await new Promise((resolveClose) => probeServer.close(() => resolveClose()));
+  }
+  if (probeRoot) {
+    rmSync(probeRoot, { recursive: true, force: true });
+  }
+}
+assert.equal(reached.timedOut, false, `stubbed vLLM probe timed out: ${reached.stderr}`);
 assert.notEqual(reached.status, 2, `launcher refused a fully-configured vllm lane: ${reached.stderr}`);
+assert.notEqual(reached.status, 0, "stubbed HTTP 400 response should cause a non-zero exit");
 for (const guard of [/VLLM_API_KEY is required/, /VLLM_BASE_URL is required/, /pinned to Qwen/, /Unsupported VINCI_PROVIDER/]) {
   assert.doesNotMatch(reached.stderr, guard, "a fully-configured lane must clear every launcher guard");
 }
+assert.ok(capturedBodies.length >= 1, `expected vLLM request to reach stub server; stderr=${reached.stderr}`);
+assert.equal(capturedBodies[0]?.model, MODEL_ID, "wire request must carry the pinned vLLM model");
+assert.equal(
+  capturedBodies[0]?.reasoning_effort,
+  "medium",
+  "wire request must map launcher --thinking high to accepted effort medium",
+);
 
 // No silent fallback: a provider this launcher does not know must REFUSE, never quietly resolve to
 // the managed Vinci class. A lane that fails open forges independence — a result stamped with a
