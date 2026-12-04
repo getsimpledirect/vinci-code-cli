@@ -2295,6 +2295,182 @@ const cases = {
       d.close();
     }
   },
+  async B45(mode) {
+    const name = "B45 nested retry started from terminal agent_end settles cleanly on dispose or navigation (#175, #191)";
+    // Interleaving 1 (#175 + #191): dispose while nested request B is in retry backoff.
+    for (const pattern of ["await-runtime-dispose", "unawaited-runtime-dispose", "session-dispose"]) {
+      let nestedStarted = false;
+      let nestedPrompt;
+      let disposePromise;
+      let f;
+      f = await fixture(mode, {
+        baseDelayMs: 80,
+        async firstAgentEnd(event) {
+          if (event.willRetry || nestedStarted) return;
+          nestedStarted = true;
+          let bInRetry = false;
+          const unsubB = f.session.subscribe((ev) => {
+            if (ev.type === "auto_retry_start") bInRetry = true;
+          });
+          nestedPrompt = f.session.prompt("Complete nested request B.", { source: "interactive" });
+          try {
+            await assertWithin((async () => {
+              while (!bInRetry) await delay(5);
+            })(), 3_000, `${name} (${pattern}): nested B did not enter backoff`);
+          } finally {
+            unsubB();
+          }
+          if (pattern === "await-runtime-dispose") await f.runtime.dispose();
+          else if (pattern === "unawaited-runtime-dispose") disposePromise = f.runtime.dispose();
+          else f.session.dispose();
+        },
+      });
+      let completion;
+      try {
+        f.faux.setResponses([
+          connectionError(),
+          connectionError(),
+          fauxAssistantMessage("B must not retry after disposal."),
+        ]);
+        let aInRetry = false;
+        const unsubA = f.session.subscribe((ev) => {
+          if (ev.type === "auto_retry_start") aInRetry = true;
+        });
+        completion = f.session.prompt("Complete request A.");
+        try {
+          await assertWithin((async () => {
+            while (!aInRetry) await delay(5);
+          })(), 3_000, `${name} (${pattern}): request A did not enter backoff`);
+        } finally {
+          unsubA();
+        }
+        f.session.abortRetry();
+        await assertWithin(
+          Promise.allSettled([completion, nestedPrompt, disposePromise]),
+          4_000,
+          `${name} (${pattern}): prompts and disposal did not settle`,
+        );
+        // Wait 2x baseDelayMs to prove B's backoff timer was cancelled and never fired a 3rd call.
+        await delay(160);
+        assert.equal(f.faux.state.callCount, 2, `${name} (${pattern}): B must not retry after disposal`);
+        assert.deepEqual(f.extensionErrors, [], `${name} (${pattern}): no stale-context errors (#191)`);
+        assert.deepEqual(
+          f.outcomes().map((outcome) => outcome.state),
+          ["BLOCKED", "BLOCKED"],
+          `${name} (${pattern}): both B and A outcomes persisted before invalidation`,
+        );
+      } finally {
+        f.session.abortRetry();
+        await Promise.allSettled([completion, nestedPrompt, disposePromise]);
+        f.close();
+      }
+    }
+
+    // Interleaving 2 (#175): navigation from outside after nested B completes while outer A is still in flight.
+    let armed = false;
+    let startedNested = false;
+    let markBFinished;
+    const bFinished = new Promise((resolve) => { markBFinished = resolve; });
+    let openOuterGate;
+    const outerGate = new Promise((resolve) => { openOuterGate = resolve; });
+    let beforeTreeCalled = false;
+    let outcomesAtBeforeTree = -1;
+    let navDone = false;
+    let g;
+    g = await fixture(mode, {
+      baseDelayMs: 60_000,
+      async firstAgentEnd(event) {
+        if (!armed || event.willRetry || startedNested) return;
+        startedNested = true;
+        let bInRetry = false;
+        const unsubB = g.session.subscribe((ev) => {
+          if (ev.type === "auto_retry_start") bInRetry = true;
+        });
+        const bPrompt = g.session.prompt("Complete nested request B.", { source: "interactive" });
+        try {
+          await assertWithin((async () => {
+            while (!bInRetry) await delay(5);
+          })(), 3_000, `${name} (nav): nested B did not enter backoff`);
+        } finally {
+          unsubB();
+        }
+        g.session.abortRetry();
+        await assertWithin(bPrompt, 3_000, `${name} (nav): nested B did not settle`);
+        markBFinished();
+        await outerGate;
+      },
+      configureExtension(pi) {
+        pi.on("session_before_tree", () => {
+          if (!armed) return;
+          beforeTreeCalled = true;
+          outcomesAtBeforeTree = g.outcomes().length;
+        });
+      },
+    });
+    let completion2;
+    try {
+      g.faux.setResponses([
+        fauxAssistantMessage("Seed read-only task is complete."),
+        connectionError(),
+        connectionError(),
+      ]);
+      await g.session.prompt("Seed branch.");
+      const targetId = g.session.sessionManager.getLeafId();
+      const priorOutcomes = g.outcomes();
+      assert.equal(priorOutcomes.length, 1, `${name} (nav): seed outcome recorded`);
+
+      let aInRetry = false;
+      const unsubA = g.session.subscribe((ev) => {
+        if (ev.type === "auto_retry_start") aInRetry = true;
+      });
+      armed = true;
+      completion2 = g.session.prompt("Complete request A.");
+      try {
+        await assertWithin((async () => {
+          while (!aInRetry) await delay(5);
+        })(), 3_000, `${name} (nav): request A did not enter backoff`);
+      } finally {
+        unsubA();
+      }
+      g.session.abortRetry();
+      await assertWithin(bFinished, 4_000, `${name} (nav): nested B did not finish inside A's handler`);
+
+      const navP = g.session.navigateTree(targetId).then((res) => {
+        navDone = true;
+        return res;
+      });
+      await delay(50);
+      assert.equal(beforeTreeCalled, false, `${name} (nav): navigateTree must wait for outer A delivery after B finished`);
+      assert.equal(navDone, false, `${name} (nav): navigateTree must stay pending until outer A settles`);
+
+      openOuterGate();
+      const [navResult] = await assertWithin(
+        Promise.all([navP, completion2]),
+        4_000,
+        `${name} (nav): navigateTree and outer A did not finish`,
+      );
+      assert.equal(navResult.cancelled, false);
+      assert.equal(beforeTreeCalled, true);
+      assert.equal(outcomesAtBeforeTree, priorOutcomes.length + 2, `${name} (nav): B and A both persisted on A's branch before session_before_tree`);
+      assert.equal(g.session.sessionManager.getLeafId(), targetId, `${name} (nav): active leaf moved to targetId`);
+      assert.deepEqual(g.outcomes(), priorOutcomes, `${name} (nav): destination branch excludes A's outcome`);
+
+      const allOutcomeEntries = g.session.sessionManager
+        .getEntries()
+        .filter((entry) => entry.type === "custom" && entry.customType === "vinci-task-outcome");
+      assert.equal(allOutcomeEntries.length, 3, `${name} (nav): seed, B, and A outcomes exist in session tree`);
+      assert.deepEqual(
+        allOutcomeEntries.map((entry) => entry.data.state),
+        ["DONE", "BLOCKED", "BLOCKED"],
+      );
+      assert.deepEqual(g.extensionErrors, [], `${name} (nav): zero extension errors`);
+    } finally {
+      openOuterGate();
+      g.session.abortRetry();
+      await completion2?.catch(() => {});
+      g.close();
+    }
+  },
 };
 
 let failures = 0;
