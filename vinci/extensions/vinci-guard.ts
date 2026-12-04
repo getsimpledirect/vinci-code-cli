@@ -2139,9 +2139,12 @@ export default function (pi: ExtensionAPI) {
   let buildNetworkApprovedForSession = false;
 
   pi.on("input", async (event, ctx) => {
+    const isUserSource = event.source === "interactive" || event.source === "rpc";
     latestUserRequest = event.text?.trim() ?? "";
-    gitCheckpointApproved = userAskedForGitCheckpoint(latestUserRequest);
-    if (event.source !== "extension" && !event.streamingBehavior && event.text?.trim()) {
+    // Only interactive/RPC user inputs can grant git checkpoint approval (#153).
+    // Extension-sourced or unknown-source inputs always clear prior approval (fail closed).
+    gitCheckpointApproved = isUserSource && userAskedForGitCheckpoint(latestUserRequest);
+    if (isUserSource && !event.streamingBehavior && latestUserRequest) {
       gitCheckpointDeclined = false;
       newTaskPending = true;
     }
