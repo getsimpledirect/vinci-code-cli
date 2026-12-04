@@ -101,7 +101,7 @@ function regressionCheck(name, condition) {
 }
 
 async function checkpointChecks(onlyCase) {
-  for (const name of ["D1", "D2", "D3", "D4", "D5", "P1", "P2", "K1", "K2", "K-F1-extension-interactive", "K-F1-extension-headless", "K-F1-streaming-interactive", "K-F1-streaming-headless", "V1", "V2"]) {
+  for (const name of ["D1", "D2", "D3", "D4", "D5", "P1", "P2", "K1", "K2", "K-F1-extension-interactive", "K-F1-extension-headless", "K-F1-streaming-interactive", "K-F1-streaming-headless", "K-153-extension-interactive", "K-153-extension-headless", "K-153-extension-clears-approval", "K-153-rpc-allowed", "K-153-unknown-source-blocked", "V1", "V2"]) {
     if (onlyCase && name !== onlyCase) continue;
     const taskId = `p4i8-${name}`;
     const localHandlers = {};
@@ -133,7 +133,7 @@ async function checkpointChecks(onlyCase) {
       now: new Date("2026-11-06T00:00:00Z"),
     });
     hardStop.clearVinciHardStop(taskId);
-    await input(name === "P2" || name.startsWith("K-F1-") ? "Commit the change" : "Fix the failing test");
+    await input(name === "P2" || name.startsWith("K-F1-") || name === "K-153-extension-clears-approval" ? "Commit the change" : "Fix the failing test");
     await emit("agent_start", {});
     assert.equal(hardStop.getVinciHardStop(taskId), undefined, `${name}: clean task has no earlier stop`);
     const baseline = build();
@@ -165,7 +165,7 @@ async function checkpointChecks(onlyCase) {
       assert.equal(selectCount, 1, "D3: repeat must not prompt again");
       assert.equal(hardStop.getVinciHardStop(taskId), undefined, "D3: repeat records no hard stop");
       assert.equal(build().gitCheckpointDecline?.count, 1, "D3: repeat does not count as another decline");
-      // An extension or mid-stream input that asks for a commit still grants approval: base behaviour, public issue #153, not asserted here.
+      // Extension-sourced or mid-stream inputs cannot approve checkpoints or re-arm a declined prompt (#153).
       for (const extra of [{ source: "extension" }, { streamingBehavior: "steer" }]) {
         await input("keep going", extra);
         await emit("agent_start", {});
@@ -173,6 +173,11 @@ async function checkpointChecks(onlyCase) {
         assert.equal(selectCount, 1, "D3: non-task input does not re-arm the prompt");
         assert.equal(build().gitCheckpointDecline?.count, 1, "D3: non-task input preserves the note");
       }
+      await input("Commit and push the changes", { source: "extension" });
+      await emit("agent_start", {});
+      assert.equal((await commit())?.block, true, "D3: extension-sourced commit request cannot approve or bypass decline (#153)");
+      assert.equal(selectCount, 1, "D3: extension-sourced commit request does not re-arm the prompt");
+      assert.equal(build().gitCheckpointDecline?.count, 1, "D3: extension-sourced commit request preserves the note");
       await input("continue");
       await emit("agent_start", {});
       assert.equal(build().gitCheckpointDecline, undefined, "D3: typed continue starts a new task");
@@ -210,6 +215,34 @@ async function checkpointChecks(onlyCase) {
       assert.equal(selectCount, promptsBefore + (localCtx.hasUI ? 1 : 0), `${name}: expected prompt count after approval clears`);
       assert.equal(hardStop.getVinciHardStop(taskId)?.source, localCtx.hasUI ? undefined : "guard", `${name}: expected refusal source`);
       if (!localCtx.hasUI) assert.match(result.reason, /no UI to confirm/, `${name}: headless checkpoint refusal`);
+    } else if (name === "K-153-extension-interactive") {
+      await input("Commit and push the changes", { source: "extension" });
+      assert.equal((await commit())?.block, true, `${name}: extension input asking to commit must still prompt`);
+      assert.equal(selectCount, 1, `${name}: extension input must prompt once`);
+      await input("Commit the change", { source: "extension", streamingBehavior: "steer" });
+      assert.equal((await commit())?.block, true, `${name}: extension steer asking to commit stays blocked after decline`);
+      assert.equal(selectCount, 1, `${name}: extension steer does not re-arm declined prompt`);
+    } else if (name === "K-153-extension-headless") {
+      await input("Commit the changes", { source: "extension" });
+      const result = await commit();
+      assert.equal(result?.block, true, `${name}: headless extension commit request must be blocked`);
+      assert.match(result.reason, /no UI to confirm/, `${name}: headless refusal reason`);
+      assert.equal(hardStop.getVinciHardStop(taskId)?.source, "guard", `${name}: expected guard hard stop`);
+    } else if (name === "K-153-extension-clears-approval") {
+      assert.equal(await commit(), undefined, `${name}: approved interactive commit passes initially`);
+      await input("Commit the change", { source: "extension" });
+      const result = await commit();
+      assert.equal(result?.block, true, `${name}: extension input clears prior approval even when asking to commit`);
+      assert.equal(selectCount, 1, `${name}: prompts after extension clears approval`);
+    } else if (name === "K-153-rpc-allowed") {
+      await input("Commit the change", { source: "rpc" });
+      assert.equal(await commit(), undefined, `${name}: rpc user input can still grant git checkpoint approval`);
+      assert.equal(selectCount, 0, `${name}: rpc request requires no confirmation prompt`);
+    } else if (name === "K-153-unknown-source-blocked") {
+      await input("Commit the change", { source: undefined });
+      const result = await commit();
+      assert.equal(result?.block, true, `${name}: unknown source fails closed on git checkpoint approval`);
+      assert.equal(selectCount, 1, `${name}: prompts when source is missing/unknown`);
     } else if (name === "V1") {
       assert.equal("gitCheckpointDecline" in baseline, false, "V1: old outcome has no new field");
       assert.equal(taskOutcome.isVinciTaskOutcome(baseline), true, "V1: old outcome still validates");
