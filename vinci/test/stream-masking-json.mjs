@@ -3055,3 +3055,75 @@ test("json #226: session header line passes through masking when masking is on",
 	assert.equal(unmaskedRun.exitCode, 0);
 	assert.deepEqual(unmaskedRun.events[0], header);
 });
+
+test("json: every remaining AgentEvent and AgentSessionEvent masks secrets and preserves sibling fields", async () => {
+	const token = inlineToken();
+	const noTextEvents = [
+		{ type: "agent_start" },
+		{ type: "turn_start" },
+		{ type: "compaction_start", reason: "threshold", tokens: 1234 },
+		{ type: "thinking_level_changed", level: "high" },
+	];
+	const secretEvents = [
+		{ type: "tool_hooks_start", toolCallId: "tc-hook-1", toolName: `tool-${token}` },
+		{ type: "queue_update", steering: [`steer-${token}`, "safe-steer"], followUp: [`follow-${token}`, "safe-follow"] },
+		{
+			type: "entry_appended",
+			entry: {
+				type: "custom",
+				customType: "vinci-note",
+				id: "ent-1",
+				parentId: null,
+				timestamp: "2026-01-01T00:00:00.000Z",
+				data: { note: `secret=${token}`, count: 42 },
+			},
+		},
+		{ type: "session_info_changed", name: `session-${token}` },
+		{
+			type: "compaction_end",
+			reason: "overflow",
+			result: { summary: `summary ${token}`, firstKeptEntryId: "ent-0", tokensBefore: 5000 },
+			aborted: false,
+			willRetry: true,
+			errorMessage: `compaction-err ${token}`,
+		},
+		{ type: "auto_retry_start", attempt: 2, maxAttempts: 5, delayMs: 250, errorMessage: `retry ${token}` },
+		{ type: "auto_retry_end", success: false, attempt: 3, finalError: `final ${token}` },
+	];
+
+	const out = await runJson([...noTextEvents, ...secretEvents]);
+	assert.equal(out.exitCode, 0);
+	assertNoRawSecret(out.stdout, token, "json remaining session events");
+	for (const expected of noTextEvents) {
+		assert.deepEqual(
+			out.events.find((e) => e.type === expected.type),
+			expected,
+			`json no-model-text ${expected.type} stays intact`,
+		);
+	}
+	const byType = Object.fromEntries(out.events.map((e) => [e.type, e]));
+	assert.equal(byType.tool_hooks_start.toolCallId, "tc-hook-1");
+	assert.ok(byType.tool_hooks_start.toolName.includes(PLACEHOLDER));
+	assert.equal(byType.queue_update.steering[1], "safe-steer");
+	assert.ok(byType.queue_update.steering[0].includes(PLACEHOLDER));
+	assert.equal(byType.queue_update.followUp[1], "safe-follow");
+	assert.ok(byType.queue_update.followUp[0].includes(PLACEHOLDER));
+	assert.equal(byType.entry_appended.entry.id, "ent-1");
+	assert.equal(byType.entry_appended.entry.data.count, 42);
+	assert.ok(byType.entry_appended.entry.data.note.includes(PLACEHOLDER));
+	assert.ok(byType.session_info_changed.name.includes(PLACEHOLDER));
+	assert.equal(byType.compaction_end.reason, "overflow");
+	assert.equal(byType.compaction_end.aborted, false);
+	assert.equal(byType.compaction_end.willRetry, true);
+	assert.equal(byType.compaction_end.result.firstKeptEntryId, "ent-0");
+	assert.equal(byType.compaction_end.result.tokensBefore, 5000);
+	assert.ok(byType.compaction_end.result.summary.includes(PLACEHOLDER));
+	assert.ok(byType.compaction_end.errorMessage.includes(PLACEHOLDER));
+	assert.equal(byType.auto_retry_start.attempt, 2);
+	assert.equal(byType.auto_retry_start.maxAttempts, 5);
+	assert.equal(byType.auto_retry_start.delayMs, 250);
+	assert.ok(byType.auto_retry_start.errorMessage.includes(PLACEHOLDER));
+	assert.equal(byType.auto_retry_end.success, false);
+	assert.equal(byType.auto_retry_end.attempt, 3);
+	assert.ok(byType.auto_retry_end.finalError.includes(PLACEHOLDER));
+});
