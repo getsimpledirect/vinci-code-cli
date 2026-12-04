@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { createTsxSafeTmpDir } from "./launcher-diagnostics.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const launcher = resolve(root, "vinci/bin/vinci");
@@ -15,6 +16,7 @@ async function launch(args, model) {
   const temporaryRoot = process.env.TMPDIR || tmpdir();
   mkdirSync(temporaryRoot, { recursive: true });
   const directory = mkdtempSync(join(temporaryRoot, "fortissimo-launcher-"));
+  const tsxTmp = createTsxSafeTmpDir(directory);
   const home = join(directory, "home");
   const agent = join(directory, "agent");
   mkdirSync(home);
@@ -27,7 +29,7 @@ async function launch(args, model) {
           PATH: process.env.PATH,
           LANG: process.env.LANG ?? "C.UTF-8",
           HOME: home,
-          TMPDIR: directory,
+          TMPDIR: tsxTmp.dir,
           VINCI_CODING_AGENT_DIR: agent,
           PI_CODING_AGENT_DIR: agent,
           VINCI_PROVIDER: "vinci",
@@ -74,6 +76,7 @@ async function launch(args, model) {
       child.stdin.write(`${JSON.stringify({ id: "fortissimo-state", type: "get_state" })}\n`);
     });
   } finally {
+    tsxTmp.cleanup();
     rmSync(directory, { recursive: true, force: true });
   }
 }
