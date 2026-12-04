@@ -645,8 +645,10 @@ async function resolveManifest(home, force) {
 		});
 		return manifest;
 	} catch (error) {
-		const cached = await cachedManifest(home);
-		if (cached) return cached;
+		if (!force) {
+			const cached = await cachedManifest(home);
+			if (cached) return cached;
+		}
 		throw error;
 	}
 }
@@ -726,7 +728,23 @@ async function checkNow() {
 	const home = updaterHome();
 	const version = await currentVersion(home);
 	if (!version) fail("Vinci Code has no active version. Re-run the installer.");
-	const manifest = await resolveManifest(home, true);
+	let manifest;
+	try {
+		manifest = await resolveManifest(home, true);
+	} catch (error) {
+		let cached;
+		try {
+			cached = await cachedManifest(home);
+		} catch {
+			cached = undefined;
+		}
+		console.error(`[vinci update] Could not refresh update manifest: ${error.message}`);
+		console.error(`Installed: ${version}`);
+		if (cached) {
+			console.error(`Last known: ${cached.signed.version} (${cached.signed.channel}, cached)`);
+		}
+		return 1;
+	}
 	const required = updateRequired(version, manifest);
 	console.log(`Installed: ${version}`);
 	console.log(`Available: ${manifest.signed.version} (${manifest.signed.channel})`);

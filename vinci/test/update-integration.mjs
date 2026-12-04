@@ -380,6 +380,78 @@ try {
   assert.equal(linkedVersion("previous"), "0.0.09");
 
   assert.match(run(join(binDir, "vinci"), ["update", "--check"]).stdout, /Update: current/);
+  {
+    const cachePath = join(home, "cache", "manifest.json");
+    assert.equal(existsSync(cachePath), true, "expected cached manifest after successful check");
+    const networkEnvironment = {
+      ...environment,
+      VINCI_UPDATE_MANIFEST_URL: "https://vinci-assets.s3.ca-central-1.amazonaws.com/vinci-code/manifest-beta.json",
+    };
+
+    const offlineCheck = spawnSync(join(binDir, "vinci"), ["update", "--check"], {
+      cwd: root,
+      encoding: "utf8",
+      env: { ...networkEnvironment, PI_OFFLINE: "1" },
+    });
+    assert.equal(offlineCheck.status, 1, "explicit check must exit non-zero when PI_OFFLINE=1");
+    assert.doesNotMatch(offlineCheck.stdout + offlineCheck.stderr, /\bcurrent\b/i);
+    assert.match(offlineCheck.stderr, /Could not refresh update manifest/i);
+    assert.match(offlineCheck.stderr, /offline|network access is disabled/i);
+    assert.match(offlineCheck.stderr, /Installed:\s*0\.0\.10\b/);
+    assert.match(offlineCheck.stderr, /Last known:\s*0\.0\.10\b.*cached/i);
+
+    const offlineFlagCheck = spawnSync(process.execPath, [join(home, "updater", "update.mjs"), "check", "--offline"], {
+      cwd: root,
+      encoding: "utf8",
+      env: networkEnvironment,
+    });
+    assert.equal(offlineFlagCheck.status, 1, "explicit check --offline must exit non-zero");
+    assert.doesNotMatch(offlineFlagCheck.stdout + offlineFlagCheck.stderr, /\bcurrent\b/i);
+    assert.match(offlineFlagCheck.stderr, /Could not refresh update manifest/i);
+    assert.match(offlineFlagCheck.stderr, /offline|network access is disabled/i);
+    assert.match(offlineFlagCheck.stderr, /Installed:\s*0\.0\.10\b/);
+    assert.match(offlineFlagCheck.stderr, /Last known:\s*0\.0\.10\b.*cached/i);
+
+    const originalManifest = readFileSync(manifestPath, "utf8");
+    try {
+      const badManifest = JSON.parse(originalManifest);
+      badManifest.signed.version = "9.9.9";
+      writeFileSync(manifestPath, `${JSON.stringify(badManifest, null, 2)}\n`);
+
+      const badSigCheck = spawnSync(join(binDir, "vinci"), ["update", "--check"], {
+        cwd: root,
+        encoding: "utf8",
+        env: environment,
+      });
+      assert.equal(badSigCheck.status, 1, "explicit check must exit non-zero on bad manifest signature");
+      assert.doesNotMatch(badSigCheck.stdout + badSigCheck.stderr, /\bcurrent\b/i);
+      assert.match(badSigCheck.stderr, /Could not refresh update manifest/i);
+      assert.match(badSigCheck.stderr, /signature verification failed/i);
+      assert.match(badSigCheck.stderr, /Installed:\s*0\.0\.10\b/);
+      assert.match(badSigCheck.stderr, /Last known:\s*0\.0\.10\b.*cached/i);
+
+      const badSigUpdate = spawnSync(join(binDir, "vinci"), ["update"], {
+        cwd: root,
+        encoding: "utf8",
+        env: environment,
+      });
+      assert.equal(badSigUpdate.status, 1, "explicit update must exit non-zero on bad manifest signature");
+      assert.doesNotMatch(badSigUpdate.stdout + badSigUpdate.stderr, /\bcurrent\b/i);
+      assert.match(badSigUpdate.stderr, /signature verification failed/i);
+      assert.equal(linkedVersion("current"), "0.0.10");
+
+      const launchCached = spawnSync(process.execPath, [join(home, "updater", "update.mjs"), "before-launch"], {
+        cwd: root,
+        encoding: "utf8",
+        env: environment,
+      });
+      assert.equal(launchCached.status, 0, "launch-time before-launch still falls back to cached manifest silently");
+      assert.equal(launchCached.stderr, "");
+      assert.equal(linkedVersion("current"), "0.0.10");
+    } finally {
+      writeFileSync(manifestPath, originalManifest);
+    }
+  }
   assert.match(run(join(binDir, "vinci"), ["rollback"]).stdout, /Rolled back to Vinci Code 0\.0\.09/);
   assert.equal(linkedVersion("current"), "0.0.09");
   assert.equal(run(join(binDir, "vinci"), ["--payload-version"]).stdout.trim(), "0.0.09");
