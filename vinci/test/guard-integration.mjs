@@ -1195,6 +1195,76 @@ try {
     assert.ok(!writableRoots.includes(join(realpathSync.native(physicalRoot), "a", "p")), "the OS sandbox roots exclude the cwd's lexical spelling");
     assert.equal(toolDefinitions.vinciSandboxWriteGranted(physicalProject, `${physicalProject}/not-yet/../granted`), false, "the sandbox refuses a .. after a missing component");
     assert.equal(toolDefinitions.vinciSandboxWriteGranted(physicalProject, `${physicalProject}/granted`), true, "the sandbox grants a plain in-project path");
+    // #184: grant-map keys, raw `link/..` config grants, and wrapped command execution all resolve cwd/grants physically.
+    {
+      const sandboxCore = await loader.import(resolve(here, "../../packages/coding-agent/dist/core/vinci-sandbox.js"), { default: false });
+      const physicalP = join(physicalDeep, "p");
+      const lexicalP = join(realpathSync.native(physicalRoot), "a", "p");
+      const mapGrantDir = join(physicalRoot, "outside", "spelled-grant-dir");
+      const mapGrantFile = join(physicalRoot, "outside", "spelled-grant-file");
+      mkdirSync(mapGrantDir, { recursive: true });
+      writeFileSync(mapGrantFile, "grant");
+      try {
+        sandboxCore.vinciResetSandboxPermissions();
+        sandboxCore.vinciGrantWriteDirectory(spelledCwd, mapGrantDir);
+        assert.equal(sandboxCore.vinciSandboxWriteGranted(physicalP, join(mapGrantDir, "inside.txt")), true, "grant-map directory key resolves symlinked cwd to physical project root");
+        sandboxCore.vinciGrantWriteFile(physicalP, mapGrantFile);
+        assert.equal(sandboxCore.vinciSandboxWriteGranted(spelledCwd, mapGrantFile), true, "grant-map file key under physical root matches symlinked cwd");
+      } finally {
+        sandboxCore.vinciResetSandboxPermissions();
+      }
+
+      // Raw `link/..` grants in launch config must follow the link physically rather than collapsing `..` lexically.
+      mkdirSync(join(deep, "raw-cfg-dir"), { recursive: true });
+      mkdirSync(join(physicalRoot, "a", "raw-cfg-dir"), { recursive: true });
+      writeFileSync(join(deep, "raw-cfg-file"), "phys");
+      writeFileSync(join(physicalRoot, "a", "raw-cfg-file"), "lex");
+      const prevRoots = process.env.VINCI_SANDBOX_WRITE_ROOTS;
+      const prevFiles = process.env.VINCI_SANDBOX_WRITE_FILES;
+      try {
+        sandboxCore.vinciResetSandboxPermissions();
+        process.env.VINCI_SANDBOX_WRITE_ROOTS = JSON.stringify([`${join(physicalRoot, "a", "link")}/../raw-cfg-dir`]);
+        process.env.VINCI_SANDBOX_WRITE_FILES = JSON.stringify([`${join(physicalRoot, "a", "link")}/../raw-cfg-file`]);
+        assert.equal(sandboxCore.vinciSandboxWriteGranted(physicalProject, join(physicalDeep, "raw-cfg-dir", "item.txt")), true, "configured raw link/.. directory grant resolves physically");
+        assert.equal(sandboxCore.vinciSandboxWriteGranted(physicalProject, join(realpathSync.native(physicalRoot), "a", "raw-cfg-dir", "item.txt")), false, "configured raw link/.. directory grant does not unlock lexical sibling");
+        assert.equal(sandboxCore.vinciSandboxWriteGranted(physicalProject, join(physicalDeep, "raw-cfg-file")), true, "configured raw link/.. file grant resolves physically");
+        assert.equal(sandboxCore.vinciSandboxWriteGranted(physicalProject, join(realpathSync.native(physicalRoot), "a", "raw-cfg-file")), false, "configured raw link/.. file grant does not unlock lexical sibling");
+      } finally {
+        if (prevRoots === undefined) delete process.env.VINCI_SANDBOX_WRITE_ROOTS; else process.env.VINCI_SANDBOX_WRITE_ROOTS = prevRoots;
+        if (prevFiles === undefined) delete process.env.VINCI_SANDBOX_WRITE_FILES; else process.env.VINCI_SANDBOX_WRITE_FILES = prevFiles;
+        sandboxCore.vinciResetSandboxPermissions();
+      }
+
+      // Running vinciSandboxWrap from a symlinked cwd confines writes to the physical project root.
+      const prevCode = process.env.VINCI_CODE;
+      const prevNoSandbox = process.env.VINCI_NO_SANDBOX;
+      const wrapperHome = join(physicalRoot, "wrapper-home");
+      mkdirSync(wrapperHome, { recursive: true });
+      try {
+        process.env.VINCI_CODE = "1";
+        delete process.env.VINCI_NO_SANDBOX;
+        const wrappedCurrent = sandboxCore.vinciSandboxWrap("true", spelledCwd);
+        assert.ok(wrappedCurrent.includes(physicalP), "wrapper profile/command names the physical project root for symlinked cwd");
+        assert.ok(!wrappedCurrent.includes(lexicalP), "wrapper profile/command excludes the lexical spelling of symlinked cwd");
+        if (process.platform === "darwin" && existsSync("/usr/bin/sandbox-exec")) {
+          const wrappedOk = sandboxCore.vinciSandboxWrap("echo ok > wrapped-physical.txt", spelledCwd);
+          execFileSync("/bin/bash", ["--noprofile", "--norc", "-c", wrappedOk], { cwd: spelledCwd, timeout: 10000, env: { ...localShellEnv, HOME: wrapperHome }, stdio: "pipe" });
+          assert.equal(readFileSync(join(physicalP, "wrapped-physical.txt"), "utf8"), "ok\n", "wrapped command from symlinked cwd can write inside physical project");
+          let lexicalFailed = false;
+          try {
+            const wrappedLex = sandboxCore.vinciSandboxWrap(`echo no > '${join(lexicalP, "wrapped-lexical.txt")}'`, spelledCwd);
+            execFileSync("/bin/bash", ["--noprofile", "--norc", "-c", wrappedLex], { cwd: spelledCwd, timeout: 10000, env: { ...localShellEnv, HOME: wrapperHome }, stdio: "pipe" });
+          } catch {
+            lexicalFailed = true;
+          }
+          assert.equal(lexicalFailed, true, "wrapped command from symlinked cwd cannot write to lexical sibling outside physical project");
+          assert.equal(existsSync(join(lexicalP, "wrapped-lexical.txt")), false, "wrapped command left lexical sibling untouched");
+        }
+      } finally {
+        if (prevCode === undefined) delete process.env.VINCI_CODE; else process.env.VINCI_CODE = prevCode;
+        if (prevNoSandbox === undefined) delete process.env.VINCI_NO_SANDBOX; else process.env.VINCI_NO_SANDBOX = prevNoSandbox;
+      }
+    }
     // A protected startup file that is a dangling link is protected at its PHYSICAL future destination.
     const readlinkSafe = (path) => { try { return readlinkSync(path); } catch { return undefined; } };
     const fakeHome = join(physicalRoot, "home");
