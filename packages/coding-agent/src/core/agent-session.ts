@@ -337,6 +337,7 @@ export class AgentSession {
 	/** Messages held until this request's retry finishes or is cancelled. */
 	private _heldRetryAgentEndMessages: AgentMessage[] | undefined = undefined;
 	private _heldRetrySourceLeafId: string | null | undefined = undefined;
+	private _heldRetryBranchRevision: number | undefined = undefined;
 	private _heldRetryAgentEndRelease: Promise<void> | undefined = undefined;
 	/** Retry generation when the current run's agent_end was held; a later settle changes it. */
 	private _heldRetryGeneration: number | undefined = undefined;
@@ -665,7 +666,9 @@ export class AgentSession {
 		this._heldRetryAgentEndMessages = undefined;
 		const sourceLeafId =
 			this._heldRetrySourceLeafId !== undefined ? this._heldRetrySourceLeafId : this.sessionManager.getLeafId();
+		const sourceBranchRevision = this._heldRetryBranchRevision ?? this.sessionManager.getBranchRevision();
 		this._heldRetrySourceLeafId = undefined;
+		this._heldRetryBranchRevision = undefined;
 		// Publish the delivery before any handler runs: a handler that disposes synchronously must
 		// still see it in flight.
 		let settle!: { resolve: () => void; reject: (error: unknown) => void };
@@ -688,6 +691,7 @@ export class AgentSession {
 					messages: held.length > 0 ? held : fallback,
 					willRetry: false,
 					sourceLeafId,
+					sourceBranchRevision,
 					// [vinci] Say why the pending retry ended, so the receipt names it (#166).
 					...(retryCancelled ? { retryCancelled } : {}),
 				}),
@@ -810,11 +814,14 @@ export class AgentSession {
 				this._heldRetryGeneration ??= this._retryGeneration;
 				this._heldRetryAgentEndMessages = [...(held ?? []), ...event.messages];
 				this._heldRetrySourceLeafId = this.sessionManager.getLeafId();
+				this._heldRetryBranchRevision = this.sessionManager.getBranchRevision();
 				await this._extensionRunner.emit({ type: "agent_end", messages: event.messages, willRetry: true });
 			} else {
 				this._heldRetryAgentEndMessages = undefined;
 				this._heldRetrySourceLeafId = undefined;
+				this._heldRetryBranchRevision = undefined;
 				const sourceLeafId = this.sessionManager.getLeafId();
+				const sourceBranchRevision = this.sessionManager.getBranchRevision();
 				const emitFinal = () =>
 					this._extensionRunner.emit({
 						type: "agent_end",
@@ -823,6 +830,7 @@ export class AgentSession {
 						heldRunMessages: held,
 						exhaustedRetryTries: this._exhaustedRetryTries(event),
 						sourceLeafId,
+						sourceBranchRevision,
 					});
 				// Every terminal agent_end delivery is tracked so disposal, teardown, compaction, and
 				// tree navigation wait for in-flight handlers (bounded) before changing session state.
@@ -3345,6 +3353,7 @@ export class AgentSession {
 		if (!held || held.length === 0) return false;
 		this._heldRetryAgentEndMessages = undefined;
 		this._heldRetrySourceLeafId = undefined;
+		this._heldRetryBranchRevision = undefined;
 		this._heldRetryGeneration = undefined;
 		try {
 			this._retryAbortController?.abort();

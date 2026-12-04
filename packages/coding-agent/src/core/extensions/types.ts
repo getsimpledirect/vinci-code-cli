@@ -751,6 +751,9 @@ export interface AgentEndEvent {
 	/** [vinci] Leaf id of the session branch when this run ended, so a stalled terminal handler
 	 *  that finishes after tree navigation can persist its entry on the run's own branch (#192). */
 	sourceLeafId?: string | null;
+	/** [vinci] Monotonic branch-navigation revision when this run ended, detecting navigation
+	 *  onto descendant branches below sourceLeafId without affecting non-navigated appends (#192). */
+	sourceBranchRevision?: number;
 }
 
 /** [vinci] Fired synchronously during an emergency dead-terminal exit when a retryable run's

@@ -33,6 +33,7 @@ describe("regression #192: off-branch custom entries keep active leaf", () => {
 		});
 
 		const sm = SessionManager.create(tempDir, sessionDir);
+		expect(sm.getBranchRevision()).toBe(0);
 		const targetUserId = sm.appendMessage({
 			role: "user",
 			content: [{ type: "text", text: "Seed turn" }],
@@ -47,12 +48,14 @@ describe("regression #192: off-branch custom entries keep active leaf", () => {
 		});
 		const sourceAssistantId = sm.appendMessage(fauxAssistantMessage("Source done"));
 		expect(sm.getLeafId()).toBe(sourceAssistantId);
+		expect(sm.getBranchRevision()).toBe(0);
 
 		// Navigate back to the seed branch (destination).
 		sm.branch(targetAssistantId);
 		expect(sm.getLeafId()).toBe(targetAssistantId);
+		expect(sm.getBranchRevision()).toBe(1);
 
-		// Appending onto sourceAssistantId with keepLeaf must persist to disk without moving leafId.
+		// Appending onto sourceAssistantId with keepLeaf must persist to disk without moving leafId or branchRevision.
 		const lateEntryId = sm.appendCustomEntry(
 			"vinci-task-outcome",
 			{ state: "BLOCKED", reason: "late outcome" },
@@ -60,6 +63,13 @@ describe("regression #192: off-branch custom entries keep active leaf", () => {
 		);
 
 		expect(sm.getLeafId()).toBe(targetAssistantId);
+		expect(sm.getBranchRevision()).toBe(1);
+		sm.branchWithSummary(sourceAssistantId, "Summary");
+		expect(sm.getBranchRevision()).toBe(2);
+		sm.resetLeaf();
+		expect(sm.getBranchRevision()).toBe(3);
+		sm.branch(targetAssistantId);
+		expect(sm.getBranchRevision()).toBe(4);
 		expect(sm.getBranch().map((e) => e.id)).toEqual([targetUserId, targetAssistantId]);
 		expect(sm.getBranch(lateEntryId).map((e) => e.id)).toEqual([
 			targetUserId,
@@ -163,14 +173,15 @@ describe("regression #192: off-branch custom entries keep active leaf", () => {
 			fauxAssistantMessage("", { stopReason: "error", errorMessage: "Connection error." }),
 		]);
 
-		// Direct terminal delivery stamps sourceLeafId to the branch's current leaf.
+		// Direct terminal delivery stamps sourceLeafId and sourceBranchRevision to the branch's current state.
 		await runtime.session.prompt("Direct turn");
 		const directLeafId = runtime.session.sessionManager.getLeafId();
 		expect(directLeafId).toBeTruthy();
 		expect(capturedEndEvents.at(-1)?.willRetry).toBe(false);
 		expect(capturedEndEvents.at(-1)?.sourceLeafId).toBe(directLeafId);
+		expect(capturedEndEvents.at(-1)?.sourceBranchRevision).toBe(0);
 
-		// Held retry delivery captures sourceLeafId when held and delivers it after abortRetry().
+		// Held retry delivery captures sourceLeafId and sourceBranchRevision when held and delivers them after abortRetry().
 		let inRetry = false;
 		const unsub = runtime.session.subscribe((ev) => {
 			if (ev.type === "auto_retry_start") inRetry = true;
@@ -188,9 +199,11 @@ describe("regression #192: off-branch custom entries keep active leaf", () => {
 		const terminalRetryEvent = capturedEndEvents.at(-1);
 		expect(terminalRetryEvent?.willRetry).toBe(false);
 		expect(terminalRetryEvent?.sourceLeafId).toBe(retryLeafId);
+		expect(terminalRetryEvent?.sourceBranchRevision).toBe(0);
 
-		// Navigate back to directLeafId and verify pi.appendEntry with keepLeaf does not move leafId or emit entry_appended.
+		// Navigate back to directLeafId and verify branch revision advances and keepLeaf skips entry_appended.
 		await runtime.session.navigateTree(directLeafId!);
+		expect(runtime.session.sessionManager.getBranchRevision()).toBe(1);
 		const entryAppendedEvents: string[] = [];
 		runtime.session.subscribe((ev) => {
 			if (ev.type === "entry_appended") entryAppendedEvents.push(ev.entry.id);

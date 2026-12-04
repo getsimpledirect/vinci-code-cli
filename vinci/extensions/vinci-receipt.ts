@@ -584,7 +584,13 @@ export default function (pi: ExtensionAPI) {
   function recordAgentEnd(
     event: Pick<
       AgentEndEvent,
-      "messages" | "willRetry" | "heldRunMessages" | "exhaustedRetryTries" | "retryCancelled" | "sourceLeafId"
+      | "messages"
+      | "willRetry"
+      | "heldRunMessages"
+      | "exhaustedRetryTries"
+      | "retryCancelled"
+      | "sourceLeafId"
+      | "sourceBranchRevision"
     >,
     ctx: ExtensionContext,
     deadlineMs?: number,
@@ -599,11 +605,16 @@ export default function (pi: ExtensionAPI) {
     const runMessages = mergeRunMessages(event.heldRunMessages ?? [], event.messages);
     const sourceLeafId = typeof event.sourceLeafId === "string" ? event.sourceLeafId : undefined;
     const currentBranch = ctx.sessionManager.getBranch();
+    const branchChangedSinceEnd =
+      event.sourceBranchRevision !== undefined &&
+      typeof ctx.sessionManager.getBranchRevision === "function" &&
+      ctx.sessionManager.getBranchRevision() !== event.sourceBranchRevision &&
+      ctx.sessionManager.getLeafId?.() !== sourceLeafId;
     const navigatedAway =
       sourceLeafId !== undefined &&
       typeof ctx.sessionManager.getEntry === "function" &&
       ctx.sessionManager.getEntry(sourceLeafId) !== undefined &&
-      !currentBranch.some((entry) => entry.id === sourceLeafId);
+      (!currentBranch.some((entry) => entry.id === sourceLeafId) || branchChangedSinceEnd);
     const messages = taskMessages(ctx, runMessages, navigatedAway ? sourceLeafId : undefined);
     const branchPriorOutcome = navigatedAway ? latestOutcome(ctx, sourceLeafId) : undefined;
     let activeDurationMs: number;

@@ -234,7 +234,9 @@ export type ReadonlySessionManager = Pick<
 	| "hadCorruptEntries"
 	| "getTree"
 	| "getSessionName"
->;
+> & {
+	getBranchRevision?(): number;
+};
 
 function createSessionId(): string {
 	return uuidv7();
@@ -1156,6 +1158,7 @@ export class SessionManager {
 	private labelsById: Map<string, string> = new Map();
 	private labelTimestampsById: Map<string, string> = new Map();
 	private leafId: string | null = null;
+	private branchRevision: number = 0;
 	private needsRecordSeparator: boolean = false;
 
 	private constructor(
@@ -1439,7 +1442,7 @@ export class SessionManager {
 		return entry.id;
 	}
 
-	/** Append a custom entry (for extensions) as child of current leaf, then advance leaf. Returns entry id. */
+	/** Append a custom entry (for extensions). Defaults to current leaf and advances leaf unless options override parentId/keepLeaf. Returns entry id. */
 	appendCustomEntry(
 		customType: string,
 		data?: unknown,
@@ -1527,6 +1530,11 @@ export class SessionManager {
 
 	getLeafId(): string | null {
 		return this.leafId;
+	}
+
+	/** Monotonic counter incremented when leaf changes via branching/navigation rather than append. */
+	getBranchRevision(): number {
+		return this.branchRevision;
 	}
 
 	getLeafEntry(): SessionEntry | undefined {
@@ -1720,6 +1728,7 @@ export class SessionManager {
 			throw new Error(`Entry ${branchFromId} not found`);
 		}
 		this.leafId = branchFromId;
+		this.branchRevision++;
 	}
 
 	/**
@@ -1729,6 +1738,7 @@ export class SessionManager {
 	 */
 	resetLeaf(): void {
 		this.leafId = null;
+		this.branchRevision++;
 	}
 
 	/**
@@ -1741,6 +1751,7 @@ export class SessionManager {
 			throw new Error(`Entry ${branchFromId} not found`);
 		}
 		this.leafId = branchFromId;
+		this.branchRevision++;
 		const entry: BranchSummaryEntry = {
 			type: "branch_summary",
 			id: generateId(this.byId),
