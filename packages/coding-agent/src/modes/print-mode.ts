@@ -450,16 +450,24 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntime, options: Pr
 			} else {
 				prestreamWatchdog?.activity();
 			}
+			const limit = event.type === "agent_end" ? session.vinciActionLimit : undefined;
+			const actionLimit = limit === undefined ? undefined : { limit, resumeCommand: 'vinci -p -c "continue"' };
+			if (actionLimit) {
+				process.stderr.write(
+					`Vinci stopped at the limit of ${limit} actions in one turn. To resume: ${actionLimit.resumeCommand} (same --session-dir).\n`,
+				);
+			}
 			if (mode === "json") {
+				const outputEvent = actionLimit ? { ...event, vinciActionLimit: actionLimit } : event;
 				// [vinci] mask secrets in the JSON event stream too (assistant text + raw tool results
 				// carry keys). Mask the structured event before serialization so redaction can never consume
 				// JSON punctuation or turn numeric telemetry into invalid syntax. Same "piped to a log never
 				// emits a live key" intent as the text path below — json includes raw tool output.
 				// Streamed bodies are held whole until their block or result ends (VinciStreamMask).
 				if (vinciMaskEnabled()) {
-					for (const out of streamMask.process(event)) writeJsonEvent(out);
+					for (const out of streamMask.process(outputEvent)) writeJsonEvent(out);
 				} else {
-					writeRawStdout(`${JSON.stringify(event)}\n`);
+					writeRawStdout(`${JSON.stringify(outputEvent)}\n`);
 				}
 			}
 		});

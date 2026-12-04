@@ -1845,7 +1845,8 @@ export class InteractiveMode {
 			uiContext,
 			mode: "tui",
 			abortHandler: () => {
-				this.restoreQueuedMessagesToEditor({ abort: true });
+				// An extension may stop the capped run that the fresh prompt is waiting on.
+				this.restoreQueuedMessagesToEditor({ abort: true, keepVinciFreshFollowUps: true });
 			},
 			commandContextActions: {
 				waitForIdle: () => this.session.agent.waitForIdle(),
@@ -4342,8 +4343,8 @@ export class InteractiveMode {
 	 * Clear all queued messages and return their contents.
 	 * Clears both session queue and compaction queue.
 	 */
-	private clearAllQueues(): { steering: string[]; followUp: string[] } {
-		const { steering, followUp } = this.session.clearQueue();
+	private clearAllQueues(keepVinciFreshFollowUps?: boolean): { steering: string[]; followUp: string[] } {
+		const { steering, followUp } = this.session.clearQueue(keepVinciFreshFollowUps);
 		const compactionSteering = this.compactionQueuedMessages
 			.filter((msg) => msg.mode === "steer")
 			.map((msg) => msg.text);
@@ -4376,8 +4377,12 @@ export class InteractiveMode {
 		}
 	}
 
-	private restoreQueuedMessagesToEditor(options?: { abort?: boolean; currentText?: string }): number {
-		const { steering, followUp } = this.clearAllQueues();
+	private restoreQueuedMessagesToEditor(options?: {
+		abort?: boolean;
+		currentText?: string;
+		keepVinciFreshFollowUps?: boolean;
+	}): number {
+		const { steering, followUp } = this.clearAllQueues(options?.keepVinciFreshFollowUps);
 		const allQueued = [...steering, ...followUp];
 		if (allQueued.length === 0) {
 			this.updatePendingMessagesDisplay();

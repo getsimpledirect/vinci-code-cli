@@ -73,6 +73,7 @@ import {
 	type SessionBeforeTreeResult,
 	type SessionStartEvent,
 	type ShutdownHandler,
+	type ToolCallEventResult,
 	type ToolDefinition,
 	type ToolExecutionEndEvent,
 	type ToolExecutionStartEvent,
@@ -299,6 +300,12 @@ interface PromptPreflightState {
 	nested: DeferredNestedPrompt[];
 }
 
+/** Metadata on a tool refusal from vinci-loopbreak. */
+interface VinciActionLimitStop {
+	limit: number;
+	continuePattern: RegExp;
+}
+
 /** The prompt preflight scopes whose handlers the current async call chain runs inside, if any. */
 const promptPreflightContext = new AsyncLocalStorage<ReadonlySet<object>>();
 
@@ -323,6 +330,9 @@ export class AgentSession {
 	private _steeringMessages: string[] = [];
 	/** Tracks pending follow-up messages for UI display. Removed when delivered. */
 	private _followUpMessages: string[] = [];
+	/** A capped turn must settle before these prompts go through normal input preflight. */
+	private _vinciFreshFollowUps: { text: string; options: PromptOptions }[] = [];
+	private _vinciActionLimitStop?: VinciActionLimitStop;
 	/** Messages queued to be included with the next user prompt as context ("asides"). */
 	private _pendingNextTurnMessages: CustomMessage[] = [];
 	/** FIFO gate serializing prompt preflight in submission order without holding across LLM streaming (#188). */
@@ -490,12 +500,14 @@ export class AgentSession {
 			}
 
 			try {
-				return await runner.emitToolCall({
+				const result = (await runner.emitToolCall({
 					type: "tool_call",
 					toolName: toolCall.name,
 					toolCallId: toolCall.id,
 					input: args as Record<string, unknown>,
-				});
+				})) as (ToolCallEventResult & { vinciActionLimitStop?: VinciActionLimitStop }) | undefined;
+				if (result?.block && result.vinciActionLimitStop) this._vinciActionLimitStop = result.vinciActionLimitStop;
+				return result;
 			} catch (err) {
 				if (err instanceof Error) {
 					throw err;
@@ -852,6 +864,7 @@ export class AgentSession {
 	private async _emitExtensionEvent(event: AgentEvent): Promise<void> {
 		if (event.type === "agent_start") {
 			this._turnIndex = 0;
+			this._vinciActionLimitStop = undefined;
 			// [vinci] A custom turn sent with newRequest starts a separate request (#170).
 			const newRequest = this._nextAgentStartNewRequest;
 			this._nextAgentStartNewRequest = false;
@@ -1011,6 +1024,7 @@ export class AgentSession {
 	 * Call this when completely done with the session.
 	 */
 	dispose(): void {
+		this._vinciFreshFollowUps = [];
 		const runner = this._extensionRunner;
 		const hasHeldAgentEnd =
 			this._heldRetryAgentEndMessages !== undefined ||
@@ -1077,6 +1091,10 @@ export class AgentSession {
 	/** [vinci] Whether a prompt is currently in preflight preparation (#190). */
 	get isPreparingPrompt(): boolean {
 		return this._preflightInFlight > 0;
+	}
+
+	get vinciActionLimit(): number | undefined {
+		return this._vinciActionLimitStop?.limit;
 	}
 
 	/** Current effective system prompt (includes any per-turn extension modifications) */
@@ -1427,6 +1445,11 @@ export class AgentSession {
 			this._systemPromptOverride = undefined;
 			this._flushPendingBashMessages();
 		}
+		const followUp = this._vinciFreshFollowUps.shift();
+		if (followUp) {
+			this._emitQueueUpdate();
+			await this.prompt(followUp.text, followUp.options);
+		}
 	}
 
 	private async _handlePostAgentRun(): Promise<boolean> {
@@ -1499,6 +1522,21 @@ export class AgentSession {
 				preflightResult?.(false);
 				throw error;
 			}
+		}
+
+		if (
+			this._extensionMode === "tui" &&
+			this.isStreaming &&
+			options?.streamingBehavior &&
+			(options.source ?? "interactive") === "interactive" &&
+			this._vinciActionLimitStop?.continuePattern.test(text)
+		) {
+			// The agent's follow-up queue is drained inside the current run. Hold this input
+			// until the run settles so the idle input hook can grant a fresh budget.
+			this._vinciFreshFollowUps.push({ text, options: { expandPromptTemplates, images: options.images } });
+			this._emitQueueUpdate();
+			preflightResult?.(true);
+			return;
 		}
 
 		// Nested prompt() invoked from inside an active preflight handler (e.g. `input` or
@@ -2246,10 +2284,13 @@ export class AgentSession {
 	 * Useful for restoring to editor when user aborts.
 	 * @returns Object with steering and followUp arrays
 	 */
-	clearQueue(): { steering: string[]; followUp: string[] } {
+	clearQueue(keepVinciFreshFollowUps = false): { steering: string[]; followUp: string[] } {
 		// [vinci] Snapshot and cancel deferred nested + held preflight prompts too (#190).
 		const steering = [...this.getSteeringMessages()];
-		const followUp = [...this.getFollowUpMessages()];
+		const followUp = keepVinciFreshFollowUps
+			? this._collectVisibleQueueMessages("followUp")
+			: [...this.getFollowUpMessages()];
+		if (!keepVinciFreshFollowUps) this._vinciFreshFollowUps = [];
 		this._steeringMessages = [];
 		this._followUpMessages = [];
 		for (const state of this._preflightStack) {
@@ -2280,7 +2321,7 @@ export class AgentSession {
 
 	/** Get pending follow-up messages (read-only) */
 	getFollowUpMessages(): readonly string[] {
-		return this._collectVisibleQueueMessages("followUp");
+		return [...this._collectVisibleQueueMessages("followUp"), ...this._vinciFreshFollowUps.map(({ text }) => text)];
 	}
 
 	get resourceLoader(): ResourceLoader {
