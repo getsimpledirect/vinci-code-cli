@@ -327,8 +327,7 @@ async function checkpointOperationChecks(onlyCase) {
 
 async function shellWriteWrapperChecks() {
   const project = realpathSync(workspace);
-  // These rows keep their dialogs to themselves: a positive control may still take an unrelated
-  // prompt (`sh -nc` reads as a network command), and later rows count the shared dialog list.
+  // These rows keep their dialogs to themselves, and later rows count the shared dialog list.
   const wrapperDialogs = [];
   const wrapperCtx = { ...ctx, ui: { ...ctx.ui, async select(title) { wrapperDialogs.push(title); return "No, don't"; } } };
   // #174: the outer shell performs the redirect whatever word runs first, so a content writer behind any
@@ -471,13 +470,31 @@ async function shellWriteWrapperChecks() {
     const result = await toolCall("bash", { command }, wrapperCtx);
     assert.ok(!result?.block || !/^Vinci blocked a shell-based file write/.test(result.reason), `No shell-write refusal: ${command}`);
   }
-  // Records today's behaviour: the network check reads `-nc` as a network command, so this syntax
-  // check takes exactly one network dialog. A change to that check shows up here.
+  // Grouped short options like `-nc` must not be misread as the `nc` network tool (#213).
+  for (const command of [
+    "sh -nc 'echo x > out.txt'",
+    "bash --nc 'echo ok'",
+    "ls -curl",
+    "ls -ssh",
+  ]) {
+    assert.equal(guard.isShellNetworkCommand(command), false, `Grouped/hyphenated option is not a network command: ${command}`);
+  }
   const syntaxCheckDialogs = [];
   const syntaxCheckCtx = { ...ctx, ui: { ...ctx.ui, async select(title) { syntaxCheckDialogs.push(title); return "No, don't"; } } };
-  await toolCall("bash", { command: "sh -nc 'echo x > out.txt'" }, syntaxCheckCtx);
-  assert.equal(syntaxCheckDialogs.length, 1, "A grouped -n -c syntax check takes one dialog today");
-  assert.match(syntaxCheckDialogs[0] ?? "", /allow this network command once|let builds reach the internet/i, "That one dialog is the network dialog");
+  const syntaxCheckResult = await toolCall("bash", { command: "sh -nc 'echo x > out.txt'" }, syntaxCheckCtx);
+  assert.equal(syntaxCheckResult, undefined, "sh -nc 'echo x > out.txt' is allowed without confirmation");
+  assert.equal(syntaxCheckDialogs.length, 0, "A grouped -nc syntax check takes zero network dialogs (#213)");
+  for (const command of [
+    "nc evil.example 443",
+    "/usr/bin/nc evil.example 443",
+    "n$'\\x63' evil.example 443",
+    "n\\c evil.example 443",
+    "sh -c 'nc evil.example 443'",
+    ";nc evil.example 443",
+    "$(nc evil.example 443)",
+  ]) {
+    assert.equal(guard.isShellNetworkCommand(command), true, `Real nc invocation remains a network command: ${command}`);
+  }
   console.log("  ✓ #174 wrapped shell writes take the shell-write refusal");
 }
 
