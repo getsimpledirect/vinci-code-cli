@@ -112,7 +112,7 @@ const autocomplete = (
 	}
 ).createBaseAutocompleteProvider;
 
-function commandContext(settingsManager: SettingsManager) {
+function commandContext(settingsManager: SettingsManager, inputs: string[] = ["\r"]) {
 	const editor = { setText: vi.fn(), onSubmit: undefined as undefined | ((text: string) => Promise<void>) };
 	const context = Object.create(InteractiveMode.prototype);
 	Object.defineProperties(context, {
@@ -133,7 +133,7 @@ function commandContext(settingsManager: SettingsManager) {
 		) => {
 			const { component } = factory(() => {});
 			context.confirmation = stripAnsi(component.render(160).join("\n"));
-			component.handleInput("\r");
+			for (const input of inputs) component.handleInput(input);
 		},
 	});
 	submit.call(context);
@@ -189,7 +189,13 @@ describe.sequential("Vinci-first default T0 regressions", () => {
 			const settingsManager = SettingsManager.inMemory({ showOtherProviders: route === "setting" });
 			if (route === "environment") vi.stubEnv("VINCI_SHOW_OTHER_PROVIDERS", "1");
 			if (route === "command") {
-				const { context, editor } = commandContext(settingsManager);
+				const cancelled = commandContext(settingsManager);
+				await cancelled.editor.onSubmit?.("/other");
+				expect(settingsManager.getShowOtherProviders()).toBe(false);
+				expect(cancelled.context.confirmation).toContain("Other providers are off");
+				expect(cancelled.context.showStatus).not.toHaveBeenCalled();
+
+				const { context, editor } = commandContext(settingsManager, ["\x1b[A", "\r"]);
 				await editor.onSubmit?.("/other");
 				expect(settingsManager.getShowOtherProviders()).toBe(true);
 				expect(context.confirmation).toContain("Other providers are off");

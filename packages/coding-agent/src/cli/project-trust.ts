@@ -6,6 +6,15 @@ import type { SettingsManager } from "../core/settings-manager.ts";
 import { showStartupInput, showStartupSelector } from "./startup-ui.ts";
 import { inputVinciPlain, selectVinciPlain } from "./vinci-lines.ts";
 
+/** [vinci] Open project-trust and Yes/No selectors on their non-saving option so bare Enter never saves. */
+export function resolveProjectTrustSelectInitialIndex(options: readonly string[]): number {
+	for (const preferred of ["Do not trust (this session only)", "Do not trust", "No"]) {
+		const idx = options.indexOf(preferred);
+		if (idx >= 0) return idx;
+	}
+	return 0;
+}
+
 export function createProjectTrustContext(options: {
 	cwd: string;
 	mode: AppMode;
@@ -30,6 +39,7 @@ export function createProjectTrustContext(options: {
 					options.settingsManager,
 					title,
 					selectOptions.map((option) => ({ label: option, value: option })),
+					{ initialIndex: resolveProjectTrustSelectInitialIndex(selectOptions) },
 				);
 			},
 			confirm: async (title, message) => {
@@ -41,10 +51,15 @@ export function createProjectTrustContext(options: {
 				}
 				if (plain) return (await selectVinciPlain(`${title}\n${message}`, ["Yes", "No"])) === "Yes";
 				return (
-					(await showStartupSelector(options.settingsManager, `${title}\n${message}`, [
-						{ label: "Yes", value: true },
-						{ label: "No", value: false },
-					])) ?? false
+					(await showStartupSelector(
+						options.settingsManager,
+						`${title}\n${message}`,
+						[
+							{ label: "Yes", value: true },
+							{ label: "No", value: false },
+						],
+						{ initialIndex: 1 },
+					)) ?? false
 				);
 			},
 			input: async (title, placeholder) => {

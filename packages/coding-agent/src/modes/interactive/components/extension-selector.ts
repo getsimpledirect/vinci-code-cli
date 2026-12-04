@@ -21,6 +21,8 @@ import { VinciContextReview } from "./vinci-context-review.ts";
 export interface ExtensionSelectorOptions {
 	/** [vinci] Dimensions available after accounting for widgets and the footer. */
 	reviewContextDimensions?: () => { width: number; rows: number };
+	/** [vinci] Initial highlighted option index (clamped to valid bounds; defaults to 0). */
+	initialIndex?: number;
 	tui?: TUI;
 	timeout?: number;
 	onToggleToolsExpanded?: () => void;
@@ -72,12 +74,23 @@ export class ExtensionSelectorComponent extends Container {
 		super();
 
 		this.options = options;
+		this.selectedIndex =
+			opts?.initialIndex !== undefined && Number.isFinite(opts.initialIndex) && options.length > 0
+				? Math.max(0, Math.min(options.length - 1, Math.trunc(opts.initialIndex)))
+				: 0;
 		this.onSelectCallback = onSelect;
 		this.onCancelCallback = onCancel;
 		this.onToggleToolsExpanded = opts?.onToggleToolsExpanded;
 		this.baseTitle = title;
 		if (process.env.VINCI_CODE === "1" && opts?.reviewContextDimensions) {
-			this.review = new VinciContextReview(title, options, opts.reviewContextDimensions, onSelect, onCancel);
+			this.review = new VinciContextReview(
+				title,
+				options,
+				opts.reviewContextDimensions,
+				onSelect,
+				onCancel,
+				this.selectedIndex,
+			);
 		}
 
 		const vinci = process.env.VINCI_CODE === "1";

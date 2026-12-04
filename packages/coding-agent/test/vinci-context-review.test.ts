@@ -364,4 +364,36 @@ describe("production selector in an xterm viewport", () => {
 		}
 		expect(rendered).toContain("END_COMMAND");
 	});
+
+	it("preserves initialIndex across ExtensionSelectorComponent VinciContextReview unreviewed and resize Enter (#208)", () => {
+		const previousVinciCode = process.env.VINCI_CODE;
+		process.env.VINCI_CODE = "1";
+		try {
+			const size = { width: 40, rows: 10 };
+			const selected: string[] = [];
+			const selector = new ExtensionSelectorComponent(
+				"Trust this folder?\n\nReview carefully before choosing.",
+				["Trust", "Do not trust (this session only)"],
+				(option) => selected.push(option),
+				() => {},
+				{
+					initialIndex: 1,
+					reviewContextDimensions: () => size,
+				},
+			);
+
+			const rendered = selector.render(size.width).map(stripAnsi).join("\n");
+			expect(rendered).toContain("Do not trust (this session only)");
+			selector.handleInput("\r");
+			expect(selected).toEqual(["Do not trust (this session only)"]);
+
+			// Resize arrives before paint: handleInput sees layout mismatch before render updates it.
+			size.width = 45;
+			selector.handleInput("\n");
+			expect(selected).toEqual(["Do not trust (this session only)", "Do not trust (this session only)"]);
+		} finally {
+			if (previousVinciCode === undefined) delete process.env.VINCI_CODE;
+			else process.env.VINCI_CODE = previousVinciCode;
+		}
+	});
 });

@@ -136,6 +136,8 @@ export async function showStartupSelector<T>(
 	settingsManager: SettingsManager,
 	title: string,
 	options: Array<{ label: string; value: T }>,
+	/** [vinci] Optional initial highlight index so saving selectors can default to a non-saving option. */
+	opts?: { initialIndex?: number },
 ): Promise<T | undefined> {
 	const ui = await createStartupTui(settingsManager);
 	return new Promise((resolve) => {
@@ -155,7 +157,7 @@ export async function showStartupSelector<T>(
 			options.map((option) => option.label),
 			(option) => void finish(options.find((entry) => entry.label === option)?.value),
 			() => void finish(undefined),
-			{ tui: ui },
+			{ tui: ui, initialIndex: opts?.initialIndex },
 		);
 		ui.addChild(selector);
 		ui.setFocus(selector);

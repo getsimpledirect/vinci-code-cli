@@ -29,6 +29,8 @@ function formatDecision(trustPath: string | undefined, decision: ProjectTrustSto
 	return `${label} (${decision.path})`;
 }
 
+const KEEP_UNDECIDED_LABEL = "Keep undecided (do not save)";
+
 export class TrustSelectorComponent extends Container {
 	private selectedIndex: number;
 	private readonly listContainer: Container;
@@ -42,10 +44,23 @@ export class TrustSelectorComponent extends Container {
 
 		this.savedDecision = options.savedDecision;
 		this.trustOptions = getProjectTrustOptions(options.cwd);
-		this.selectedIndex = Math.max(
-			0,
-			this.trustOptions.findIndex((option) => this.isSavedOption(option)),
-		);
+		// [vinci] When no trust decision is saved yet under VINCI_CODE=1, open on a non-saving option
+		// so a bare or typed-ahead Enter never persists project trust.
+		if (process.env.VINCI_CODE === "1") {
+			this.trustOptions.push({
+				label: KEEP_UNDECIDED_LABEL,
+				trusted: options.projectTrusted,
+				updates: [],
+			});
+		}
+		const savedIndex = this.trustOptions.findIndex((option) => this.isSavedOption(option));
+		if (savedIndex >= 0) {
+			this.selectedIndex = savedIndex;
+		} else if (process.env.VINCI_CODE === "1") {
+			this.selectedIndex = this.trustOptions.length - 1;
+		} else {
+			this.selectedIndex = 0;
+		}
 		this.onSelectCallback = options.onSelect;
 		this.onCancelCallback = options.onCancel;
 
@@ -125,7 +140,11 @@ export class TrustSelectorComponent extends Container {
 		} else if (kb.matches(keyData, "tui.select.confirm") || keyData === "\n") {
 			const selected = this.trustOptions[this.selectedIndex];
 			if (selected) {
-				this.onSelectCallback({ trusted: selected.trusted, updates: selected.updates });
+				if (selected.label === KEEP_UNDECIDED_LABEL) {
+					this.onCancelCallback();
+				} else {
+					this.onSelectCallback({ trusted: selected.trusted, updates: selected.updates });
+				}
 			}
 		} else if (kb.matches(keyData, "tui.select.cancel")) {
 			this.onCancelCallback();
