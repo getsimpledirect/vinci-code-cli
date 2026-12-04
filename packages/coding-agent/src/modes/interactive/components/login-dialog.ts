@@ -1,5 +1,6 @@
 import { getOAuthProviders, type OAuthDeviceCodeInfo } from "@earendil-works/pi-ai/oauth";
 import { Container, type Focusable, getKeybindings, Input, Spacer, Text, type TUI } from "@earendil-works/pi-tui";
+import { vinciPlainPresentation } from "../../../../../../vinci/extensions/lib/cli-presentation.ts";
 import { openBrowser } from "../../../utils/open-browser.ts";
 import { theme } from "../theme/theme.ts";
 import { DynamicBorder } from "./dynamic-border.ts";
@@ -40,7 +41,9 @@ export function loginLinkHint(
 	mode: TUI["mode"],
 	terminal = process.env.TERM_PROGRAM,
 	platform = process.platform,
+	plain = process.env.VINCI_CODE === "1" && vinciPlainPresentation(),
 ): string {
+	if (plain) return "Open the URL above in your browser";
 	if (platform === "darwin" && terminal?.toLowerCase() === "ghostty" && mode === "fullscreen") {
 		return "Shift+Cmd+click to open · hold Shift to select/copy the link";
 	}
@@ -148,6 +151,18 @@ export class LoginDialogComponent extends Container implements Focusable {
 		this.onComplete(false, "Login cancelled");
 	}
 
+	private addLinkDisplay(url: string): void {
+		const plain = process.env.VINCI_CODE === "1" && vinciPlainPresentation();
+		const linkedUrl = plain ? url : `\x1b]8;;${url}\x07${url}\x1b]8;;\x07`;
+		this.contentContainer.addChild(new Text(theme.fg("accent", linkedUrl), 1, 0));
+
+		const clickHint = loginLinkHint(this.tui.mode, undefined, undefined, plain);
+		const hyperlink = plain ? clickHint : `\x1b]8;;${url}\x07${clickHint}\x1b]8;;\x07`;
+		this.contentContainer.addChild(new Text(theme.fg("dim", hyperlink), 1, 0));
+		this.linkActionHint = new Text(keyHint("tui.select.confirm", "open link in your browser"), 1, 0);
+		this.contentContainer.addChild(this.linkActionHint);
+	}
+
 	/**
 	 * Called by onAuth callback - show URL and optional instructions
 	 */
@@ -156,14 +171,7 @@ export class LoginDialogComponent extends Container implements Focusable {
 		if (process.env.VINCI_CODE === "1") {
 			this.contentContainer.addChild(new Text("Pending: finish sign-in in your browser.", 1, 0));
 		}
-		const linkedUrl = `\x1b]8;;${url}\x07${url}\x1b]8;;\x07`;
-		this.contentContainer.addChild(new Text(theme.fg("accent", linkedUrl), 1, 0));
-
-		const clickHint = loginLinkHint(this.tui.mode);
-		const hyperlink = `\x1b]8;;${url}\x07${clickHint}\x1b]8;;\x07`;
-		this.contentContainer.addChild(new Text(theme.fg("dim", hyperlink), 1, 0));
-		this.linkActionHint = new Text(keyHint("tui.select.confirm", "open link in your browser"), 1, 0);
-		this.contentContainer.addChild(this.linkActionHint);
+		this.addLinkDisplay(url);
 
 		if (instructions) {
 			this.contentContainer.addChild(new Spacer(1));
@@ -185,14 +193,7 @@ export class LoginDialogComponent extends Container implements Focusable {
 		if (process.env.VINCI_CODE === "1") {
 			this.contentContainer.addChild(new Text("Pending: open the link and authorize the code.", 1, 0));
 		}
-		const linkedUrl = `\x1b]8;;${info.verificationUri}\x07${info.verificationUri}\x1b]8;;\x07`;
-		this.contentContainer.addChild(new Text(theme.fg("accent", linkedUrl), 1, 0));
-
-		const clickHint = loginLinkHint(this.tui.mode);
-		const hyperlink = `\x1b]8;;${info.verificationUri}\x07${clickHint}\x1b]8;;\x07`;
-		this.contentContainer.addChild(new Text(theme.fg("dim", hyperlink), 1, 0));
-		this.linkActionHint = new Text(keyHint("tui.select.confirm", "open link in your browser"), 1, 0);
-		this.contentContainer.addChild(this.linkActionHint);
+		this.addLinkDisplay(info.verificationUri);
 		this.contentContainer.addChild(new Spacer(1));
 		this.contentContainer.addChild(new Text(theme.fg("warning", `Enter code: ${info.userCode}`), 1, 0));
 
