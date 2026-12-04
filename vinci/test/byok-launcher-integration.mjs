@@ -10,7 +10,22 @@ const here = dirname(fileURLToPath(import.meta.url));
 const root = resolve(here, "../..");
 const launcher = resolve(root, "vinci/bin/vinci");
 const home = mkdtempSync(resolve(tmpdir(), "vinci-byok-version-"));
-const tsxTmp = createTsxSafeTmpDir(home);
+let tsxTmp;
+let cleaned = false;
+function cleanup() {
+	if (cleaned) return;
+	cleaned = true;
+	tsxTmp?.cleanup();
+	rmSync(home, { recursive: true, force: true });
+}
+process.on("exit", cleanup);
+for (const signal of ["SIGINT", "SIGTERM"]) {
+	process.on(signal, () => {
+		cleanup();
+		process.exit(signal === "SIGINT" ? 130 : 143);
+	});
+}
+tsxTmp = createTsxSafeTmpDir(home);
 // Managed flags must reach the launcher's NORMAL dispatch, which runs the built runtime
 // (node packages/coding-agent/dist/cli.js): the path the release ships. CI and the release job
 // build it with vinci/build.sh before this suite runs; the assert below refuses to run without it,
@@ -23,10 +38,6 @@ assert.equal(existsSync(resolve(root, "packages/coding-agent/dist/cli.js")), tru
 	"byok-launcher-integration needs the built runtime: run bash vinci/build.sh first");
 const baseEnv = launcherEnvironment(process.env.PATH ?? "/usr/bin:/bin", home, tsxTmp.dir);
 delete baseEnv.VINCI_SOURCE_CLI;
-process.on("exit", () => {
-	tsxTmp.cleanup();
-	rmSync(home, { recursive: true, force: true });
-});
 const timeoutMs = 60_000;
 
 const flagCases = [

@@ -190,10 +190,11 @@ test("createTsxSafeTmpDir preserves preferredDir on Linux and short darwin paths
 
 test("createTsxSafeTmpDir allocates a private short dir on darwin when TMPDIR exceeds sun_path bound (#139)", () => {
 	const fallback = mkdtempSync(join("/tmp", "vt-base-"));
-	const longPreferred = join(fallback, "a".repeat(95));
-	mkdirSync(longPreferred, { recursive: true });
-	const res = createTsxSafeTmpDir(longPreferred, { platform: "darwin", uid: 501, fallbackRoot: "/tmp" });
+	let res;
 	try {
+		const longPreferred = join(fallback, "a".repeat(95));
+		mkdirSync(longPreferred, { recursive: true });
+		res = createTsxSafeTmpDir(longPreferred, { platform: "darwin", uid: 501, fallbackRoot: "/tmp" });
 		assert.notEqual(res.dir, longPreferred);
 		assert.equal(existsSync(res.dir), true);
 		assert.equal(statSync(res.dir).mode & 0o777, 0o700);
@@ -203,7 +204,7 @@ test("createTsxSafeTmpDir allocates a private short dir on darwin when TMPDIR ex
 			`projected socket path too long: ${projectedTsxSocketPath(res.dir, 501)}`,
 		);
 	} finally {
-		res.cleanup();
+		res?.cleanup();
 		rmSync(fallback, { recursive: true, force: true });
 	}
 	assert.equal(existsSync(res.dir), false, "cleanup must remove allocated short temp directory");
@@ -233,7 +234,7 @@ test("launcherEnvironment allows explicit TMPDIR override within the 13-key allo
 	assert.equal(env.TMPDIR, "/tmp/vt-123456");
 });
 
-test("byok-launcher-integration succeeds in fixture even when parent TMPDIR exceeds 90 bytes (#139)", async t => {
+test("byok-launcher-integration wires createTsxSafeTmpDir cleanly when parent TMPDIR exceeds 90 bytes (#139)", async t => {
 	const root = fixture(t, 'process.stdout.write("0.0.58\\n")');
 	const longTmp = join(root, "long-parent-tmpdir-0123456789abcdef0123456789abcdef0123456789abcdef");
 	mkdirSync(longTmp, { recursive: true });

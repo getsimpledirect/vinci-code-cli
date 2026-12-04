@@ -5,14 +5,14 @@ const safeCodes = new Set(["ENOENT", "EACCES", "EPERM", "ABORT_ERR", "ERR_CHILD_
 const safeSignals = new Set(["SIGTERM", "SIGKILL", "SIGINT", "SIGHUP", "SIGABRT", "SIGSEGV", "SIGQUIT"]);
 export const MACOS_UNIX_SOCKET_MAX_BYTES = 103;
 
-export function projectedTsxSocketPath(tmpDir, uid = process.getuid?.() ?? 501) {
+export function projectedTsxSocketPath(tmpDir, uid = process.geteuid?.() ?? process.getuid?.() ?? 501) {
 	return join(tmpDir, `tsx-${uid}`, "9999999.pipe");
 }
 
 export function createTsxSafeTmpDir(preferredDir, options = {}) {
 	const {
 		platform = process.platform,
-		uid = process.getuid?.() ?? 501,
+		uid = process.geteuid?.() ?? process.getuid?.() ?? 501,
 		fallbackRoot = "/tmp",
 	} = options;
 	if (platform !== "darwin" || Buffer.byteLength(projectedTsxSocketPath(preferredDir, uid)) <= MACOS_UNIX_SOCKET_MAX_BYTES) {

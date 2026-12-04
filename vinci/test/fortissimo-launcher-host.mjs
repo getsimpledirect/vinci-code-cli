@@ -16,12 +16,13 @@ async function launch(args, model) {
   const temporaryRoot = process.env.TMPDIR || tmpdir();
   mkdirSync(temporaryRoot, { recursive: true });
   const directory = mkdtempSync(join(temporaryRoot, "fortissimo-launcher-"));
-  const tsxTmp = createTsxSafeTmpDir(directory);
-  const home = join(directory, "home");
-  const agent = join(directory, "agent");
-  mkdirSync(home);
-  mkdirSync(agent);
+  let tsxTmp;
   try {
+    tsxTmp = createTsxSafeTmpDir(directory);
+    const home = join(directory, "home");
+    const agent = join(directory, "agent");
+    mkdirSync(home);
+    mkdirSync(agent);
     return await new Promise((resolveRun) => {
       const child = spawn("bash", [launcher, ...args, "--mode", "rpc", "--no-session"], {
         cwd: directory,
@@ -76,7 +77,7 @@ async function launch(args, model) {
       child.stdin.write(`${JSON.stringify({ id: "fortissimo-state", type: "get_state" })}\n`);
     });
   } finally {
-    tsxTmp.cleanup();
+    tsxTmp?.cleanup();
     rmSync(directory, { recursive: true, force: true });
   }
 }
