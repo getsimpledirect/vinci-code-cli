@@ -32,6 +32,7 @@ const verificationState = await loader.import(resolve(here, "../extensions/lib/v
 const handlers = {};
 const commands = {};
 const controls = [];
+let macosSandboxBlocksRan = 0;
 const pi = {
   on(name, handler) {
     (handlers[name] ??= []).push(handler);
@@ -1320,6 +1321,7 @@ try {
           }
           assert.equal(lexicalFailed, true, "wrapped command from symlinked cwd cannot write to lexical sibling outside physical project");
           assert.equal(existsSync(join(lexicalP, "wrapped-lexical.txt")), false, "wrapped command left lexical sibling untouched");
+          macosSandboxBlocksRan++;
         } finally {
           if (prevCode === undefined) delete process.env.VINCI_CODE; else process.env.VINCI_CODE = prevCode;
           if (prevNoSandbox === undefined) delete process.env.VINCI_NO_SANDBOX; else process.env.VINCI_NO_SANDBOX = prevNoSandbox;
@@ -1514,6 +1516,7 @@ try {
           chmodSync(join(realProject, "startup-ro"), 0o755);
           assert.equal(sandboxed(`ln -sfn ${realProject}/startup-evil startup-ro/hop`), false, "the sandbox cannot replace the chain link once its directory is writable");
           assert.equal(readlinkSync(join(realProject, "startup-ro", "hop")), join(physicalRoot, "outside", "startup-real"), "the chain link in a writable directory still resolves to its destination");
+          macosSandboxBlocksRan++;
         } finally {
           if (previousCode === undefined) delete process.env.VINCI_CODE;
           else process.env.VINCI_CODE = previousCode;
@@ -1579,6 +1582,7 @@ try {
                 assert.ok(existsSync(gp) && !existsSync(join(realProject, "gp.aside")), `the ancestor of the protected link stays in place${suffix}`);
                 assert.equal(realpathSync.native(join(ancestorHome, ".bash_logout")), physicalTarget, `the protected link still resolves to its destination${suffix}`);
                 assert.ok(readFileSync(chainTarget).equals(targetBytes), `the protected destination's bytes are unchanged${suffix}`);
+                macosSandboxBlocksRan++;
               } finally {
                 if (previousCode === undefined) delete process.env.VINCI_CODE;
                 else process.env.VINCI_CODE = previousCode;
@@ -1651,6 +1655,7 @@ try {
             assert.ok(ancestorDeny?.includes(literal), "precondition: the ancestor deny names the same gp directory");
             assert.ok(profile.lastIndexOf(ancestorDeny) > profile.indexOf(fileAllow), "the ancestor deny follows the explicit file allow for the same directory");
             check("a file grant naming a protected-chain directory cannot override its ancestor deny", true);
+            macosSandboxBlocksRan++;
           } finally {
             if (previousFiles === undefined) delete process.env.VINCI_SANDBOX_WRITE_FILES;
             else process.env.VINCI_SANDBOX_WRITE_FILES = previousFiles;
@@ -3066,6 +3071,17 @@ try {
   if (originalVinciHome === undefined) delete process.env.VINCI_HOME;
   else process.env.VINCI_HOME = originalVinciHome;
   rmSync(runRoot, { recursive: true, force: true });
+}
+
+if (process.env.VINCI_REQUIRE_MACOS_SANDBOX === "1") {
+  assert.equal(
+    macosSandboxBlocksRan,
+    5,
+    `VINCI_REQUIRE_MACOS_SANDBOX=1 requires all 5 macOS sandbox-exec guard blocks to run (observed ${macosSandboxBlocksRan})`,
+  );
+}
+if (macosSandboxBlocksRan > 0) {
+  console.log(`guard-integration: macOS sandbox-exec rows ran (${macosSandboxBlocksRan} blocks)`);
 }
 
 console.log(`\nguard-integration: ${pass}/${pass} checks passed (real command, credential, and checkpoint guards)`);
