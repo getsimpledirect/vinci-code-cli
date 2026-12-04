@@ -456,6 +456,14 @@ async function shellWriteWrapperChecks() {
     "fish --command='echo x > out.txt'",
     "/usr/bin/fish -N -d ast -p prof.txt -c 'echo x > out.txt'",
     "env FOO=1 fish -d ast -c 'echo x > out.txt'",
+    "fish --init 'echo x > out.txt'",
+    "fish --com 'echo x > out.txt'",
+    "fish --debug-o debug.log -c 'echo x > out.txt'",
+    "fish --f qmark-noglob -c 'echo x > out.txt'",
+    "fish -C 'set x \\' -c 'echo x > out.txt'",
+    "fish -C 'ls \\' -c 'echo x > out.txt'",
+    "fish -C 'set x \"it' -c 'echo x > out.txt' -c '\"'",
+    "fish $'-d' ast $'-c' $'echo x > out.txt'",
   ]) {
     const dialogsBefore = wrapperDialogs.length;
     const result = await toolCall("bash", { command }, wrapperCtx);
@@ -535,6 +543,7 @@ async function shellWriteWrapperChecks() {
     "fish -p prof.txt -f qmark-noglob -c 'echo ok'",
     "fish -n -c 'echo x > out.txt'",
     "fish --no-execute -c 'echo x > out.txt'",
+    "fish --no-e -c 'echo x > out.txt'",
     "fish -c 'echo x > out.txt' -n",
     "fish -C 'echo x > out.txt' --no-execute",
     "fish -p prof.txt script.fish",
