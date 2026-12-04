@@ -3,6 +3,7 @@ import { getOverflowPatterns, isContextOverflow } from "@earendil-works/pi-ai";
 import { Container, Markdown, type MarkdownTheme, Spacer, Text } from "@earendil-works/pi-tui";
 import { formatVinciRecoveryMessage, getVinciRecoveryGuidance } from "../../../core/auth-guidance.ts";
 import { vinciMaskSecrets } from "../../../core/vinci-mask-secrets.ts";
+import { VinciIncrementalMasker } from "../../../core/vinci-stream-mask.ts";
 import { vinciStripControlText } from "../../../utils/ansi.ts";
 import { getMarkdownTheme, theme } from "../theme/theme.ts";
 
@@ -15,7 +16,6 @@ const VINCI = process.env.VINCI_CODE === "1";
 // helpfully ECHO it back in its prose — "the key is sk-ant-…" — painting it on screen. Mask the
 // model's own text/thinking at render, the same way we mask edit diffs. Display-only: the message and
 // what the model reasons over keep the real value; only the on-screen string is redacted.
-const vinciMaskOut = (s: string): string => (VINCI ? vinciMaskSecrets(s) : s);
 const VINCI_OVERFLOW_LINE = "Context filled up — condensing the history and picking up where I left off…";
 function vinciErrorText(text: string): string {
 	// Node's stripper omits APC/DCS strings, including Kitty images. Error data is plain text. The streamed
@@ -126,6 +126,17 @@ export class AssistantMessageComponent extends Container {
 	private outputPad: number;
 	private lastMessage?: AssistantMessage;
 	private hasToolCalls = false;
+	private readonly blockMaskers = new Map<string, VinciIncrementalMasker>();
+
+	private maskBlock(key: string, text: string): string {
+		if (!VINCI) return text;
+		let masker = this.blockMaskers.get(key);
+		if (!masker) {
+			masker = new VinciIncrementalMasker();
+			this.blockMaskers.set(key, masker);
+		}
+		return masker.mask(text);
+	}
 
 	constructor(
 		message?: AssistantMessage,
@@ -204,13 +215,16 @@ export class AssistantMessageComponent extends Container {
 		}
 
 		// Render content in order
+		const activeMaskerKeys = new Set<string>();
 		for (let i = 0; i < message.content.length; i++) {
 			const content = message.content[i];
 			if (content.type === "text" && content.text.trim()) {
 				// Assistant text messages with no background - trim the text
 				// Set paddingY=0 to avoid extra spacing before tool executions
+				const maskerKey = `${i}:text`;
+				activeMaskerKeys.add(maskerKey);
 				this.contentContainer.addChild(
-					new Markdown(vinciMaskOut(content.text.trim()), this.outputPad, 0, this.markdownTheme),
+					new Markdown(this.maskBlock(maskerKey, content.text.trim()), this.outputPad, 0, this.markdownTheme),
 				);
 			} else if (content.type === "thinking" && content.thinking.trim()) {
 				// Add spacing only when another visible assistant content block follows.
@@ -229,17 +243,28 @@ export class AssistantMessageComponent extends Container {
 					}
 				} else {
 					// [vinci] Use normal muted foreground for expanded thinking; keep italics.
+					const maskerKey = `${i}:thinking`;
+					activeMaskerKeys.add(maskerKey);
 					this.contentContainer.addChild(
-						new Markdown(vinciMaskOut(content.thinking.trim()), this.outputPad, 0, this.markdownTheme, {
-							color: (text: string) => theme.fg(VINCI ? "muted" : "thinkingText", text),
-							italic: true,
-						}),
+						new Markdown(
+							this.maskBlock(maskerKey, content.thinking.trim()),
+							this.outputPad,
+							0,
+							this.markdownTheme,
+							{
+								color: (text: string) => theme.fg(VINCI ? "muted" : "thinkingText", text),
+								italic: true,
+							},
+						),
 					);
 					if (hasVisibleContentAfter) {
 						this.contentContainer.addChild(new Spacer(1));
 					}
 				}
 			}
+		}
+		for (const key of this.blockMaskers.keys()) {
+			if (!activeMaskerKeys.has(key)) this.blockMaskers.delete(key);
 		}
 
 		// Check if incomplete/failed - show after partial content.
