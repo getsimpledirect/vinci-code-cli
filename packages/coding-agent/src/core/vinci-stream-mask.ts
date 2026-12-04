@@ -87,6 +87,7 @@
  * argument text replaced and tool output joined, then apply it.
  */
 
+import { createHash } from "node:crypto";
 import { types } from "node:util";
 import { vinciCanonicalToolName } from "@earendil-works/pi-agent-core";
 import { vinciNormaliseMaskText } from "../utils/ansi.ts";
@@ -1079,6 +1080,92 @@ function parsesAsJson(text: string): boolean {
 	}
 }
 
+/** Normalize an arbitrary value into deterministic JSON-safe data so copies hash identically without retaining secrets. */
+function stableJsonValue(value: unknown, seen = new WeakSet<object>()): unknown {
+	if (value === null || typeof value === "boolean" || typeof value === "number" || typeof value === "string") {
+		return value;
+	}
+	if (typeof value === "bigint") {
+		return value.toString();
+	}
+	if (typeof value !== "object") {
+		return null;
+	}
+	if (seen.has(value)) {
+		return "[cycle]";
+	}
+	seen.add(value);
+	try {
+		if (Array.isArray(value)) {
+			return value.map((item) => stableJsonValue(item, seen));
+		}
+		const normalized: Record<string, unknown> = {};
+		for (const key of Object.keys(value).sort()) {
+			const entry = (value as Record<string, unknown>)[key];
+			if (entry !== undefined && typeof entry !== "function" && typeof entry !== "symbol") {
+				normalized[key] = stableJsonValue(entry, seen);
+			}
+		}
+		return normalized;
+	} finally {
+		seen.delete(value);
+	}
+}
+
+/** Secret-free SHA-256 fingerprint of a tool call within its message that survives deep copies. */
+function callSignature(message: Json, block: Json, index: number): string {
+	return createHash("sha256")
+		.update(
+			JSON.stringify([
+				typeof message?.id === "string" ? message.id : null,
+				typeof message?.responseId === "string" ? message.responseId : null,
+				typeof message?.timestamp === "number" ? message.timestamp : null,
+				Array.isArray(message?.content) ? message.content.length : 0,
+				index,
+				typeof block?.id === "string" && block.id !== "" ? block.id : null,
+				typeof block?.name === "string" && block.name !== "" ? block.name : null,
+				stableJsonValue(block?.arguments),
+			]),
+		)
+		.digest("hex");
+}
+
+/** Secondary secret-free fallback keyed by message metadata, shape, slot index, and non-empty call id. */
+function callPositionKey(message: Json, block: Json, index: number): string | undefined {
+	if (typeof block?.id !== "string" || block.id === "") return undefined;
+	const contentShape = Array.isArray(message?.content)
+		? message.content.map((entry: Json) => [
+				entry?.type ?? null,
+				entry?.type === "toolCall" ? (entry.name ?? null) : null,
+			])
+		: [];
+	return createHash("sha256")
+		.update(
+			JSON.stringify([
+				typeof message?.id === "string" ? message.id : null,
+				typeof message?.responseId === "string" ? message.responseId : null,
+				typeof message?.timestamp === "number" ? message.timestamp : null,
+				Array.isArray(message?.content) ? message.content.length : 0,
+				contentShape,
+				index,
+				block.id,
+				typeof block?.name === "string" && block.name !== "" ? block.name : null,
+			]),
+		)
+		.digest("hex");
+}
+
+function addCount(counts: Map<string, number>, key: string): void {
+	counts.set(key, (counts.get(key) ?? 0) + 1);
+}
+
+function removeCount(counts: Map<string, number>, key: string): void {
+	const current = counts.get(key);
+	if (current === undefined) return;
+	if (current <= 1) counts.delete(key);
+	else counts.set(key, current - 1);
+}
+
 /** A call whose partial argument text is not complete JSON: the stream was cut inside it. */
 function isCutCall(block: Json): boolean {
 	return ["partialJson", "partialArgs"].some((field) => {
@@ -1251,12 +1338,24 @@ class HoldScanner {
 	}
 }
 
+interface TrackedInterruptedCall {
+	index: number;
+	id?: string;
+	block: object;
+	sig: string;
+	posKey?: string;
+}
+
 export class VinciStreamMask {
 	private blocks = new Map<number, BlockState>();
 	private tools = new Map<number, ToolCallState>();
-	/** Interrupted calls (released without their toolcall_end), by call id and by block object. */
-	private interruptedIds = new Set<string>();
+	/** Interrupted calls (released without their toolcall_end), tracked by block identity and message-scoped digests. */
 	private interruptedBlocks = new WeakSet<object>();
+	private completedBlocks = new WeakSet<object>();
+	private interruptedCallSignatures = new Map<string, number>();
+	private interruptedPositionKeys = new Map<string, number>();
+	private completedCallSignatures = new Set<string>();
+	private currentInterrupted: TrackedInterruptedCall[] = [];
 	private anyInterrupted = false;
 	/**
 	 * A tool event of the streaming message named no call (no usable content index, no id): every tool call of
@@ -1530,18 +1629,61 @@ export class VinciStreamMask {
 	maskInterrupted(message: Json): Json {
 		if (!this.anyInterrupted || !isAssistant(message)) return message;
 		let changed = false;
-		const content = message.content.map((block: Json) => {
-			if (!this.isInterrupted(block)) return block;
+		const content = message.content.map((block: Json, index: number) => {
+			if (!this.isInterrupted(message, block, index)) return block;
 			changed = true;
 			return maskCutCall(block);
 		});
 		return changed ? { ...message, content } : message;
 	}
 
-	private isInterrupted(block: Json): boolean {
+	private isInterrupted(message: Json, block: Json, index: number): boolean {
 		if (block?.type !== "toolCall") return false;
 		if (this.interruptedBlocks.has(block)) return true;
-		return typeof block.id === "string" && block.id !== "" && this.interruptedIds.has(block.id);
+		if (this.completedBlocks.has(block)) return false;
+		const sig = callSignature(message, block, index);
+		if (this.interruptedCallSignatures.has(sig)) return true;
+		if (this.completedCallSignatures.has(sig)) return false;
+		const posKey = callPositionKey(message, block, index);
+		return posKey !== undefined && this.interruptedPositionKeys.has(posKey);
+	}
+
+	private recordInterruptedCall(message: Json, block: Json, index: number): void {
+		const sig = callSignature(message, block, index);
+		const posKey = callPositionKey(message, block, index);
+		this.interruptedBlocks.add(block);
+		addCount(this.interruptedCallSignatures, sig);
+		if (posKey) addCount(this.interruptedPositionKeys, posKey);
+		this.currentInterrupted.push({
+			index,
+			id: typeof block.id === "string" && block.id !== "" ? block.id : undefined,
+			block,
+			sig,
+			posKey,
+		});
+		this.anyInterrupted = true;
+	}
+
+	private recordCompletedCall(message: Json, block: Json, index: number): void {
+		if (!block || typeof block !== "object") return;
+		this.completedBlocks.add(block);
+		this.completedCallSignatures.add(callSignature(message, block, index));
+	}
+
+	private clearCurrentInterrupted(index: number, id: unknown): void {
+		if (this.currentInterrupted.length === 0) return;
+		const idMatch = typeof id === "string" && id !== "" ? id : undefined;
+		const kept: TrackedInterruptedCall[] = [];
+		for (const entry of this.currentInterrupted) {
+			if (entry.index === index || (idMatch !== undefined && entry.id === idMatch)) {
+				this.interruptedBlocks.delete(entry.block);
+				removeCount(this.interruptedCallSignatures, entry.sig);
+				if (entry.posKey) removeCount(this.interruptedPositionKeys, entry.posKey);
+			} else {
+				kept.push(entry);
+			}
+		}
+		this.currentInterrupted = kept;
 	}
 
 	/** Record the calls of `message` still held (not released by their toolcall_end) as interrupted. */
@@ -1553,10 +1695,11 @@ export class VinciStreamMask {
 			if (!this.fallback && !viewMasksCall(block) && !state && !endedEarly(message) && !isCutCall(block)) return;
 			// A built-in call with no state of its own, whose state took fallback text, or that went out at a bound
 			// is interrupted too; after a tool event that named no call, every call of the message is.
-			if (!this.fallback && state && state.released && !state.guessed && !state.bounded) return;
-			this.interruptedBlocks.add(block);
-			if (typeof block.id === "string" && block.id !== "") this.interruptedIds.add(block.id);
-			this.anyInterrupted = true;
+			if (!this.fallback && state && state.released && !state.guessed && !state.bounded) {
+				this.recordCompletedCall(message, block, index);
+				return;
+			}
+			this.recordInterruptedCall(message, block, index);
 		});
 	}
 
@@ -1586,6 +1729,7 @@ export class VinciStreamMask {
 		this.messageMetadata.clear();
 		this.latestRef = undefined;
 		this.fallback = false;
+		this.currentInterrupted = [];
 	}
 
 	/**
@@ -1704,6 +1848,7 @@ export class VinciStreamMask {
 			if (!carries(block, index)) return block;
 			const masked = { ...block };
 			if (this.interruptedBlocks.has(block)) this.interruptedBlocks.add(masked);
+			if (this.completedBlocks.has(block)) this.completedBlocks.add(masked);
 			const state = this.tools.get(index) as ToolCallState;
 			for (const field of ["partialJson", "partialArgs"]) {
 				const text = block[field];
@@ -1887,8 +2032,14 @@ export class VinciStreamMask {
 			if (type === "toolcall_end") {
 				const block = message.content[toolIndex];
 				const id = source.toolCall?.id ?? block?.id;
-				if (typeof id === "string") this.interruptedIds.delete(id);
 				const text = this.releaseCall(toolState, block, source.toolCall?.arguments ?? block?.arguments);
+				if (!this.fallback && !toolState.guessed && !toolState.bounded) {
+					this.clearCurrentInterrupted(toolIndex, id);
+					if (block) this.recordCompletedCall(message, block, toolIndex);
+					if (source.toolCall && source.toolCall !== block) {
+						this.recordCompletedCall(message, source.toolCall, toolIndex);
+					}
+				}
 				if (text) toolAdded.set(toolIndex, text);
 			}
 		}
