@@ -2084,12 +2084,17 @@ export class AgentSession {
 	 * @param customInstructions Optional instructions for the compaction summary
 	 */
 	async compact(customInstructions?: string): Promise<CompactionResult> {
-		if (!this.isStreaming && (this._heldRetryAgentEndMessages || this._heldRetryAgentEndRelease)) {
-			await this._settleIdleHeldRetry("compaction");
+		// Wait (bounded) for any idle held retry and every outer terminal delivery still in flight
+		// before rewriting history, so late outcomes land before the compaction entry (#193).
+		if (!this.isStreaming) {
+			await this.settleRetry("compaction");
 		}
 
 		this._disconnectFromAgent();
 		await this.abort();
+		// If streaming was active when compact() started (e.g. an outer terminal handler awaiting a
+		// nested streaming turn), settle any outer delivery that can now complete after abort().
+		await this.settleRetry("compaction");
 		this._compactionAbortController = new AbortController();
 		this._emit({
 			type: "compaction_start",
@@ -3048,13 +3053,15 @@ export class AgentSession {
 		await this._releaseHeldAgentEnd([], retryCancelled);
 	}
 
-	/** Cancel backoff and allow bounded terminal delivery before reload or runtime teardown. */
-	async settleRetry(): Promise<void> {
+	/** Cancel backoff and allow bounded terminal delivery before reload, teardown, or compaction. */
+	async settleRetry(retryCancelled?: AgentEndEvent["retryCancelled"]): Promise<void> {
+		const outsideDelivery = heldAgentEndDelivery.getStore() === undefined;
 		// A live retry run owns its terminal agent_end and retry budget; only an idle held retry settles here.
 		if (!this._hasIdleHeldRetry()) {
-			// A retried run's final delivery is still in flight: teardown (quit, reload, session switch) waits
-			// for it, bounded, so its receipt persists first. Calls from inside a delivery do not wait on it.
-			if (this._activeHeldDeliveries.size > 0 && heldAgentEndDelivery.getStore() === undefined) {
+			// A retried run's final delivery is still in flight: teardown (quit, reload, session switch)
+			// and compaction wait for it, bounded, so its receipt persists first. Calls from inside a
+			// delivery do not wait on it.
+			if (this._activeHeldDeliveries.size > 0 && outsideDelivery) {
 				let bound: ReturnType<typeof setTimeout> | undefined;
 				let timedOut = false;
 				const awaited = [...this._activeHeldDeliveries];
@@ -3079,13 +3086,14 @@ export class AgentSession {
 		}
 		let timeout: ReturnType<typeof setTimeout> | undefined;
 		let timedOut = false;
-		const settling = this._settleIdleHeldRetry();
+		const priorDeliveries = outsideDelivery ? [...this._activeHeldDeliveries] : [];
+		const settling = this._settleIdleHeldRetry(retryCancelled);
 		// The delivery this call waits on (started by the settle above, or already in flight).
 		const delivery = this._heldAgentEndDelivery;
 		const release = this._heldRetryAgentEndRelease;
 		try {
 			await Promise.race([
-				settling,
+				Promise.allSettled([settling, ...priorDeliveries]),
 				new Promise<void>((resolve) => {
 					timeout = setTimeout(() => {
 						timedOut = true;
@@ -3101,6 +3109,7 @@ export class AgentSession {
 		// handler started) is kept, so that run still gets its own terminal agent_end.
 		if (timedOut) {
 			// Disposal does not wait the bound again on a delivery already detached here.
+			for (const prior of priorDeliveries) this._activeHeldDeliveries.delete(prior);
 			if (release !== undefined) this._activeHeldDeliveries.delete(release);
 			if (this._heldRetryAgentEndRelease === release) this._heldRetryAgentEndRelease = undefined;
 			if (this._heldAgentEndDelivery === delivery) this._heldAgentEndDelivery = undefined;
