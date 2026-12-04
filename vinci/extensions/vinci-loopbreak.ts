@@ -821,8 +821,8 @@ export function navigationLimitStopReason(ctx: { mode?: unknown }): string {
 
 // The UI warning shown while the turn is still running. It names the same limit as the closing
 // stop sentence; it gives no continue remedy because a continue typed mid-stream keeps the budget.
-const ACTION_LIMIT_NOTE = `Vinci reached the limit of ${TURN_CALL_CEILING} actions for this turn — telling it to stop and answer. Press Ctrl+C if you want to step in.`;
-const NAVIGATION_LIMIT_NOTE = `Vinci reached the limit of ${READ_ONLY_NAVIGATION_CEILING} read-only lookups for this turn — telling it to stop and answer. Press Ctrl+C if you want to step in.`;
+const ACTION_LIMIT_NOTE = `Vinci reached the limit of ${TURN_CALL_CEILING} actions for this turn — telling it to stop and answer. Press Escape if you want to step in.`;
+const NAVIGATION_LIMIT_NOTE = `Vinci reached the limit of ${READ_ONLY_NAVIGATION_CEILING} read-only lookups for this turn — telling it to stop and answer. Press Escape if you want to step in.`;
 
 export default function (pi: ExtensionAPI) {
   installVinciUsageAccumulator(pi);
@@ -1014,7 +1014,7 @@ export default function (pi: ExtensionAPI) {
     if (ctx.hasUI) {
       ctx.ui.notify(
         invalidCount >= 4
-          ? "Vinci keeps sending a broken edit — telling it to stop and ask. Press Ctrl+C to step in."
+          ? "Vinci keeps sending a broken edit — telling it to stop and ask. Press Escape to step in."
           : "Vinci's change didn't fit in one call — coaching it to split the edit.",
         invalidCount >= 4 ? "warning" : "info",
       );
@@ -1023,7 +1023,7 @@ export default function (pi: ExtensionAPI) {
     return;
   });
 
-  /** Firmly block a runaway + tell the user (so they can Ctrl+C if they want out).
+  /** Firmly block a runaway + tell the user (so they can press Escape to interrupt).
    *
    *  IMPORTANT: a tool_call hook can only turn ONE call into an error result — it can NOT truly end the
    *  turn. The model keeps generating, each round a full re-send of the (growing) context, which is what
@@ -1231,7 +1231,7 @@ export default function (pi: ExtensionAPI) {
       }
       return firmBlock(
         ctx,
-        "Vinci's going in circles — telling it to stop and report where it's stuck. Press Ctrl+C to step in.",
+        "Vinci's going in circles — telling it to stop and report where it's stuck. Press Escape to step in.",
         `${STOP_AND_REPORT}\n\n(Blocked repeat #${n} of this exact call — the result cannot change. Write your answer as plain text now.)`,
         "Vinci kept repeating the same action without progress.",
       );
@@ -1557,7 +1557,7 @@ export default function (pi: ExtensionAPI) {
     if (readOnlyStreak >= EXPLORE_HARD) {
       return firmBlock(
         ctx,
-        "Vinci keeps exploring in circles — telling it to stop and answer. Press Ctrl+C to step in and ask something specific.",
+        "Vinci keeps exploring in circles — telling it to stop and answer. Press Escape to step in and ask something specific.",
         `${EXPLORE_STEER}\n\n(Read-only call #${readOnlyStreak} without answering — write what you know as plain text now.)`,
         "Vinci kept reading without reaching an answer.",
       );

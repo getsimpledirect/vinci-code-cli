@@ -321,11 +321,20 @@ input. This prevents the grader from becoming its own `done → reopen → rewri
 headless UI suite covers automatic continuation, the intentional question stop, and this review
 circuit breaker.
 
-**Absolute turn budget (additive extension):** `vinci-loopbreak.ts` caps total tool calls per turn.
-Helpful narration resets only the consecutive read-only streak; it never refunds this absolute
-budget. A talkative migration/rewrite loop is still a loop and must terminate deterministically.
-The exploration recovery steer is emitted once per streak: if the model ignores it and tries one
-more read, that blocked read cannot queue a second post-answer turn and duplicate the final response.
+**Absolute turn budget (additive extension):** `vinci-loopbreak.ts` enforces separate per-turn ceilings
+for actions (`TURN_CALL_CEILING`, counting non-navigation calls while exempting `ask_user`, up to
+`MAX_INCOMPLETE_UPGRADE_ATTEMPTS` higher-class verification upgrades per verifier fingerprint, a
+post-ceiling final verification proof, a fixation advisor/council call, and unattended local git
+finalization) and read-only shell/search lookups (`READ_ONLY_NAVIGATION_CEILING`), and resets
+per-turn counters and repeat maps on a new non-extension, non-streaming prompt or a qualifying idle
+`continue` (`source === "interactive"` with no `streamingBehavior`, covering interactive `tui` and
+print/JSON runs, while mid-stream steers, RPC continues, and active-turn extension continuations keep
+their spent budget and repeat state; intra-turn successful mutations and changed results also clear
+repeat streaks). Helpful narration resets only the
+consecutive read-only streak; it never refunds the per-turn ceilings. A talkative migration/rewrite
+loop is still a loop and must terminate deterministically. The exploration recovery steer is emitted
+once per streak: if the model ignores it and tries one more read, that blocked read cannot queue a
+second post-answer turn and duplicate the final response.
 
 **Plan-mode continuation (additive extension, same kill switch):** `vinci-plan.ts` owns the read-only
 side of the same contract. A progress paragraph cannot end planning before `present_plan`; it queues

@@ -23,8 +23,8 @@ assert.ok(Number.isInteger(LOOKUPS) && LOOKUPS > 0, "navigation ceiling is a pos
 const REMEDY = " Type continue to start a fresh turn on the same task.";
 const ACTION_REASON = `Vinci reached the limit of ${ACTIONS} actions allowed in one turn before finishing.`;
 const LOOKUP_REASON = `Vinci reached the limit of ${LOOKUPS} read-only lookups allowed in one turn before finishing.`;
-const ACTION_NOTE = `Vinci reached the limit of ${ACTIONS} actions for this turn — telling it to stop and answer. Press Ctrl+C if you want to step in.`;
-const LOOKUP_NOTE = `Vinci reached the limit of ${LOOKUPS} read-only lookups for this turn — telling it to stop and answer. Press Ctrl+C if you want to step in.`;
+const ACTION_NOTE = `Vinci reached the limit of ${ACTIONS} actions for this turn — telling it to stop and answer. Press Escape if you want to step in.`;
+const LOOKUP_NOTE = `Vinci reached the limit of ${LOOKUPS} read-only lookups for this turn — telling it to stop and answer. Press Escape if you want to step in.`;
 
 // The three run shapes. In rpc mode the host binds a UI context, so hasUI is true there too
 // (rpc-mode.ts binds uiContext; runner.ts sets hasUI from it); rpc prompts arrive as "rpc". Print
