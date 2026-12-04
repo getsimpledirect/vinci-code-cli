@@ -1720,6 +1720,110 @@ const cases = {
       }
     }
   },
+  async B40(mode) {
+    const name = "B40 manual compaction waits for an outer terminal delivery still in flight after nested B finishes (#193)";
+    let startedNested = false;
+    let outerReturned = false;
+    let markFirstBackoff;
+    const firstBackoff = new Promise((resolve) => { markFirstBackoff = resolve; });
+    let markBFinished;
+    const bFinished = new Promise((resolve) => { markBFinished = resolve; });
+    let openOuterGate;
+    const outerGate = new Promise((resolve) => { openOuterGate = resolve; });
+    let beforeCompactCalled = false;
+    let outerDoneAtCompact;
+    let outcomesAtCompact;
+    const f = await fixture(mode, {
+      baseDelayMs: 60_000,
+      compaction: { keepRecentTokens: 1 },
+      async firstAgentEnd(event) {
+        if (event.willRetry || startedNested) return;
+        startedNested = true;
+        await f.session.prompt("Complete request B with enough detail to keep history non-trivial.", { source: "interactive" });
+        markBFinished();
+        await outerGate;
+        outerReturned = true;
+      },
+      configureExtension(pi) {
+        pi.on("session_before_compact", () => {
+          beforeCompactCalled = true;
+          outerDoneAtCompact = outerReturned;
+          outcomesAtCompact = f.outcomes().length;
+        });
+      },
+    });
+    let completion;
+    try {
+      f.session.subscribe((event) => {
+        if (event.type === "auto_retry_start") markFirstBackoff();
+      });
+      f.faux.setResponses([
+        connectionError(),
+        fauxAssistantMessage("Request B finished with enough detail to compact cleanly across turns."),
+        fauxAssistantMessage("Compacted summary of A and B."),
+        fauxAssistantMessage("Turn prefix summary of B."),
+      ]);
+      completion = f.session.prompt("Complete request A with enough detail to compact cleanly across turns.");
+      await assertWithin(firstBackoff, 3_000, `${name}: A did not enter backoff`);
+      await delay(0);
+      f.session.abortRetry();
+      await assertWithin(bFinished, 4_000, `${name}: nested B did not finish`);
+      const compacting = f.session.compact();
+      await delay(50);
+      assert.equal(beforeCompactCalled, false, `${name}: compaction must wait for outer delivery before compacting`);
+      openOuterGate();
+      await assertWithin(Promise.all([compacting, completion]), 4_000, `${name}: compaction and outer delivery did not complete`);
+      assert.equal(outerDoneAtCompact, true, `${name}: outer delivery completed before session_before_compact ran`);
+      assert.equal(outcomesAtCompact, 2, `${name}: both B and A outcomes were recorded before compaction ran`);
+      const entries = f.session.sessionManager.getEntries();
+      const compactionIndex = entries.findIndex((entry) => entry.type === "compaction");
+      const outcomeIndices = entries
+        .map((entry, idx) => (entry.type === "custom" && entry.customType === "vinci-task-outcome" ? idx : -1))
+        .filter((idx) => idx >= 0);
+      assert.ok(compactionIndex >= 0, `${name}: compaction entry recorded`);
+      assert.equal(outcomeIndices.length, 2, `${name}: two outcome entries recorded`);
+      assert.ok(Math.max(...outcomeIndices) < compactionIndex, `${name}: no late outcome appended after compaction`);
+      assert.deepEqual(f.extensionErrors, []);
+    } finally {
+      openOuterGate();
+      f.session.abortRetry();
+      await completion?.catch(() => {});
+      f.close();
+    }
+
+    // Non-deadlock check: compact() called from inside A's own terminal delivery must not wait on itself.
+    let selfCompactMs;
+    let markSelfBackoff;
+    const selfBackoff = new Promise((resolve) => { markSelfBackoff = resolve; });
+    const selfFixture = await fixture(mode, {
+      baseDelayMs: 60_000,
+      captureExtensionErrors: true,
+      async firstAgentEnd(event) {
+        if (event.willRetry) return;
+        const started = Date.now();
+        await selfFixture.session.compact().catch(() => {});
+        selfCompactMs = Date.now() - started;
+      },
+    });
+    let selfCompletion;
+    try {
+      selfFixture.session.subscribe((event) => {
+        if (event.type === "auto_retry_start") markSelfBackoff();
+      });
+      selfFixture.faux.setResponses([connectionError(), fauxAssistantMessage("Must not be reached.")]);
+      selfCompletion = selfFixture.session.prompt("Complete request A.");
+      await assertWithin(selfBackoff, 3_000, `${name} (self-compact): A did not enter backoff`);
+      await delay(0);
+      selfFixture.session.abortRetry();
+      await assertWithin(selfCompletion, 4_000, `${name} (self-compact): A did not finish`);
+      assert.equal(typeof selfCompactMs, "number", `${name} (self-compact): compact() ran in handler`);
+      assert.ok(selfCompactMs < 1_000, `${name} (self-compact): returned in ${selfCompactMs} ms without self-waiting`);
+    } finally {
+      selfFixture.session.abortRetry();
+      await selfCompletion?.catch(() => {});
+      selfFixture.close();
+    }
+  },
 };
 
 let failures = 0;
