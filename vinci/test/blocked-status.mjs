@@ -62,10 +62,13 @@ test("top-level plain Status: blocked lines expose their specific blocker", () =
     ["Status: blocked: by sandbox", "Blocked: by sandbox"],
     ["Status: blocked—by sandbox", "Blocked: by sandbox"],
     ["Status: blocked (no network namespace)", "Blocked: no network namespace)"],
+    ["Status: blocked ###", "Blocked: ###"],
     ["**Status:** blocked by sandbox", "Blocked: by sandbox"],
     ["**Status:** **blocked** by sandbox", "Blocked: by sandbox"],
     ["**Status: blocked** by sandbox", "Blocked: by sandbox"],
+    ["**Status: blocked** — by sandbox", "Blocked: by sandbox"],
     ["**Status: blocked:** by sandbox", "Blocked: by sandbox"],
+    ["*Status: blocked* by sandbox", "Blocked: by sandbox"],
     ["__Status__: _blocked_ by sandbox", "Blocked: by sandbox"],
   ]) {
     assert.equal(vinciBlockedStatusLine(line), expected, `plain top-level status line must expose blocker: ${line}`);

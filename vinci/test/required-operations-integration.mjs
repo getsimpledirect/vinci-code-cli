@@ -363,7 +363,11 @@ test("bwrap-startup-sandbox-denial", async () => {
     "bwrap: Creating new namespace failed: Operation not permitted\n\nCommand exited with code 1",
     "bwrap: Can't create network socket: Permission denied\n\nCommand exited with code 1",
     "bwrap: No permissions to create new namespace, likely because the kernel does not allow non-privileged user namespaces.\n\nCommand exited with code 1",
-    "bubblewrap: setting up network namespace: Operation not permitted\n\nCommand exited with code 1",
+    "bwrap: setting up uid map: Permission denied\n\nCommand exited with code 1",
+    "bwrap: Failed to make / slave: Permission denied\n\nCommand exited with code 1",
+    "bwrap: Can't mount tmpfs on /newroot: Operation not permitted\n\nCommand exited with code 1",
+    "bwrap: Can't read /proc/1/ns/user: Permission denied\n\nCommand exited with code 1",
+    "bubblewrap: setting up network namespace: Operation not permitted\r\n\nCommand exited with code 1",
   ];
   const args = { command: "pytest" };
   for (const diagnostic of bwrapFailures) {
@@ -373,7 +377,7 @@ test("bwrap-startup-sandbox-denial", async () => {
       result("bash-bwrap", "bash", { isError: true, content: [{ type: "text", text: diagnostic }] }),
       complete(),
     ];
-    assertRequiredFailure(build(unflagged), "bash", diagnostic.split("\n")[0], args.command);
+    assertRequiredFailure(build(unflagged), "bash", diagnostic.split(/\r?\n/)[0], args.command);
 
     reset();
     const flagged = [
@@ -385,7 +389,7 @@ test("bwrap-startup-sandbox-denial", async () => {
       }),
       complete(),
     ];
-    assertRequiredFailure(build(flagged), "bash", diagnostic.split("\n")[0], args.command);
+    assertRequiredFailure(build(flagged), "bash", diagnostic.split(/\r?\n/)[0], args.command);
   }
   reset();
   const spoofedTextOnly = [
@@ -420,6 +424,8 @@ test("bwrap-startup-sandbox-denial", async () => {
     assistant("Status: blocked by sandbox, before tests could run."),
   ];
   blockedMessages.forEach((message) => host.branch.push({ type: "message", message }));
+  await emit(shellHost, "tool_call", { toolCallId: "bash-fail", toolName: "bash", input: args }, state.context);
+  await emit(shellHost, "tool_result", { toolCallId: "bash-fail", toolName: "bash", input: args, content: blockedMessages[1].content, details: blockedMessages[1].details, isError: true }, state.context);
   await emit(host, "agent_end", { messages: blockedMessages }, state.context);
   await emit(shellHost, "agent_end", { messages: blockedMessages }, state.context);
   assert.equal(outcome.getVinciTaskOutcome().state, "BLOCKED");
@@ -457,6 +463,8 @@ test("bwrap-startup-sandbox-denial", async () => {
     complete(),
   ];
   recoveredMessages.forEach((message) => resumedHost.branch.push({ type: "message", message }));
+  await emit(resumedShell, "tool_call", { toolCallId: "bash-retry", toolName: "bash", input: args }, resumed.context);
+  await emit(resumedShell, "tool_result", { toolCallId: "bash-retry", toolName: "bash", input: args, content: recoveredMessages[1].content, details: recoveredMessages[1].details, isError: false }, resumed.context);
   await emit(resumedHost, "agent_end", { messages: recoveredMessages }, resumed.context);
   await emit(resumedShell, "agent_end", { messages: recoveredMessages }, resumed.context);
   assert.equal(outcome.getVinciTaskOutcome().state, "DONE");
@@ -465,6 +473,22 @@ test("bwrap-startup-sandbox-denial", async () => {
   await resumedHost.commands.get("usage").handler("", resumed.context);
   assert.match(resumed.notifications.at(-1).text, /State: Done/);
   await emit(resumedShell, "session_shutdown", {}, resumed.context);
+
+  // Plain "Status: blocked ..." alone (without a failed tool result) also persists BLOCKED end-to-end.
+  const proseTaskId = "status-blocked-prose-e2e";
+  reset(proseTaskId);
+  const proseHost = registered(receipt.default);
+  const proseState = contextFor(proseHost, proseTaskId);
+  await emit(proseHost, "session_start", { reason: "startup" }, proseState.context);
+  await emit(proseHost, "before_agent_start", { prompt: "Summarize status." }, proseState.context);
+  await emit(proseHost, "agent_start", {}, proseState.context);
+  const proseMessages = [assistant("Status: blocked by sandbox, before tests could run.")];
+  proseMessages.forEach((m) => proseHost.branch.push({ type: "message", message: m }));
+  await emit(proseHost, "agent_end", { messages: proseMessages }, proseState.context);
+  assert.equal(outcome.getVinciTaskOutcome().state, "BLOCKED");
+  assert.equal(proseState.exitHint, 3);
+  await proseHost.commands.get("usage").handler("", proseState.context);
+  assert.match(proseState.notifications.at(-1).text, /State: Stopped — needs you/);
 });
 test("cancellation", () => {
   reset();
