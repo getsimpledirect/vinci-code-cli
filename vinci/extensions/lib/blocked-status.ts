@@ -23,7 +23,7 @@ export function vinciBlockedStatusLine(text: string): string | undefined {
     .join("\n");
   // Only paired emphasis around status labels is normalized; leave explanations/error codes intact.
   const normalized = prose.replace(
-    /(\*\*|__|\*|_)(Status|Blocked|Verification(?:[ \t]*:[ \t]*Blocked|[ \t]+blocked)?)([:—]?)\1/gi,
+    /(\*\*|__|\*|_)(Status(?:[ \t]*:[ \t]*Blocked)?|Blocked|Verification(?:[ \t]*:[ \t]*Blocked|[ \t]+blocked)?)([:—]?)\1/gi,
     "$2$3",
   );
   for (const proseLine of normalized.split("\n")) {
@@ -31,11 +31,13 @@ export function vinciBlockedStatusLine(text: string): string | undefined {
       /^ {0,3}(?:Blocked|Verification[ \t]+blocked|Verification[ \t]*:[ \t]*Blocked)[ \t]*(?::|—|\()[ \t]*(\S.*)/i,
     );
     if (line) return `Blocked: ${line[1].trim()}`;
-    const heading = proseLine.match(
-      /^ {0,3}#{1,6}[ \t]+Status[ \t]*:[ \t]*Blocked\b[ \t]*(?::|—|\()?[ \t]*(\S.*)/i,
+    const status = proseLine.match(
+      /^ {0,3}(?:(#{1,6})[ \t]+)?Status[ \t]*:[ \t]*Blocked\b(?:[ \t]*(?::|—|\()[ \t]*|[ \t]+)(\S.*)/i,
     );
-    const reason = heading?.[1].replace(/(?:^|[ \t]+)#+[ \t]*$/, "").trim();
-    if (reason) return `Blocked: ${reason}`;
+    if (status) {
+      const reason = (status[1] ? status[2].replace(/(?:^|[ \t]+)#+[ \t]*$/, "") : status[2]).trim();
+      if (reason) return `Blocked: ${reason}`;
+    }
   }
   return undefined;
 }

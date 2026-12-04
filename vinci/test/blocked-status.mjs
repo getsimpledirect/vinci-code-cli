@@ -54,6 +54,32 @@ test("top-level Markdown status headings expose their specific blocker", () => {
   );
 });
 
+test("top-level plain Status: blocked lines expose their specific blocker", () => {
+  for (const [line, expected] of [
+    ["Status: blocked by sandbox, before tests could run", "Blocked: by sandbox, before tests could run"],
+    ["   Status: blocked by sandbox", "Blocked: by sandbox"],
+    ["STATUS: BLOCKED by sandbox", "Blocked: by sandbox"],
+    ["Status: blocked: by sandbox", "Blocked: by sandbox"],
+    ["Status: blocked—by sandbox", "Blocked: by sandbox"],
+    ["Status: blocked (no network namespace)", "Blocked: no network namespace)"],
+    ["Status: blocked ###", "Blocked: ###"],
+    ["**Status:** blocked by sandbox", "Blocked: by sandbox"],
+    ["**Status:** **blocked** by sandbox", "Blocked: by sandbox"],
+    ["**Status: blocked** by sandbox", "Blocked: by sandbox"],
+    ["**Status: blocked** — by sandbox", "Blocked: by sandbox"],
+    ["**Status: blocked:** by sandbox", "Blocked: by sandbox"],
+    ["*Status: blocked* by sandbox", "Blocked: by sandbox"],
+    ["__Status__: _blocked_ by sandbox", "Blocked: by sandbox"],
+  ]) {
+    assert.equal(vinciBlockedStatusLine(line), expected, `plain top-level status line must expose blocker: ${line}`);
+  }
+  assert.equal(
+    vinciBlockedStatusLine("Could not write intervals.py.\nStatus: blocked by sandbox, before tests could run"),
+    "Blocked: by sandbox, before tests could run",
+    "later top-level Status: blocked line must be detected after explanation",
+  );
+});
+
 test("quoted, inline, indented and malformed heading examples are excluded", () => {
   for (const example of [
     "> ## Status: blocked by sandbox",
@@ -72,6 +98,17 @@ test("quoted, inline, indented and malformed heading examples are excluded", () 
     "## Status: blocked ###",
     "## **Status: blocked by sandbox",
     "## Status: **blocked by sandbox",
+    "> Status: blocked by sandbox",
+    "`Status: blocked by sandbox`",
+    "An example: Status: blocked by sandbox",
+    "    Status: blocked by sandbox",
+    "\tStatus: blocked by sandbox",
+    "Status: blockedness by sandbox",
+    "Status: blocked-by-sandbox",
+    "Status: blocked",
+    "Status: blocked   ",
+    "**Status: blocked by sandbox",
+    "Status: **blocked by sandbox",
   ]) {
     assert.equal(vinciBlockedStatusLine(example), undefined, `an example must not become task status: ${JSON.stringify(example)}`);
   }
@@ -80,6 +117,7 @@ test("quoted, inline, indented and malformed heading examples are excluded", () 
 test("fences preserve marker and opening length until a valid closing delimiter", () => {
   for (const example of [
     "```text\n## Status: blocked by sandbox\n```",
+    "```text\nStatus: blocked by sandbox\n```",
     "~~~text\n## Status: blocked by sandbox\n~~~",
     "```text\n## Status: blocked by sandbox",
     "~~~\n## Status: blocked by sandbox",
