@@ -331,6 +331,7 @@ export class ExtensionRunner {
 	private shortcutDiagnostics: ResourceDiagnostic[] = [];
 	private commandDiagnostics: ResourceDiagnostic[] = [];
 	private staleMessage: string | undefined;
+	private stopEmitOnStale = false;
 	private headlessExitHint: number | undefined;
 
 	constructor(
@@ -563,8 +564,11 @@ export class ExtensionRunner {
 
 	invalidate(
 		message = "This extension ctx is stale after session replacement or reload. Do not use a captured pi or command ctx after ctx.newSession(), ctx.fork(), ctx.switchSession(), or ctx.reload(). For newSession, fork, and switchSession, move post-replacement work into withSession and use the ctx passed to withSession. For reload, do not use the old ctx after await ctx.reload().",
-		options?: { skipRuntime?: boolean },
+		options?: { skipRuntime?: boolean; stopPendingEmit?: boolean },
 	): void {
+		if (options?.stopPendingEmit) {
+			this.stopEmitOnStale = true;
+		}
 		if (!this.staleMessage) {
 			this.staleMessage = message;
 			if (!options?.skipRuntime) {
@@ -817,7 +821,7 @@ export class ExtensionRunner {
 
 	async emit<TEvent extends RunnerEmitEvent>(event: TEvent): Promise<RunnerEmitResult<TEvent>> {
 		let result: SessionBeforeEventResult | undefined;
-		if (this.staleMessage) return result as RunnerEmitResult<TEvent>;
+		if (this.stopEmitOnStale) return result as RunnerEmitResult<TEvent>;
 		if (event.type === "agent_start") this.headlessExitHint = undefined;
 		const ctx = this.createContext();
 
@@ -826,7 +830,7 @@ export class ExtensionRunner {
 			if (!handlers || handlers.length === 0) continue;
 
 			for (const handler of handlers) {
-				if (this.staleMessage) return result as RunnerEmitResult<TEvent>;
+				if (this.stopEmitOnStale) return result as RunnerEmitResult<TEvent>;
 				try {
 					const handlerResult = await handler(event, ctx);
 
@@ -853,7 +857,7 @@ export class ExtensionRunner {
 	}
 
 	async emitMessageEnd(event: MessageEndEvent): Promise<AgentMessage | undefined> {
-		if (this.staleMessage) return undefined;
+		if (this.stopEmitOnStale) return undefined;
 		const ctx = this.createContext();
 		let currentMessage = event.message;
 		let modified = false;
@@ -863,7 +867,7 @@ export class ExtensionRunner {
 			if (!handlers || handlers.length === 0) continue;
 
 			for (const handler of handlers) {
-				if (this.staleMessage) return undefined;
+				if (this.stopEmitOnStale) return undefined;
 				try {
 					const currentEvent: MessageEndEvent = { ...event, message: currentMessage };
 					const handlerResult = (await handler(currentEvent, ctx)) as MessageEndEventResult | undefined;
@@ -897,7 +901,7 @@ export class ExtensionRunner {
 	}
 
 	async emitToolResult(event: ToolResultEvent): Promise<ToolResultEventResult | undefined> {
-		if (this.staleMessage) return undefined;
+		if (this.stopEmitOnStale) return undefined;
 		const ctx = this.createContext();
 		const currentEvent: ToolResultEvent = { ...event };
 		let modified = false;
@@ -907,7 +911,7 @@ export class ExtensionRunner {
 			if (!handlers || handlers.length === 0) continue;
 
 			for (const handler of handlers) {
-				if (this.staleMessage) return undefined;
+				if (this.stopEmitOnStale) return undefined;
 				try {
 					const handlerResult = (await handler(currentEvent, ctx)) as ToolResultEventResult | undefined;
 					if (!handlerResult) continue;
@@ -950,7 +954,7 @@ export class ExtensionRunner {
 
 	async emitToolCall(event: ToolCallEvent): Promise<ToolCallEventResult | undefined> {
 		let result: ToolCallEventResult | undefined;
-		if (this.staleMessage) return result;
+		if (this.stopEmitOnStale) return result;
 		const ctx = this.createContext();
 
 		for (const ext of this.extensions) {
@@ -958,7 +962,7 @@ export class ExtensionRunner {
 			if (!handlers || handlers.length === 0) continue;
 
 			for (const handler of handlers) {
-				if (this.staleMessage) return result;
+				if (this.stopEmitOnStale) return result;
 				const handlerResult = await handler(event, ctx);
 
 				if (handlerResult) {
@@ -974,7 +978,7 @@ export class ExtensionRunner {
 	}
 
 	async emitUserBash(event: UserBashEvent): Promise<UserBashEventResult | undefined> {
-		if (this.staleMessage) return undefined;
+		if (this.stopEmitOnStale) return undefined;
 		const ctx = this.createContext();
 
 		for (const ext of this.extensions) {
@@ -982,7 +986,7 @@ export class ExtensionRunner {
 			if (!handlers || handlers.length === 0) continue;
 
 			for (const handler of handlers) {
-				if (this.staleMessage) return undefined;
+				if (this.stopEmitOnStale) return undefined;
 				try {
 					const handlerResult = await handler(event, ctx);
 					if (handlerResult) {
@@ -1005,7 +1009,7 @@ export class ExtensionRunner {
 	}
 
 	async emitContext(messages: AgentMessage[]): Promise<AgentMessage[]> {
-		if (this.staleMessage) return messages;
+		if (this.stopEmitOnStale) return messages;
 		const ctx = this.createContext();
 		const signal = ctx.signal;
 		let currentMessages = structuredClone(messages);
@@ -1015,7 +1019,7 @@ export class ExtensionRunner {
 			if (!handlers || handlers.length === 0) continue;
 
 			for (const handler of handlers) {
-				if (this.staleMessage) return currentMessages;
+				if (this.stopEmitOnStale) return currentMessages;
 				try {
 					const event: ContextEvent = { type: "context", messages: currentMessages };
 					const handlerResult = signal
@@ -1046,7 +1050,7 @@ export class ExtensionRunner {
 
 	async emitBeforeProviderRequest(payload: unknown): Promise<unknown> {
 		let currentPayload = payload;
-		if (this.staleMessage) return currentPayload;
+		if (this.stopEmitOnStale) return currentPayload;
 		const ctx = this.createContext();
 
 		for (const ext of this.extensions) {
@@ -1054,7 +1058,7 @@ export class ExtensionRunner {
 			if (!handlers || handlers.length === 0) continue;
 
 			for (const handler of handlers) {
-				if (this.staleMessage) return currentPayload;
+				if (this.stopEmitOnStale) return currentPayload;
 				try {
 					const event: BeforeProviderRequestEvent = {
 						type: "before_provider_request",
@@ -1081,7 +1085,7 @@ export class ExtensionRunner {
 	}
 
 	async emitBeforeProviderHeaders(headers: ProviderHeaders): Promise<ProviderHeaders> {
-		if (this.staleMessage) return headers;
+		if (this.stopEmitOnStale) return headers;
 		const ctx = this.createContext();
 
 		for (const ext of this.extensions) {
@@ -1089,7 +1093,7 @@ export class ExtensionRunner {
 			if (!handlers || handlers.length === 0) continue;
 
 			for (const handler of handlers) {
-				if (this.staleMessage) return headers;
+				if (this.stopEmitOnStale) return headers;
 				try {
 					// Handlers mutate `headers` in place; the return value is ignored.
 					const event: BeforeProviderHeadersEvent = {
@@ -1119,7 +1123,7 @@ export class ExtensionRunner {
 		systemPrompt: string,
 		systemPromptOptions: BuildSystemPromptOptions,
 	): Promise<BeforeAgentStartCombinedResult | undefined> {
-		if (this.staleMessage) return undefined;
+		if (this.stopEmitOnStale) return undefined;
 		let currentSystemPrompt = systemPrompt;
 		const ctx = Object.defineProperties(
 			{},
@@ -1137,7 +1141,7 @@ export class ExtensionRunner {
 			if (!handlers || handlers.length === 0) continue;
 
 			for (const handler of handlers) {
-				if (this.staleMessage) return undefined;
+				if (this.stopEmitOnStale) return undefined;
 				try {
 					const event: BeforeAgentStartEvent = {
 						type: "before_agent_start",
@@ -1192,7 +1196,7 @@ export class ExtensionRunner {
 		const skillPaths: Array<{ path: string; extensionPath: string }> = [];
 		const promptPaths: Array<{ path: string; extensionPath: string }> = [];
 		const themePaths: Array<{ path: string; extensionPath: string }> = [];
-		if (this.staleMessage) return { skillPaths, promptPaths, themePaths };
+		if (this.stopEmitOnStale) return { skillPaths, promptPaths, themePaths };
 		const ctx = this.createContext();
 
 		for (const ext of this.extensions) {
@@ -1200,7 +1204,7 @@ export class ExtensionRunner {
 			if (!handlers || handlers.length === 0) continue;
 
 			for (const handler of handlers) {
-				if (this.staleMessage) return { skillPaths, promptPaths, themePaths };
+				if (this.stopEmitOnStale) return { skillPaths, promptPaths, themePaths };
 				try {
 					const event: ResourcesDiscoverEvent = { type: "resources_discover", cwd, reason };
 					const handlerResult = await handler(event, ctx);
@@ -1238,14 +1242,14 @@ export class ExtensionRunner {
 		source: InputSource,
 		streamingBehavior?: "steer" | "followUp",
 	): Promise<InputEventResult> {
-		if (this.staleMessage) return { action: "continue" };
+		if (this.stopEmitOnStale) return { action: "continue" };
 		const ctx = this.createContext();
 		let currentText = text;
 		let currentImages = images;
 
 		for (const ext of this.extensions) {
 			for (const handler of ext.handlers.get("input") ?? []) {
-				if (this.staleMessage) return { action: "continue" };
+				if (this.stopEmitOnStale) return { action: "continue" };
 				try {
 					const event: InputEvent = {
 						type: "input",

@@ -3204,6 +3204,7 @@ export class AgentSession {
 			if (this._extensionRunner !== previousRunner) {
 				previousRunner.invalidate(undefined, {
 					skipRuntime: previousRunner.sharesRuntimeWith(this._extensionRunner),
+					stopPendingEmit: true,
 				});
 			}
 		}
