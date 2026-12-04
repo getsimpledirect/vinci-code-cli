@@ -833,6 +833,36 @@ console.log(`\nmask-integration: ${pass}/${pass} checks passed (real vinciMaskSe
       masked: false,
     },
   ];
+  // Encoded secret matrix (#207): cover standard base64 (+/), base64url (-_), pure alphanumeric base64,
+  // and non-secret controls with -/_ so ordinary identifiers remain untouched.
+  const testToken = `${"gh"}p_${"Q1w2E3r4T5y6"}${"U7i8O9p0A1s2"}${"D3f4G5h6J7k8"}`;
+  const plusSlashPrefix = Buffer.from([0xfb, 0xff, 0xbf]);
+  const stdB64 = Buffer.concat([plusSlashPrefix, Buffer.from(` ${testToken}`)]).toString("base64");
+  assert.ok(stdB64.includes("+") && stdB64.includes("/"), "std base64 fixture contains + and /");
+  const urlB64NoPad = Buffer.concat([plusSlashPrefix, Buffer.from(` ${testToken}`)]).toString("base64url");
+  assert.ok(urlB64NoPad.includes("-") && urlB64NoPad.includes("_"), "base64url fixture contains - and _");
+  const urlB64Padded = `${Buffer.concat([plusSlashPrefix, Buffer.from(` TOKEN=${testToken}`)]).toString("base64url")}=`;
+  assert.ok(urlB64Padded.includes("-") && urlB64Padded.includes("_"), "padded base64url fixture contains - and _");
+  const wrapLines = (s, width) => (s.match(new RegExp(`.{1,${width}}`, "g")) ?? [s]).join("\n");
+  const stdMultiline = wrapLines(Buffer.concat([plusSlashPrefix, Buffer.from(` Notes:\nTOKEN=${testToken}\n`)]).toString("base64"), 24);
+  assert.ok(stdMultiline.includes("+") && stdMultiline.includes("/"), "multiline std base64 contains + and /");
+  const urlMultiline = wrapLines(Buffer.concat([plusSlashPrefix, Buffer.from(` Notes:\nTOKEN=${testToken}\n`)]).toString("base64url"), 24);
+  assert.ok(urlMultiline.includes("-") && urlMultiline.includes("_"), "multiline base64url contains - and _");
+  const alnumB64 = Buffer.from(`DB_SECRET=${"aB1cD2eF3gH4iJ5kL6"}`, "utf8").toString("base64").replace(/=+$/, "");
+  assert.match(alnumB64, /^[A-Za-z0-9]+$/, "alnum base64 fixture contains only alphanumerics");
+  const benignUrlB64 = Buffer.concat([plusSlashPrefix, Buffer.from(" ordinary_public_documentation_payload_without_credentials")]).toString("base64url");
+  assert.ok(benignUrlB64.includes("-") && benignUrlB64.includes("_"), "benign base64url control contains - and _");
+  cases.push(
+    { name: "#207 standard base64 (+/)", input: `payload ${stdB64} end`, masked: true, leak: stdB64.slice(4, 16) },
+    { name: "#207 multiline standard base64", input: stdMultiline, masked: true, leak: stdMultiline.slice(4, 16) },
+    { name: "#207 base64url unpadded (-_)", input: `payload ${urlB64NoPad} end`, masked: true, leak: urlB64NoPad.slice(4, 16) },
+    { name: "#207 base64url padded (-_=)", input: `payload ${urlB64Padded} end`, masked: true, leak: urlB64Padded.slice(4, 16) },
+    { name: "#207 multiline base64url (-_)", input: urlMultiline, masked: true, leak: urlMultiline.slice(4, 16) },
+    { name: "#207 pure alnum base64", input: `payload ${alnumB64} end`, masked: true, leak: alnumB64.slice(4, 16) },
+    { name: "#207 control underscore identifier", input: "my_very_long_service_configuration_identifier_name", masked: false },
+    { name: "#207 control hyphen identifier", input: "prod-us-west-1-primary-database-connection-pool-config", masked: false },
+    { name: "#207 control benign base64url", input: `benign ${benignUrlB64} end`, masked: false },
+  );
   const maskers = [
     { name: "model", mask: redactSecrets, marker: "<vinci-secret>", sentinel: "<vinci-secret>" },
     { name: "display", mask: vinciMaskSecrets, marker: "‹redacted›", sentinel: "‹redacted›" },

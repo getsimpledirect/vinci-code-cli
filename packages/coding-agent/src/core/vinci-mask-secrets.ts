@@ -537,12 +537,13 @@ function containsSecretMaterial(text: string): boolean {
 
 function maskEncodedSecrets(text: string, render: SecretRenderer): string {
 	if (text.length < 12) return text;
-	const checkBase64 = (run: string): string => {
+	const checkEncodedBase64 = (run: string, urlSafe: boolean): string => {
 		const compact = run.replace(/\s+/g, "");
+		const normalized = urlSafe ? compact.replace(/-/g, "+").replace(/_/g, "/") : compact;
 		for (let offset = 0; offset < 4; offset++) {
-			if (compact.length - offset < 16) break;
+			if (normalized.length - offset < 16) break;
 			try {
-				const decoded = Buffer.from(compact.slice(offset), "base64").toString("latin1");
+				const decoded = Buffer.from(normalized.slice(offset), "base64").toString("latin1");
 				if (decoded.length >= 6 && containsSecretMaterial(decoded)) return render(run, "secret");
 			} catch {
 				// Not decodable at this phase.
@@ -551,8 +552,16 @@ function maskEncodedSecrets(text: string, render: SecretRenderer): string {
 		return run;
 	};
 
-	let output = text.replace(/(?:[A-Za-z0-9+/]{20,120}\r?\n)+[A-Za-z0-9+/]{2,120}={0,2}/g, checkBase64);
-	output = output.replace(/[A-Za-z0-9+/]{16,}={0,2}/g, checkBase64);
+	const checkStandard = (run: string): string => (/[+/]/.test(run) ? checkEncodedBase64(run, false) : run);
+	const checkUrlSafe = (run: string): string => (/[-_]/.test(run) ? checkEncodedBase64(run, true) : run);
+	const checkAlnum = (run: string): string => checkEncodedBase64(run, false);
+
+	let output = text.replace(/(?:[A-Za-z0-9+/]{20,120}\r?\n)+[A-Za-z0-9+/]{2,120}={0,2}/g, checkStandard);
+	output = output.replace(/[A-Za-z0-9+/]{16,}={0,2}/g, checkStandard);
+	output = output.replace(/(?:[A-Za-z0-9_-]{20,120}\r?\n)+[A-Za-z0-9_-]{2,120}={0,2}/g, checkUrlSafe);
+	output = output.replace(/[A-Za-z0-9_-]{16,}={0,2}/g, checkUrlSafe);
+	output = output.replace(/(?:[A-Za-z0-9]{20,120}\r?\n)+[A-Za-z0-9]{2,120}={0,2}/g, checkAlnum);
+	output = output.replace(/[A-Za-z0-9]{16,}={0,2}/g, checkAlnum);
 	return output.replace(/[0-9a-fA-F](?:[0-9a-fA-F]|[ \t\r\n]){14,}[0-9a-fA-F]/g, (run) => {
 		const hex = run.replace(/[^0-9a-fA-F]/g, "");
 		for (const phase of [0, 1]) {
