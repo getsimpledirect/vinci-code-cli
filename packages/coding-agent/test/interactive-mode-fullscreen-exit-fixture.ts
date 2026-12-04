@@ -100,10 +100,12 @@ process.on("exit", (code) => {
 	}
 	core.cleanup();
 });
+const rawWatchdogMs = Number(process.env.VINCI_FULLSCREEN_WATCHDOG_MS);
+const watchdogMs = Number.isFinite(rawWatchdogMs) && rawWatchdogMs >= 1000 ? Math.trunc(rawWatchdogMs) : 20_000;
 const watchdog = setTimeout(() => {
-	process.stderr.write("Fixture exceeded 20 seconds; inspect its captured output.\n");
+	process.stderr.write(`Fixture exceeded ${watchdogMs}ms; inspect its captured output.\n`);
 	process.exit(70);
-}, 20_000);
+}, watchdogMs);
 watchdog.unref();
 
 await mode.init();
