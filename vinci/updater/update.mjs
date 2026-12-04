@@ -18,7 +18,7 @@ import {
 	writeFile,
 } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, join, posix, resolve } from "node:path";
+import { basename, dirname, join, posix, resolve } from "node:path";
 import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
@@ -80,6 +80,15 @@ async function pathIsReachable(path) {
 		return true;
 	} catch (error) {
 		if (error?.code === "ENOENT") return false;
+		throw error;
+	}
+}
+
+async function pathIsFile(path) {
+	try {
+		return (await stat(path)).isFile();
+	} catch (error) {
+		if (error?.code === "ENOENT" || error?.code === "ENOTDIR") return false;
 		throw error;
 	}
 }
@@ -464,10 +473,34 @@ async function validatePayload(path, expectedVersion) {
 	const updater = join(path, "vinci", "updater", "update.mjs");
 	const shim = join(path, "vinci", "updater", "vinci");
 	const key = join(path, "vinci", "updater", "public-key.pem");
-	for (const required of [launcher, updater, shim, key]) {
-		if (!(await pathExists(required))) fail(`Vinci artifact is incomplete: ${required}`);
+	const runtime = join(path, "packages", "coding-agent", "dist", "cli.js");
+	for (const required of [launcher, updater, shim, key, runtime]) {
+		if (!(await pathIsFile(required))) fail(`Vinci artifact is incomplete: ${required}`);
 	}
-	return { launcher, updater, shim, key };
+	return { launcher, updater, shim, key, runtime };
+}
+
+async function isPayloadValid(path, expectedVersion) {
+	try {
+		await validatePayload(path, expectedVersion);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+async function replaceDirectory(source, target) {
+	const backup = join(dirname(target), `.damaged-${basename(target)}-${process.pid}-${Date.now()}`);
+	await rename(target, backup);
+	try {
+		await rename(source, target);
+	} catch (error) {
+		try {
+			await rename(backup, target);
+		} catch {}
+		throw error;
+	}
+	await rm(backup, { recursive: true, force: true });
 }
 
 async function smokePayload(path) {
@@ -533,7 +566,9 @@ async function installExtracted(home, binDir, source, manifest) {
 		const target = join(versions, manifest.signed.version);
 		await mkdir(versions, { recursive: true });
 		if (await pathExists(target)) {
-			await validatePayload(target, manifest.signed.version);
+			if (!(await isPayloadValid(target, manifest.signed.version))) {
+				await replaceDirectory(source, target);
+			}
 		} else {
 			await rename(source, target);
 		}
@@ -576,8 +611,11 @@ async function downloadAndInstall(home, manifest, forceSameSequence = false) {
 			await smokePayload(stage);
 			const target = join(versions, manifest.signed.version);
 			if (await pathExists(target)) {
-				await validatePayload(target, manifest.signed.version);
-				await rm(stage, { recursive: true, force: true });
+				if (await isPayloadValid(target, manifest.signed.version)) {
+					await rm(stage, { recursive: true, force: true });
+				} else {
+					await replaceDirectory(stage, target);
+				}
 			} else {
 				await rename(stage, target);
 			}
@@ -704,10 +742,11 @@ async function beforeLaunch() {
 
 async function updateNow() {
 	const home = updaterHome();
-	const version = await currentVersion(home);
-	if (!version) fail("Vinci Code has no active version. Re-run the installer.");
+	const active = await currentTarget(home);
+	const version = active ? await versionAt(active) : undefined;
+	if (!active || !version) fail("Vinci Code has no active version. Re-run the installer.");
 	const manifest = await resolveManifest(home, true);
-	if (manifest.signed.version === version) {
+	if (manifest.signed.version === version && (await isPayloadValid(active, version))) {
 		await withUpdateLock(home, async () => {
 			const state = await readState(home);
 			const lastSequence = Number.isSafeInteger(state.lastSequence) ? state.lastSequence : 0;
@@ -805,10 +844,11 @@ async function doctor() {
 		join(home, "updater", "update.mjs"),
 		join(home, "updater", "public-key.pem"),
 		join(target, "vinci", "bin", "vinci"),
+		join(target, "packages", "coding-agent", "dist", "cli.js"),
 	];
 	const state = await readState(home);
 	if (typeof state.binDir === "string") checks.push(join(state.binDir, "vinci"));
-	for (const path of checks) if (!(await pathIsReachable(path))) fail(`Missing installation component: ${path}`);
+	for (const path of checks) if (!(await pathIsFile(path))) fail(`Missing installation component: ${path}`);
 	const report = environmentReport();
 	console.log(`Vinci Code ${version}`);
 	console.log(`Active: ${target}`);
