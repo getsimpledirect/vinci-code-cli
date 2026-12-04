@@ -210,7 +210,7 @@ export interface ExtensionBindings {
 	headlessNotify?: (message: string, type?: "info" | "warning" | "error") => void;
 	mode?: ExtensionMode;
 	commandContextActions?: ExtensionCommandContextActions;
-	abortHandler?: () => void;
+	abortHandler?: (keepVinciFreshFollowUps: boolean) => void;
 	shutdownHandler?: ShutdownHandler;
 	onError?: ExtensionErrorListener;
 }
@@ -304,6 +304,14 @@ interface PromptPreflightState {
 interface VinciActionLimitStop {
 	limit: number;
 	continuePattern: RegExp;
+	turnstopSignal?: AbortSignal;
+}
+
+interface VinciFreshFollowUp {
+	text: string;
+	options: PromptOptions;
+	signal: AbortSignal;
+	stop: VinciActionLimitStop;
 }
 
 /** The prompt preflight scopes whose handlers the current async call chain runs inside, if any. */
@@ -330,8 +338,8 @@ export class AgentSession {
 	private _steeringMessages: string[] = [];
 	/** Tracks pending follow-up messages for UI display. Removed when delivered. */
 	private _followUpMessages: string[] = [];
-	/** A capped turn must settle before these prompts go through normal input preflight. */
-	private _vinciFreshFollowUps: { text: string; options: PromptOptions }[] = [];
+	/** A capped prompt owns its pending fresh continue until the prompt settles. */
+	private _vinciPrompt?: { followUp?: VinciFreshFollowUp };
 	private _vinciActionLimitStop?: VinciActionLimitStop;
 	/** Messages queued to be included with the next user prompt as context ("asides"). */
 	private _pendingNextTurnMessages: CustomMessage[] = [];
@@ -392,7 +400,7 @@ export class AgentSession {
 	private _extensionHeadlessNotify?: (message: string, type?: "info" | "warning" | "error") => void;
 	private _extensionMode: ExtensionMode = "print";
 	private _extensionCommandContextActions?: ExtensionCommandContextActions;
-	private _extensionAbortHandler?: () => void;
+	private _extensionAbortHandler?: ExtensionBindings["abortHandler"];
 	private _extensionShutdownHandler?: ShutdownHandler;
 	private _extensionErrorListener?: ExtensionErrorListener;
 	private _extensionErrorUnsubscriber?: () => void;
@@ -668,11 +676,14 @@ export class AgentSession {
 			}
 		}
 
-		// Emit to extensions first
-		await this._emitExtensionEvent(event);
-
-		// Notify all listeners
-		this._emit(event.type === "agent_end" ? { ...event, willRetry: this._willRetryAfterAgentEnd(event) } : event);
+		try {
+			// Emit to extensions first, then notify session listeners.
+			await this._emitExtensionEvent(event);
+			this._emit(event.type === "agent_end" ? { ...event, willRetry: this._willRetryAfterAgentEnd(event) } : event);
+		} finally {
+			// Print/JSON listeners read the marker during agent_end delivery.
+			if (event.type === "agent_end") this._vinciActionLimitStop = undefined;
+		}
 
 		// Handle session persistence
 		if (event.type === "message_end") {
@@ -1024,7 +1035,7 @@ export class AgentSession {
 	 * Call this when completely done with the session.
 	 */
 	dispose(): void {
-		this._vinciFreshFollowUps = [];
+		this._vinciPrompt = undefined;
 		const runner = this._extensionRunner;
 		const hasHeldAgentEnd =
 			this._heldRetryAgentEndMessages !== undefined ||
@@ -1298,7 +1309,12 @@ export class AgentSession {
 	}
 
 	private async _runAgentPrompt(messages: AgentMessage | AgentMessage[]): Promise<void> {
+		const prompt: { followUp?: VinciFreshFollowUp } = {};
+		const replacedFollowUp = this._vinciPrompt?.followUp;
+		this._vinciPrompt = prompt;
+		let followUp: VinciFreshFollowUp | undefined;
 		try {
+			if (replacedFollowUp) this._emitQueueUpdate();
 			this._vinciThresholdCompacted = false; // [vinci] fresh per user turn
 			await this.agent.prompt(messages);
 			while (await this._handlePostAgentRun()) {
@@ -1443,11 +1459,14 @@ export class AgentSession {
 			}
 		} finally {
 			this._systemPromptOverride = undefined;
+			if (this._vinciPrompt === prompt) {
+				followUp = prompt.followUp;
+				this._vinciPrompt = undefined;
+				if (followUp) this._emitQueueUpdate();
+			}
 			this._flushPendingBashMessages();
 		}
-		const followUp = this._vinciFreshFollowUps.shift();
-		if (followUp) {
-			this._emitQueueUpdate();
+		if (followUp && (!followUp.signal.aborted || followUp.stop.turnstopSignal === followUp.signal)) {
 			await this.prompt(followUp.text, followUp.options);
 		}
 	}
@@ -1524,17 +1543,28 @@ export class AgentSession {
 			}
 		}
 
+		const cappedPrompt = this._vinciPrompt;
+		const actionLimitStop = this._vinciActionLimitStop;
 		if (
 			this._extensionMode === "tui" &&
 			this.isStreaming &&
+			cappedPrompt &&
 			options?.streamingBehavior &&
 			(options.source ?? "interactive") === "interactive" &&
-			this._vinciActionLimitStop?.continuePattern.test(text)
+			actionLimitStop?.continuePattern.test(text)
 		) {
 			// The agent's follow-up queue is drained inside the current run. Hold this input
 			// until the run settles so the idle input hook can grant a fresh budget.
-			this._vinciFreshFollowUps.push({ text, options: { expandPromptTemplates, images: options.images } });
-			this._emitQueueUpdate();
+			const signal = this.agent.signal;
+			if (!cappedPrompt.followUp && signal && !signal.aborted) {
+				cappedPrompt.followUp = {
+					text,
+					options: { expandPromptTemplates, images: options.images },
+					signal,
+					stop: actionLimitStop,
+				};
+				this._emitQueueUpdate();
+			}
 			preflightResult?.(true);
 			return;
 		}
@@ -2281,16 +2311,18 @@ export class AgentSession {
 
 	/**
 	 * Clear all queued messages and return them.
-	 * Useful for restoring to editor when user aborts.
+	 * An abort restores ordinary queued messages to the editor and drops a pending cap recovery
+	 * unless the action cap itself requested the abort.
 	 * @returns Object with steering and followUp arrays
 	 */
-	clearQueue(keepVinciFreshFollowUps = false): { steering: string[]; followUp: string[] } {
+	clearQueue(keepVinciFreshFollowUps = false, aborting = false): { steering: string[]; followUp: string[] } {
 		// [vinci] Snapshot and cancel deferred nested + held preflight prompts too (#190).
 		const steering = [...this.getSteeringMessages()];
-		const followUp = keepVinciFreshFollowUps
-			? this._collectVisibleQueueMessages("followUp")
-			: [...this.getFollowUpMessages()];
-		if (!keepVinciFreshFollowUps) this._vinciFreshFollowUps = [];
+		const followUp =
+			aborting || keepVinciFreshFollowUps
+				? this._collectVisibleQueueMessages("followUp")
+				: [...this.getFollowUpMessages()];
+		if (!keepVinciFreshFollowUps && this._vinciPrompt) this._vinciPrompt.followUp = undefined;
 		this._steeringMessages = [];
 		this._followUpMessages = [];
 		for (const state of this._preflightStack) {
@@ -2309,6 +2341,12 @@ export class AgentSession {
 		return { steering, followUp };
 	}
 
+	discardVinciFreshFollowUp(): void {
+		if (!this._vinciPrompt?.followUp) return;
+		this._vinciPrompt.followUp = undefined;
+		this._emitQueueUpdate();
+	}
+
 	/** Number of pending messages (includes both steering and follow-up) */
 	get pendingMessageCount(): number {
 		return this.getSteeringMessages().length + this.getFollowUpMessages().length;
@@ -2321,7 +2359,10 @@ export class AgentSession {
 
 	/** Get pending follow-up messages (read-only) */
 	getFollowUpMessages(): readonly string[] {
-		return [...this._collectVisibleQueueMessages("followUp"), ...this._vinciFreshFollowUps.map(({ text }) => text)];
+		const messages = this._collectVisibleQueueMessages("followUp");
+		const followUp = this._vinciPrompt?.followUp;
+		if (followUp) messages.push(followUp.text);
+		return messages;
 	}
 
 	get resourceLoader(): ResourceLoader {
@@ -2332,6 +2373,7 @@ export class AgentSession {
 	 * Abort current operation and wait for agent to become idle.
 	 */
 	async abort(): Promise<void> {
+		this.discardVinciFreshFollowUp();
 		this.abortRetry();
 		this.agent.abort();
 		await this.agent.waitForIdle();
@@ -3218,7 +3260,14 @@ export class AgentSession {
 				getSignal: () => this.agent.signal,
 				abort: () => {
 					if (this._extensionAbortHandler) {
-						this._extensionAbortHandler();
+						const signal = this.agent.signal;
+						const followUp = this._vinciPrompt?.followUp;
+						const keepFollowUp =
+							!!signal &&
+							!signal.aborted &&
+							followUp?.signal === signal &&
+							followUp.stop.turnstopSignal === signal;
+						this._extensionAbortHandler(keepFollowUp);
 						return;
 					}
 					void this.abort();

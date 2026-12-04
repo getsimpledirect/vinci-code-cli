@@ -209,8 +209,9 @@ and `/usage` show “Waiting for you” for `WAITING` and “Stopped — needs y
 shows the state name. See [verification states and continuation](docs/verification.md).
 
 After the 25-action limit stops a turn, type `continue` in the terminal. If the answer is still
-streaming, Vinci queues it for the next turn. The fresh turn resets the action budget, lookup budget,
-and repeat tracking. Print and JSON modes report the action limit and recovery command on stderr.
+streaming, Vinci queues one fresh turn. Press Escape to interrupt and discard the queued `continue`.
+The fresh turn resets the action budget, lookup budget, and repeat tracking. Print and JSON modes
+report the action limit and recovery command on stderr.
 Resume with `vinci -p -c "continue"` using the same `--session-dir`.
 
 ## Run it

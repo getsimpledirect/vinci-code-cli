@@ -163,13 +163,14 @@ The three fixes are the three flaws, in order. The shape is right; it leaks at e
   (`streamingBehavior` set), an RPC `continue` (`source: "rpc"`), or an extension continuation keeps
   the spent budget. The one exception is the interactive terminal after a `TURN_CALL_CEILING` stop:
   a `continue` typed while the answer is still streaming is held until the capped run settles and is
-  then sent as an idle prompt, so it starts a fresh turn. A qualifying idle `continue` resets per-turn
-  counters and repeat/fixation maps (`seen`, `lastResultSig`, `failedMutationCalls`, `recent`) while
-  preserving `task` and verification state (any non-extension, non-streaming input also clears stop
-  latches). Print (`-p`) and JSON (`--mode json`) report an action-cap stop on stderr with the
-  recovery command `vinci -p -c "continue"` (use the same `--session-dir`). A blocked run exits with
-  code 3. JSON also includes `vinciActionLimit` on `agent_end`, with `limit` and `resumeCommand`
-  fields.
+  then sent as one idle prompt, so it starts one fresh turn. `Escape` interrupts the run and discards
+  the held `continue`. A qualifying idle `continue` resets per-turn counters and repeat/fixation maps
+  (`seen`, `lastResultSig`, `failedMutationCalls`, `recent`) while preserving `task` and
+  verification state (any non-extension, non-streaming input also clears stop latches). Print (`-p`)
+  and JSON (`--mode json`) report only a `TURN_CALL_CEILING` stop on stderr with the recovery command
+  `vinci -p -c "continue"` (use the same `--session-dir`). A blocked run exits with code 3. JSON also
+  includes `vinciActionLimit` on the capped `agent_end`, with `limit` and `resumeCommand` fields. A
+  `READ_ONLY_NAVIGATION_CEILING` stop has no stderr cap diagnostic or JSON limit field.
 - **Source ownership** — `vinci-scope.ts` treats `node_modules` as read-only diagnostic evidence,
   blocks direct edits there, and mechanically appends bounded `git grep` evidence for tracked project
   imports, wrappers, and configuration before a project-level fix. A mutation is blocked until every

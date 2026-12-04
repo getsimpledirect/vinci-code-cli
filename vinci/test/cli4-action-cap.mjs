@@ -16,7 +16,10 @@ process.env.GIT_CONFIG_GLOBAL = join(scratch, "gitconfig");
 
 const loader = createJiti(import.meta.url, {
   moduleCache: true, tryNative: false, fsCache: false,
-  alias: { "@earendil-works/pi-agent-core": resolve(root, "packages/agent/src/index.ts") },
+  alias: {
+    "@earendil-works/pi-agent-core": resolve(root, "packages/agent/src/index.ts"),
+    "@earendil-works/pi-tui": resolve(root, "packages/tui/src/index.ts"),
+  },
 });
 const load = (name) => loader.import(resolve(root, name), { default: false });
 const core = (name) => load(`packages/coding-agent/src/core/${name}.ts`);
@@ -27,15 +30,17 @@ const { SettingsManager } = await core("settings-manager");
 const { createEventBus } = await core("event-bus");
 const { createExtensionRuntime, loadExtensionFromFactory } = await core("extensions/loader");
 const { runPrintMode } = await load("packages/coding-agent/src/modes/print-mode.ts");
+const { InteractiveMode } = await load("packages/coding-agent/src/modes/interactive/interactive-mode.ts");
 const { default: loopbreak } = await load("vinci/extensions/vinci-loopbreak.ts");
 const { default: receipt } = await load("vinci/extensions/vinci-receipt.ts");
 
 const closing = "The first attempt is over.";
 const resumeCommand = 'vinci -p -c "continue"';
 const capLine = `Vinci stopped at the limit of 25 actions in one turn. To resume: ${resumeCommand} (same --session-dir).`;
+const earlyFailure = "Injected failure before the next agent_start reached the session";
 const noResources = { diagnostics: [] };
 
-async function fixture({ withReceipt = false } = {}) {
+async function fixture({ withReceipt = false, failBeforeSecondStart = false } = {}) {
   const cwd = mkdtempSync(join(scratch, "task-"));
   const faux = createFauxCore({});
   const executed = [];
@@ -56,6 +61,16 @@ async function fixture({ withReceipt = false } = {}) {
     streamFn: faux.streamSimple,
     toolExecution: "sequential",
   });
+  if (failBeforeSecondStart) {
+    // The agent reports a failed listener through its normal run failure path. The session
+    // receives that agent_end even though this earlier listener blocked agent_start delivery.
+    let started = false;
+    agent.subscribe((event) => {
+      if (event.type !== "agent_start") return;
+      if (started) throw new Error(earlyFailure);
+      started = true;
+    });
+  }
   const session = new AgentSession({
     agent, cwd, sessionManager: SessionManager.inMemory(cwd),
     settingsManager: SettingsManager.inMemory({ retry: { enabled: false }, compaction: { enabled: false } }),
@@ -93,42 +108,108 @@ function exhaust({ lookups = 0, writes = 26 } = {}) {
   ], { stopReason: "toolUse" });
 }
 
-async function interactive({ inputs, first, after = [] }) {
+async function bindInteractive(session, warnings) {
+  // Run the production binding and key handlers with an in-memory editor and no terminal.
+  const mode = Object.create(InteractiveMode.prototype);
+  let editorText = "";
+  Object.assign(mode, {
+    runtimeHost: { session }, ui: { requestRender() {} }, compactionQueuedMessages: [],
+    editor: { getText: () => editorText, setText: (text) => { editorText = text; }, onAction() {} },
+    createExtensionUIContext: () => ({ notify: (message, level) => { if (level === "warning") warnings.push(message); } }),
+    setupAutocompleteProvider() {}, setupExtensionShortcuts() {}, showLoadedResources() {},
+    showStartupNoticesIfNeeded() {}, updatePendingMessagesDisplay() {},
+    showExtensionError(path, event, error) { assert.fail(`${path} failed in ${event}: ${error}`); },
+  });
+  mode.defaultEditor = mode.editor;
+  mode.setupKeyHandlers();
+  await mode.bindCurrentSessionExtensions();
+  return mode;
+}
+
+async function withDeferredTurnstop(run) {
+  const timers = [];
+  const schedule = globalThis.setTimeout;
+  // Fire the production scheduling callback at a known streaming boundary.
+  globalThis.setTimeout = (callback, ms, ...args) => {
+    if (ms === 200) timers.push(() => callback(...args));
+    else return schedule(callback, ms, ...args);
+  };
+  try {
+    return await run(() => {
+      assert.equal(timers.length, 1, "the fourth cap refusal scheduled one deferred turnstop");
+      timers.shift()();
+    });
+  } finally {
+    globalThis.setTimeout = schedule;
+  }
+}
+
+async function interactive({ inputs, first, after = [], onClosing, onResuming, failure }) {
   const { session, faux, executed } = await fixture();
-  await session.bindExtensions({ mode: "tui" });
+  const warnings = [];
+  const mode = await bindInteractive(session, warnings);
   faux.setResponses([first, fauxAssistantMessage(closing), ...after]);
   const timeline = [];
+  let resumption;
   let submitted = false;
   let submission;
+  if (failure) {
+    const originalPrompt = session.agent.prompt.bind(session.agent);
+    session.agent.prompt = async (...args) => {
+      await originalPrompt(...args);
+      if (timeline.filter((event) => event === "agent_end").length === 1) throw failure;
+    };
+  }
   // This is the same prompt/steer call the terminal makes from the editor while streaming.
   const unsubscribe = session.agent.subscribe(async (event) => {
     if (event.type === "agent_start" || event.type === "agent_end") timeline.push(event.type);
     if (event.type === "message_start" && event.message.role === "user") {
       timeline.push(event.message.content[0].text);
     }
-    if (!submitted && event.type === "message_update" && event.assistantMessageEvent.type === "text_delta") {
+    if (event.type !== "message_update" || event.assistantMessageEvent.type !== "text_delta") return;
+    if (!submitted) {
       submitted = true;
       submission = (async () => {
         assert.ok(session.isStreaming, "submission occurs while the assistant streams its answer");
         for (const input of inputs) await session.prompt(input, { streamingBehavior: "steer" });
+        await onClosing?.({ session, mode });
       })();
       await submission;
+    } else if (!resumption && onResuming && timeline.includes("continue") && timeline.includes("agent_end")) {
+      resumption = Promise.resolve().then(() => onResuming(session));
+      await resumption;
     }
   });
   try {
-    await session.prompt("Write the requested files.");
+    const prompt = session.prompt("Write the requested files.");
+    if (failure) {
+      await assert.rejects(prompt, (error) => error === failure, "the aborted prompt rejects with the injected error");
+      await session.prompt("Write the next requested file.");
+    } else {
+      await prompt;
+    }
     assert.ok(submitted, "the closing answer reached its streaming delta");
     await submission;
-    return { timeline, executed };
+    await resumption;
+    return { timeline, executed, warnings, editorText: mode.editor.getText() };
   } finally {
     unsubscribe();
     session.dispose();
   }
 }
 
-async function headless(mode) {
-  const { session, faux, executed } = await fixture({ withReceipt: true });
-  faux.setResponses([exhaust(), fauxAssistantMessage(closing)]);
+async function headless(mode, { capped = true, secondTurn = false, failBeforeSecondStart = false } = {}) {
+  const { session, faux, executed } = await fixture({ withReceipt: true, failBeforeSecondStart });
+  const nextPrompt = "Read the next request.";
+  const responses = [exhaust({ writes: capped ? 26 : 25 }), fauxAssistantMessage(closing)];
+  if (secondTurn) responses.push(fauxAssistantMessage("The next request is complete."));
+  faux.setResponses(responses);
+  const actionLimits = [];
+  const originalPrompt = session.prompt.bind(session);
+  session.prompt = async (...args) => {
+    await originalPrompt(...args);
+    actionLimits.push(session.vinciActionLimit);
+  };
   const runtime = { session, setRebindSession() {}, async dispose() { session.dispose(); } };
   const stdout = [];
   const stderr = [];
@@ -137,14 +218,25 @@ async function headless(mode) {
   process.stdout.write = (chunk, callback) => { stdout.push(String(chunk)); callback?.(); return true; };
   process.stderr.write = (chunk) => { stderr.push(String(chunk)); return true; };
   try {
-    const exitCode = await runPrintMode(runtime, { mode, initialMessage: "Write all 26 requested files." });
-    assert.equal(executed.length, 25, "the 26th write was refused");
-    assert.equal(exitCode, 3, "the production receipt and print mode return exit 3");
-    return { stdout: stdout.join(""), stderr: stderr.join("") };
+    const exitCode = await runPrintMode(runtime, {
+      mode, initialMessage: "Write the requested files.", messages: secondTurn ? [nextPrompt] : [],
+    });
+    assert.equal(executed.length, 25, "exactly the first 25 writes execute");
+    if (capped && !secondTurn) assert.equal(exitCode, 3, "the production receipt and print mode return exit 3");
+    return { stdout: stdout.join(""), stderr: stderr.join(""), actionLimits };
   } finally {
     process.stdout.write = stdoutWrite;
     process.stderr.write = stderrWrite;
   }
+}
+
+function jsonEvents(stdout) {
+  return stdout.trim().split("\n").map(JSON.parse);
+}
+
+function hasActionLimit(value) {
+  return value !== null && typeof value === "object" &&
+    (Object.hasOwn(value, "vinciActionLimit") || Object.values(value).some(hasActionLimit));
 }
 
 let failures = 0;
@@ -197,11 +289,132 @@ try {
 
   await check("T4 JSON reports the structured action limit and recovery", async () => {
     const { stdout, stderr } = await headless("json");
-    const events = stdout.trim().split("\n").map(JSON.parse);
+    const events = jsonEvents(stdout);
     const marked = events.filter((event) => event.vinciActionLimit !== undefined);
     assert.deepEqual(marked.map(({ type, vinciActionLimit }) => [type, vinciActionLimit]),
       [["agent_end", { limit: 25, resumeCommand }]], "one terminal JSON event carries the action limit and recovery command");
     assert.equal(stderr, `${capLine}\n`, "JSON mode has the same single stderr diagnostic");
+  });
+
+  await check("R1a cap turnstop keeps one fresh continue and ignores a timer from an ended run", async () => {
+    const ranFresh = ["agent_end", "agent_start", "continue", "agent_end"];
+    // The naturally settling run can consume one answer per queued stop steer before continuing.
+    const after = Array.from({ length: 5 }, () => fauxAssistantMessage("The next answer ran."));
+    const capped = await withDeferredTurnstop((fire) => interactive({
+      inputs: ["continue"], first: exhaust({ writes: 29 }), after,
+      onClosing: ({ session }) => {
+        const signal = session.agent.signal;
+        fire();
+        assert.equal(signal.aborted, true, "the cap timer aborts the original run");
+      },
+    }));
+    assert.deepEqual(capped.timeline.slice(2), ranFresh, "the cap abort preserves exactly one fresh continue");
+
+    let freshSignal;
+    const settled = await withDeferredTurnstop((fire) => interactive({
+      inputs: ["continue"], first: exhaust({ writes: 29 }), after,
+      onResuming: (session) => {
+        freshSignal = session.agent.signal;
+        fire();
+      },
+    }));
+    assert.deepEqual(settled.timeline.slice(2), ranFresh,
+      `continue starts after the capped run settles (observed ${settled.timeline.slice(2).join(", ")})`);
+    assert.equal(freshSignal?.aborted, false, "the old timer cannot abort the fresh run");
+  });
+
+  await check("R1b Escape and other aborts drop the queued continue while restoring ordinary steering", async () => {
+    const instruction = "Show me the remaining files.";
+    const result = await interactive({
+      inputs: ["continue", instruction], first: exhaust(),
+      onClosing: ({ session, mode }) => {
+        const signal = session.agent.signal;
+        mode.defaultEditor.onEscape();
+        assert.equal(signal.aborted, true, "Escape aborts the original run");
+      },
+    });
+    const extensionAbort = await interactive({
+      inputs: ["continue", instruction], first: exhaust(),
+      onClosing: ({ session }) => session.extensionRunner.createContext().abort(),
+      after: [fauxAssistantMessage("Unexpected continue.")],
+    });
+    assert.deepEqual([result.timeline.slice(2), extensionAbort.timeline.slice(2)], [["agent_end"], ["agent_end"]],
+      "Escape and a non-turnstop extension abort both end the capped run without a new turn");
+    assert.deepEqual([result.editorText, extensionAbort.editorText], [instruction, instruction],
+      "both aborts restore ordinary steering and discard the fresh continue");
+  });
+
+  await check("R1c an aborted prompt that throws cannot replay continue after the next prompt", async () => {
+    const failure = new Error("Injected prompt rejection after the cap abort");
+    const result = await withDeferredTurnstop((fire) => interactive({
+      inputs: ["continue"], first: exhaust({ writes: 29 }), failure,
+      after: [fauxAssistantMessage("The next prompt ran."), fauxAssistantMessage("Unexpected replay.")],
+      onClosing: ({ session }) => {
+        const signal = session.agent.signal;
+        fire();
+        assert.equal(signal.aborted, true, "the run was aborted before the prompt rejected");
+      },
+    }));
+    assert.deepEqual(result.timeline.slice(2), ["agent_end", "agent_start", "Write the next requested file.", "agent_end"],
+      "only the next prompt runs after the rejected prompt");
+  });
+
+  await check("R2 two rapid continues queue and start one fresh turn", async () => {
+    let pending;
+    const result = await interactive({
+      inputs: ["continue", "continue"], first: exhaust(),
+      after: [fauxAssistantMessage("Continuing once."), fauxAssistantMessage("Unexpected duplicate.")],
+      onClosing: ({ session }) => { pending = session.getFollowUpMessages(); },
+    });
+    assert.deepEqual(pending, ["continue"], "the capped answer has one queued continue");
+    assert.deepEqual(result.timeline.slice(2), ["agent_end", "agent_start", "continue", "agent_end"],
+      "one fresh turn follows the capped answer");
+  });
+
+  await check("R3 agent_end clears the cap and a later uncapped turn carries no stale stop", async () => {
+    const settledLimits = [];
+    for (const mode of ["text", "json"]) {
+      const { stdout, stderr, actionLimits } = await headless(mode, { secondTurn: true });
+      assert.equal(stderr, `${capLine}\n`, `${mode} reports the first turn's cap only`);
+      if (mode === "json") {
+        const ends = jsonEvents(stdout).filter((event) => event.type === "agent_end");
+        assert.deepEqual(ends.map((event) => event.vinciActionLimit), [{ limit: 25, resumeCommand }, undefined],
+          "only the capped agent_end carries the field");
+      }
+      settledLimits.push(actionLimits);
+    }
+    assert.deepEqual(settledLimits, [[undefined, undefined], [undefined, undefined]],
+      "text and JSON both clear the marker before the next prompt starts");
+  });
+
+  await check("R4 print without an action cap emits no cap line", async () => {
+    const { stdout, stderr } = await headless("text", { capped: false });
+    assert.equal(stdout, `${closing}\n`, "an uncapped run prints its answer");
+    assert.doesNotMatch(stderr, /Vinci stopped at the limit of .* actions in one turn/, "stderr has no action-cap line");
+    const later = await headless("text", { secondTurn: true, failBeforeSecondStart: true });
+    assert.ok(later.stderr.includes(earlyFailure), "print reports the uncapped second run's early failure");
+    assert.deepEqual(later.stderr.split("\n").filter((line) => line === capLine), [capLine],
+      "the uncapped second run emits no cap line even if the session never saw its agent_start");
+  });
+
+  await check("R4 JSON without an action cap emits no vinciActionLimit field", async () => {
+    const { stdout } = await headless("json", { capped: false });
+    const events = jsonEvents(stdout);
+    assert.ok(events.some((event) => event.type === "agent_end"), "the uncapped JSON stream includes agent_end");
+    assert.equal(events.some(hasActionLimit), false, "no JSON event contains the action-limit field");
+    const later = jsonEvents((await headless("json", { secondTurn: true, failBeforeSecondStart: true })).stdout);
+    const recoveryEvents = later.slice(later.findIndex((event) => event.type === "agent_end") + 1);
+    assert.ok(recoveryEvents.some((event) => event.type === "agent_end" &&
+      event.messages.some((message) => message.errorMessage === earlyFailure)),
+    "the uncapped second run emits its failure through agent_end");
+    assert.equal(recoveryEvents.some(hasActionLimit), false, "the uncapped second run carries no action-limit field");
+  });
+
+  await check("R5 the action-limit warning names Escape as the interrupt key", async () => {
+    const { warnings } = await interactive({ inputs: [], first: exhaust() });
+    assert.deepEqual(warnings.filter((warning) => warning.includes("25 actions")), [
+      "Vinci reached the limit of 25 actions for this turn — telling it to stop and answer. Press Escape if you want to step in.",
+    ], "the action-cap warning names the default interrupt key");
   });
 } finally {
   rmSync(scratch, { recursive: true, force: true });
