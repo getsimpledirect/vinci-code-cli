@@ -23,6 +23,9 @@ const cleanups: Array<() => void> = [];
 const originalPlatform = Object.getOwnPropertyDescriptor(process, "platform")!;
 beforeAll(() => initTheme("dark"));
 beforeEach(() => {
+	vi.stubEnv("TERM", "xterm-256color");
+	vi.stubEnv("VINCI_PLAIN", "");
+	vi.stubEnv("VINCI_SCREEN_READER", "");
 	vi.stubEnv("VINCI_CODE", "1");
 	setKeybindings(new KeybindingsManager());
 });
@@ -56,7 +59,39 @@ describe("George's synthetic owner-QA UX regressions", () => {
 		expect(loginLinkHint("regular", "ghostty", "darwin")).toBe("Cmd+click to open");
 		expect(loginLinkHint("fullscreen", "iTerm.app", "darwin")).toBe("Cmd+click to open");
 		expect(loginLinkHint("fullscreen", "ghostty", "linux")).toBe("Ctrl+click to open");
+		expect(loginLinkHint("regular", "ghostty", "darwin", true)).toBe("Open the URL above in your browser");
 	});
+
+	test.each([
+		{ envKey: "VINCI_PLAIN", envValue: "1", vinciCode: "1", expectPlain: true },
+		{ envKey: "VINCI_SCREEN_READER", envValue: "1", vinciCode: "1", expectPlain: true },
+		{ envKey: "TERM", envValue: "dumb", vinciCode: "1", expectPlain: true },
+		{ envKey: "VINCI_PLAIN", envValue: "1", vinciCode: "", expectPlain: false },
+	])(
+		"login dialog with $envKey=$envValue and VINCI_CODE=$vinciCode uses plain=$expectPlain link hint",
+		({ envKey, envValue, vinciCode, expectPlain }) => {
+			vi.stubEnv("VINCI_CODE", vinciCode);
+			vi.stubEnv(envKey, envValue);
+			for (const flow of ["url", "device"] as const) {
+				const tui = new TUI(new VirtualTerminal(120, 24));
+				const dialog = new LoginDialogComponent(tui, "vinci", () => {});
+				const targetUrl = "https://signin.invalid/synthetic";
+				if (flow === "url") dialog.showAuth(targetUrl);
+				else dialog.showDeviceCode({ verificationUri: targetUrl, userCode: "SYNTHETIC" });
+				const raw = dialog.render(120).join("\n");
+				const screen = stripAnsi(raw);
+				expect(screen).toContain(targetUrl);
+				if (expectPlain) {
+					expect(raw).not.toContain("\x1b]8;;");
+					expect(screen).not.toMatch(/click/i);
+					expect(screen).toContain("Open the URL above in your browser");
+				} else {
+					expect(raw).toContain("\x1b]8;;");
+					expect(screen).toMatch(/click to open/);
+				}
+			}
+		},
+	);
 
 	test.each(
 		(["regular", "fullscreen"] as const).flatMap((mode) =>

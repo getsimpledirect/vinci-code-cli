@@ -9,6 +9,9 @@ import { stripAnsi } from "../src/utils/ansi.ts";
 vi.mock("../src/utils/open-browser.ts", () => ({ openBrowser: vi.fn() }));
 beforeAll(() => initTheme("dark"));
 beforeEach(() => {
+	vi.stubEnv("TERM", "xterm-256color");
+	vi.stubEnv("VINCI_PLAIN", "");
+	vi.stubEnv("VINCI_SCREEN_READER", "");
 	vi.stubEnv("VINCI_CODE", "1");
 	setKeybindings(new KeybindingsManager());
 });
