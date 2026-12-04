@@ -136,6 +136,24 @@ try {
         }
         if (mode === "rpc") {
           assert.ok(result.records.some((event) => event.id === "state" && event.success), "RPC must acknowledge get_state.");
+          const hasEsc = (value) => typeof value === "string"
+            ? value.includes("\x1b")
+            : Array.isArray(value)
+              ? value.some(hasEsc)
+              : Boolean(value && typeof value === "object" && Object.values(value).some(hasEsc));
+          assert.ok(!hasEsc(result.records), `${terminal} rpc decoded record strings must not contain ESC bytes.`);
+          assert.ok(
+            result.records.some(
+              (event) =>
+                event.type === "extension_ui_request" &&
+                event.method === "setStatus" &&
+                event.statusKey === "vinci-mode" &&
+                typeof event.statusText === "string" &&
+                event.statusText.includes("▶ AUTO") &&
+                !event.statusText.includes("\x1b"),
+            ),
+            `${terminal} rpc must emit plain vinci-mode status text without ANSI escapes.`,
+          );
           assert.equal(result.exported?.success, true, "RPC must complete the real HTML export before shutdown.");
           const html = readFileSync(result.exported.data.path, "utf8");
           const encoded = html.match(/<script id="session-data" type="application\/json">([^<]+)<\/script>/)?.[1];
