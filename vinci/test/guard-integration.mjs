@@ -1210,6 +1210,10 @@ try {
         assert.equal(sandboxCore.vinciSandboxWriteGranted(physicalP, join(mapGrantDir, "inside.txt")), true, "grant-map directory key resolves symlinked cwd to physical project root");
         sandboxCore.vinciGrantWriteFile(physicalP, mapGrantFile);
         assert.equal(sandboxCore.vinciSandboxWriteGranted(spelledCwd, mapGrantFile), true, "grant-map file key under physical root matches symlinked cwd");
+        sandboxCore.vinciResetSandboxPermissions();
+        assert.equal(sandboxCore.vinciSandboxWriteGranted(physicalP, mapGrantFile), false, "precondition: reset clears prior file grant");
+        sandboxCore.vinciGrantWriteFile(spelledCwd, mapGrantFile);
+        assert.equal(sandboxCore.vinciSandboxWriteGranted(physicalP, mapGrantFile), true, "grant-map file key resolves symlinked cwd to physical project root");
       } finally {
         sandboxCore.vinciResetSandboxPermissions();
       }
@@ -1238,15 +1242,39 @@ try {
       // Running vinciSandboxWrap from a symlinked cwd confines writes to the physical project root.
       const prevCode = process.env.VINCI_CODE;
       const prevNoSandbox = process.env.VINCI_NO_SANDBOX;
+      const prevHome = process.env.HOME;
       const wrapperHome = join(physicalRoot, "wrapper-home");
       mkdirSync(wrapperHome, { recursive: true });
+      const platform = Object.getOwnPropertyDescriptor(process, "platform");
+      const realExists = fs.existsSync;
       try {
         process.env.VINCI_CODE = "1";
         delete process.env.VINCI_NO_SANDBOX;
-        const wrappedCurrent = sandboxCore.vinciSandboxWrap("true", spelledCwd);
-        assert.ok(wrappedCurrent.includes(physicalP), "wrapper profile/command names the physical project root for symlinked cwd");
-        assert.ok(!wrappedCurrent.includes(lexicalP), "wrapper profile/command excludes the lexical spelling of symlinked cwd");
-        if (process.platform === "darwin" && existsSync("/usr/bin/sandbox-exec")) {
+        process.env.HOME = wrapperHome;
+        // Portable Linux bwrap wrapper check (works even on hosts without bwrap installed).
+        Object.defineProperty(process, "platform", { ...platform, value: "linux" });
+        fs.existsSync = () => true;
+        syncBuiltinESMExports();
+        const wrappedBwrap = sandboxCore.vinciSandboxWrap("true", spelledCwd);
+        assert.match(wrappedBwrap, /^\/usr\/bin\/bwrap /, "wrapper cwd check produced a bwrap command");
+        assert.ok(wrappedBwrap.includes(`--bind '${physicalP}' '${physicalP}'`), "wrapper bwrap command binds physical project root for symlinked cwd");
+        assert.ok(!wrappedBwrap.includes(lexicalP), "wrapper bwrap command excludes lexical spelling of symlinked cwd");
+      } finally {
+        fs.existsSync = realExists;
+        syncBuiltinESMExports();
+        Object.defineProperty(process, "platform", platform);
+        if (prevCode === undefined) delete process.env.VINCI_CODE; else process.env.VINCI_CODE = prevCode;
+        if (prevNoSandbox === undefined) delete process.env.VINCI_NO_SANDBOX; else process.env.VINCI_NO_SANDBOX = prevNoSandbox;
+        if (prevHome === undefined) delete process.env.HOME; else process.env.HOME = prevHome;
+      }
+      if (process.platform === "darwin" && existsSync("/usr/bin/sandbox-exec")) {
+        try {
+          process.env.VINCI_CODE = "1";
+          delete process.env.VINCI_NO_SANDBOX;
+          process.env.HOME = wrapperHome;
+          const wrappedCurrent = sandboxCore.vinciSandboxWrap("true", spelledCwd);
+          assert.ok(wrappedCurrent.includes(physicalP), "macOS wrapper profile names the physical project root for symlinked cwd");
+          assert.ok(!wrappedCurrent.includes(lexicalP), "macOS wrapper profile excludes the lexical spelling of symlinked cwd");
           const wrappedOk = sandboxCore.vinciSandboxWrap("echo ok > wrapped-physical.txt", spelledCwd);
           execFileSync("/bin/bash", ["--noprofile", "--norc", "-c", wrappedOk], { cwd: spelledCwd, timeout: 10000, env: { ...localShellEnv, HOME: wrapperHome }, stdio: "pipe" });
           assert.equal(readFileSync(join(physicalP, "wrapped-physical.txt"), "utf8"), "ok\n", "wrapped command from symlinked cwd can write inside physical project");
@@ -1259,10 +1287,11 @@ try {
           }
           assert.equal(lexicalFailed, true, "wrapped command from symlinked cwd cannot write to lexical sibling outside physical project");
           assert.equal(existsSync(join(lexicalP, "wrapped-lexical.txt")), false, "wrapped command left lexical sibling untouched");
+        } finally {
+          if (prevCode === undefined) delete process.env.VINCI_CODE; else process.env.VINCI_CODE = prevCode;
+          if (prevNoSandbox === undefined) delete process.env.VINCI_NO_SANDBOX; else process.env.VINCI_NO_SANDBOX = prevNoSandbox;
+          if (prevHome === undefined) delete process.env.HOME; else process.env.HOME = prevHome;
         }
-      } finally {
-        if (prevCode === undefined) delete process.env.VINCI_CODE; else process.env.VINCI_CODE = prevCode;
-        if (prevNoSandbox === undefined) delete process.env.VINCI_NO_SANDBOX; else process.env.VINCI_NO_SANDBOX = prevNoSandbox;
       }
     }
     // A protected startup file that is a dangling link is protected at its PHYSICAL future destination.
