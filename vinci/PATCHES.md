@@ -63,7 +63,7 @@ only patch core when there's no hook.)
 | `coding-agent/src/core/tools/read.ts`, `grep.ts`, `find.ts` | Apply the Vinci result budget; steer `read` to grep over offset-paging | 21 |
 | `coding-agent/src/index.ts` | Export `vinciMaskEnabled`/`vinciMaskSecrets` for the render extension; export `copyToClipboardWithRoute` for the vinci-copy picker's route-aware status; export `BashExecutionError`, `vinciSandboxPlan`, `VinciSandboxDenialReason`, and `VinciSandboxInvocation` (#149) | 13 |
 | `coding-agent/src/main.ts` | Auto-resume the recent session on interactive relaunch (TTY-gated; opens the validated session); gate the fullscreen startup clipboard environment override | 6,14 |
-| `coding-agent/src/modes/interactive/components/assistant-message.ts` | Friendly errors + display-mask prose/thinking | 12,13 |
+| `coding-agent/src/modes/interactive/components/assistant-message.ts` | Friendly errors + display-mask prose/thinking incrementally via `VinciIncrementalMasker` (#211) | 12,13 |
 | `coding-agent/src/modes/interactive/components/diff.ts` | Mask secrets in edit diffs on screen; GitHub-style row tints on added/removed lines | 13,18 |
 | `coding-agent/src/modes/interactive/components/footer.ts` | Friendly model name; drop the provider badge | 10 |
 | `coding-agent/src/modes/interactive/components/model-selector.ts` | Friendly names, lazy public catalogue details, offline fallback and Vinci-first grouping in `/model` | 4,10 |

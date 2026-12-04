@@ -92,7 +92,7 @@ import { types } from "node:util";
 import { vinciCanonicalToolName } from "@earendil-works/pi-agent-core";
 import { vinciNormaliseMaskText } from "../utils/ansi.ts";
 import { sanitizeBinaryOutput } from "../utils/shell.ts";
-import { vinciMaskJson, vinciMaskSecrets } from "./vinci-mask-secrets.ts";
+import { vinciHasUnclosedPrivateKey, vinciMaskJson, vinciMaskSecrets } from "./vinci-mask-secrets.ts";
 
 /** The most streamed lines an unclosed `${` holds back. */
 const INTERPOLATION_HOLD_LINES = 20;
@@ -322,6 +322,8 @@ interface BlockState {
 	kind: StreamedKind;
 	/** The masked body released for this block: empty until the block is released. */
 	shown: string;
+	/** Memoized stream-JSON-masked form of `shown` once `done === true` (with `streamMasked`), for O(1) snapshot reuse. */
+	streamMasked?: string;
 	/** The block was released (its end event, the end of its message, a bound or a cut): it went out once. */
 	done: boolean;
 	/** The UTF-8 bytes of its text as last seen (none of it is kept), and when its first byte was held. */
@@ -501,6 +503,21 @@ function unboxed(value: Json): Json {
  */
 const MAX_TO_JSON_EXPANSIONS = 10_000;
 const EMPTY_HOOK_ANCESTORS: ReadonlyMap<object, Json> = new Map();
+const PREMASKED_STREAM_TEXT = new WeakMap<object, { kind: StreamedKind; raw: string; masked: string }>();
+
+function setJsonProperty(target: Json, key: string, value: unknown): void {
+	// An own "__proto__" key is defined: assigning it would set the target's prototype instead.
+	if (key === "__proto__") {
+		Object.defineProperty(target, key, {
+			value,
+			enumerable: true,
+			writable: true,
+			configurable: true,
+		});
+	} else {
+		target[key] = value;
+	}
+}
 
 export function vinciMaskStreamJson(value: unknown): unknown {
 	const memo = new Map<object, Map<string, unknown>>();
@@ -558,18 +575,15 @@ export function vinciMaskStreamJson(value: unknown): unknown {
 				target[at] = shown === DROPPED ? null : shown;
 			}
 		} else {
+			const pre = !name ? PREMASKED_STREAM_TEXT.get(source) : undefined;
 			for (const [key, entry] of Object.entries(source)) {
+				if (pre && pre.kind === key && pre.raw === entry) {
+					setJsonProperty(target, key, pre.masked);
+					continue;
+				}
 				const shown = visit(entry, key, name || key, hookAncestors);
 				if (shown === DROPPED) continue;
-				// An own "__proto__" key is defined: assigning it would set the target's prototype instead.
-				if (key === "__proto__") {
-					Object.defineProperty(target, key, {
-						value: shown,
-						enumerable: true,
-						writable: true,
-						configurable: true,
-					});
-				} else target[key] = shown;
+				setJsonProperty(target, key, shown);
 			}
 		}
 	}
@@ -849,7 +863,7 @@ export function vinciOpenValueLine(text: string, end = text.length): number {
 		}
 		const from = at + match[0].length;
 		const first = head[from];
-		if (first === undefined) continue;
+		if (first === undefined) return lineStartAt(head, at);
 		if (first === '"' || first === "'" || first === "`") {
 			if (!isQuotedClosed(head, from, end)) return lineStartAt(head, at);
 			continue;
@@ -921,6 +935,132 @@ export function vinciCutHeadEnd(text: string): number {
 		next = settledEnd(text, next);
 		if (next === end) return end;
 		end = next;
+	}
+}
+
+const TRAILING_QUOTED_SECRET_KEY =
+	/(?:(?:api[_-]?key|secret|token|password|passwd|pwd|authorization|access[_-]?key|private[_-]?key|client[_-]?secret|auth[_-]?token|credential|session[_-]?secret|encryption[_-]?key|webhook[_-]?secret)[A-Za-z0-9_.-]{0,64}["'`]|(?:"(?:access|refresh|key)"|'(?:access|refresh|key)'|`(?:access|refresh|key)`))\s*$/i;
+const PRIVATE_KEY_BEGIN_GLOBAL = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/g;
+
+/**
+ * Returns a proven split offset `0 <= cut <= text.length` before which no later clean text can
+ * change `vinciMaskSecrets` decisions, so `vinciMaskSecrets(text + more) ===
+ * vinciMaskSecrets(text.slice(0, cut)) + vinciMaskSecrets(text.slice(cut) + more)` whenever
+ * `vinciNormaliseMaskText(text + more) === text + more` (#211).
+ */
+export function vinciMaskCutPoint(text: string): number {
+	if (!text || vinciNormaliseMaskText(text) !== text) return 0;
+	let end = vinciCutHeadEnd(text);
+	while (end > 0) {
+		const lineStart = end >= 2 ? text.lastIndexOf("\n", end - 2) + 1 : 0;
+		const lastLine = text.slice(lineStart, end - 1);
+		if (TRAILING_QUOTED_SECRET_KEY.test(lastLine)) {
+			end = vinciCutHeadEnd(text.slice(0, lineStart));
+			continue;
+		}
+		const head = text.slice(0, end);
+		if (vinciHasUnclosedPrivateKey(head)) {
+			PRIVATE_KEY_BEGIN_GLOBAL.lastIndex = 0;
+			let firstBegin = -1;
+			const match = PRIVATE_KEY_BEGIN_GLOBAL.exec(head);
+			if (match) firstBegin = match.index;
+			if (firstBegin < 0) return 0;
+			const beginLineStart = firstBegin > 0 ? text.lastIndexOf("\n", firstBegin - 1) + 1 : 0;
+			end = vinciCutHeadEnd(text.slice(0, beginLineStart));
+			continue;
+		}
+		break;
+	}
+	return end;
+}
+
+/**
+ * Incremental secret masker for streaming display/text blocks (#211). Commits settled prefixes
+ * past `vinciMaskCutPoint` once and only masks the short unsettled tail on each update, keeping
+ * total masking work `O(N)` while producing bit-for-bit identical output to `vinciMaskSecrets`.
+ */
+export class VinciIncrementalMasker {
+	private settledRaw = "";
+	private settledMasked = "";
+	private lastRaw = "";
+	private lastMasked = "";
+	private clean = true;
+	private totalMaskedChars = 0;
+
+	get settledLength(): number {
+		return this.settledRaw.length;
+	}
+
+	get maskedChars(): number {
+		return this.totalMaskedChars;
+	}
+
+	reset(): void {
+		this.settledRaw = "";
+		this.settledMasked = "";
+		this.lastRaw = "";
+		this.lastMasked = "";
+		this.clean = true;
+	}
+
+	mask(text: string): string {
+		if (text === this.lastRaw) return this.lastMasked;
+		if (!text) {
+			this.reset();
+			return "";
+		}
+		if (this.settledRaw.length > 0 && !text.startsWith(this.settledRaw)) {
+			this.reset();
+		}
+		if (!this.clean) {
+			if (!text.startsWith(this.lastRaw)) {
+				this.reset();
+			} else {
+				this.lastRaw = text;
+				this.totalMaskedChars += text.length;
+				this.lastMasked = vinciMaskSecrets(text);
+				return this.lastMasked;
+			}
+		}
+		return this.applyCleanTail(text);
+	}
+
+	append(delta: string): string {
+		if (!delta) return this.lastMasked;
+		const next = this.lastRaw + delta;
+		if (!this.clean) {
+			this.lastRaw = next;
+			this.totalMaskedChars += next.length;
+			this.lastMasked = vinciMaskSecrets(next);
+			return this.lastMasked;
+		}
+		return this.applyCleanTail(next);
+	}
+
+	private applyCleanTail(text: string): string {
+		let tail = text.slice(this.settledRaw.length);
+		if (vinciNormaliseMaskText(tail) !== tail) {
+			this.clean = false;
+			this.settledRaw = "";
+			this.settledMasked = "";
+			this.lastRaw = text;
+			this.totalMaskedChars += text.length;
+			this.lastMasked = vinciMaskSecrets(text);
+			return this.lastMasked;
+		}
+		const deltaCut = vinciMaskCutPoint(tail);
+		if (deltaCut > 0) {
+			const newlySettled = tail.slice(0, deltaCut);
+			this.totalMaskedChars += newlySettled.length;
+			this.settledMasked += vinciMaskSecrets(newlySettled);
+			this.settledRaw += newlySettled;
+			tail = tail.slice(deltaCut);
+		}
+		this.totalMaskedChars += tail.length;
+		const tailMasked = tail.length > 0 ? vinciMaskSecrets(tail) : "";
+		this.lastRaw = text;
+		this.lastMasked = this.settledMasked + tailMasked;
+		return this.lastMasked;
 	}
 }
 
@@ -1958,11 +2098,25 @@ export class VinciStreamMask {
 		return state;
 	}
 
+	private finalizeBlockMask(state: BlockState): void {
+		state.streamMasked =
+			state.shown === "" ? "" : (vinciMaskJson(vinciNormaliseForMask(state.shown), state.kind) as string);
+	}
+
+	private tagShownBlock(block: Json, state: BlockState): Json {
+		const shown = { ...block, [state.kind]: state.shown };
+		if (state.done && state.streamMasked !== undefined) {
+			PREMASKED_STREAM_TEXT.set(shown, { kind: state.kind, raw: state.shown, masked: state.streamMasked });
+		}
+		return shown;
+	}
+
 	/** Release a held block once at its end: its body, normalised and masked; returns the synthesized delta's text. */
 	private releaseBlock(state: BlockState, raw: string): string {
 		if (state.done) return "";
 		state.done = true;
 		state.shown = this.body(raw);
+		this.finalizeBlockMask(state);
 		state.meter = { length: 0, bytes: 0, tail: "" };
 		state.metadata.clear();
 		return state.shown;
@@ -1978,6 +2132,7 @@ export class VinciStreamMask {
 		state.done = true;
 		state.cut = true;
 		state.shown = state.size > 0 ? UNPARSED_ARGUMENTS : "";
+		this.finalizeBlockMask(state);
 		state.meter = { length: 0, bytes: 0, tail: "" };
 		state.metadata.clear();
 		return state.shown;
@@ -1994,6 +2149,7 @@ export class VinciStreamMask {
 		state.done = true;
 		state.cut = true;
 		state.shown = cutForm(raw, this.mask);
+		this.finalizeBlockMask(state);
 		state.meter = { length: 0, bytes: 0, tail: "" };
 		state.metadata.clear();
 		return state.shown;
@@ -2056,7 +2212,7 @@ export class VinciStreamMask {
 	private shownBlock(block: Json, index: number): Json {
 		const kind = streamedKind(block);
 		const state = this.blocks.get(index);
-		if (kind && state?.kind === kind) return { ...block, [kind]: state.shown };
+		if (kind && state?.kind === kind) return this.tagShownBlock(block, state);
 		const tool = block?.type === "toolCall" ? this.tools.get(index) : undefined;
 		return tool ? this.toolBlock(block, tool) : block;
 	}
@@ -2065,7 +2221,12 @@ export class VinciStreamMask {
 	private snapshotOf(message: Json, blocks: Json[] = message.content): Json {
 		const content = blocks.map((block: Json) => {
 			const kind = streamedKind(block);
-			if (kind) return { type: block.type, [kind]: block[kind] };
+			if (kind) {
+				const snapBlock: Json = { type: block.type, [kind]: block[kind] };
+				const pre = block && typeof block === "object" ? PREMASKED_STREAM_TEXT.get(block) : undefined;
+				if (pre && pre.kind === kind && pre.raw === block[kind]) PREMASKED_STREAM_TEXT.set(snapBlock, pre);
+				return snapBlock;
+			}
 			if (block?.type !== "toolCall") return { type: block?.type };
 			const call: Json = { type: "toolCall", id: block.id, name: block.name, arguments: block.arguments };
 			for (const field of ["partialJson", "partialArgs"]) {
@@ -2174,7 +2335,7 @@ export class VinciStreamMask {
 				const text = this.releaseCutBlock(state);
 				if (text) added.set(index, text);
 			}
-			return { ...block, [kind]: state.shown };
+			return this.tagShownBlock(block, state);
 		});
 		const masked = { ...message, content };
 		// Expiry and exit paths retain only the allowlisted form, separate from the transient event.
