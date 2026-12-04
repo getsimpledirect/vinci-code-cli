@@ -1424,9 +1424,9 @@ export class AgentSession {
 
 		// Nested prompt() invoked from inside an active preflight handler (e.g. `input` or
 		// `before_agent_start`) cannot await the outer preflight gate without deadlocking (#188).
+		const store = promptPreflightContext.getStore();
 		const activePreflight = this._activePromptPreflight;
-		const inActivePreflight =
-			activePreflight !== undefined && promptPreflightContext.getStore()?.has(activePreflight.token) === true;
+		const inActivePreflight = activePreflight !== undefined && store?.has(activePreflight.token) === true;
 		if (inActivePreflight) {
 			if (options?.streamingBehavior) {
 				// Reserve submission order before any await (recursive nested calls append behind).
@@ -1437,6 +1437,9 @@ export class AgentSession {
 					if (!resolved) {
 						preflightResult?.(true);
 						return;
+					}
+					if (!this.isStreaming) {
+						this._validateModelAndAuth();
 					}
 					slot.text = resolved.text;
 					slot.images = resolved.images;
@@ -1449,14 +1452,51 @@ export class AgentSession {
 					throw error;
 				}
 			}
-			const { runPromise } = await this._executePromptBody(
+
+			// Nested plain prompt (no streamingBehavior) gets its own preflight scope so any
+			// follow-ups queued from its own input/before_agent_start attach to it, not the outer
+			// prompt (#188).
+			const childState: PromptPreflightState = { token: {}, nested: [] };
+			const childChain = new Set(store);
+			childChain.add(childState.token);
+			this._activePromptPreflight = childState;
+			let runPromise: Promise<void> | undefined;
+			let caughtError: { error: unknown } | undefined;
+			try {
+				({ runPromise, caughtError } = await promptPreflightContext.run(childChain, () =>
+					this._executePromptBody(
+						text,
+						options,
+						expandPromptTemplates,
+						preflightResult,
+						childState,
+						activePreflight,
+					),
+				));
+			} finally {
+				if (this._activePromptPreflight === childState) {
+					this._activePromptPreflight = activePreflight;
+				}
+			}
+			if (runPromise) await runPromise;
+			if (caughtError) throw caughtError.error;
+			return;
+		}
+
+		// If invoked from inside a suspended outer preflight (for example, `agent_end` of a nested
+		// plain prompt started inside an outer `input` handler), do not wait on `_promptPreflightTail`,
+		// which the outer prompt is still holding while awaiting the nested prompt.
+		if (store && store.size > 0) {
+			const { runPromise, caughtError } = await this._executePromptBody(
 				text,
 				options,
 				expandPromptTemplates,
 				preflightResult,
 				undefined,
+				undefined,
 			);
 			if (runPromise) await runPromise;
+			if (caughtError) throw caughtError.error;
 			return;
 		}
 
@@ -1470,24 +1510,29 @@ export class AgentSession {
 		await prior;
 
 		const preflightState: PromptPreflightState = { token: {}, nested: [] };
+		const prevActive = this._activePromptPreflight;
 		this._activePromptPreflight = preflightState;
 		const chain = new Set(promptPreflightContext.getStore());
 		chain.add(preflightState.token);
 
 		let runPromise: Promise<void> | undefined;
+		let caughtError: { error: unknown } | undefined;
 		try {
-			({ runPromise } = await promptPreflightContext.run(chain, () =>
-				this._executePromptBody(text, options, expandPromptTemplates, preflightResult, preflightState),
+			({ runPromise, caughtError } = await promptPreflightContext.run(chain, () =>
+				this._executePromptBody(text, options, expandPromptTemplates, preflightResult, preflightState, prevActive),
 			));
 		} finally {
 			if (this._activePromptPreflight === preflightState) {
-				this._activePromptPreflight = undefined;
+				this._activePromptPreflight = prevActive;
 			}
 			releasePreflight();
 		}
 
 		if (runPromise) {
 			await runPromise;
+		}
+		if (caughtError) {
+			throw caughtError.error;
 		}
 	}
 
@@ -1523,11 +1568,7 @@ export class AgentSession {
 		return { text: expandedText, images: currentImages };
 	}
 
-	private async _preparePromptMessages(expandedText: string, currentImages?: ImageContent[]): Promise<AgentMessage[]> {
-		// Flush any pending bash messages before the new prompt
-		this._flushPendingBashMessages();
-
-		// Validate model
+	private _validateModelAndAuth(): void {
 		if (!this.model) {
 			throw new Error(formatNoModelSelectedMessage());
 		}
@@ -1543,6 +1584,14 @@ export class AgentSession {
 			}
 			throw new Error(formatNoApiKeyFoundMessage(this.model.provider));
 		}
+	}
+
+	private async _preparePromptMessages(expandedText: string, currentImages?: ImageContent[]): Promise<AgentMessage[]> {
+		// Flush any pending bash messages before the new prompt
+		this._flushPendingBashMessages();
+
+		// Validate model and auth
+		this._validateModelAndAuth();
 
 		// Backoff is idle: a submitted prompt starts a separate request.
 		// Usually a no-op after the settle before emitInput; it covers a held retry that an input handler started.
@@ -1607,40 +1656,51 @@ export class AgentSession {
 		return messages;
 	}
 
-	private async _drainNestedPrompts(preflightState?: PromptPreflightState): Promise<{ runPromise?: Promise<void> }> {
-		if (!preflightState || preflightState.nested.length === 0) {
-			return {};
-		}
-		const queueFrom = async (startIndex: number): Promise<void> => {
-			let i = startIndex;
-			while (i < preflightState.nested.length) {
-				const entry = preflightState.nested[i++];
-				if (!entry.ready || entry.text === undefined) continue;
-				if (entry.streamingBehavior === "followUp") {
-					await this._queueFollowUp(entry.text, entry.images);
-				} else {
-					await this._queueSteer(entry.text, entry.images);
-				}
+	private _queueNestedSync(preflightState: PromptPreflightState | undefined, startIndex: number): void {
+		if (!preflightState) return;
+		let i = startIndex;
+		while (i < preflightState.nested.length) {
+			const entry = preflightState.nested[i++];
+			if (!entry.ready || entry.text === undefined) continue;
+			if (entry.streamingBehavior === "followUp") {
+				this._queueFollowUpSync(entry.text, entry.images);
+			} else {
+				this._queueSteerSync(entry.text, entry.images);
 			}
-		};
-
-		if (this.isStreaming) {
-			await queueFrom(0);
-			return {};
 		}
+	}
 
-		// Enclosing prompt was handled (or otherwise did not start streaming): promote the first
-		// ready nested prompt to start the run and queue any remaining ones behind it.
+	private _launchRunAndDrainNested(
+		messages: AgentMessage[],
+		preflightState: PromptPreflightState | undefined,
+		restoreActive: PromptPreflightState | undefined,
+		nestedStartIndex: number,
+	): Promise<void> {
+		// Clear _activePromptPreflight before starting the agent loop so synchronous/microtask
+		// agent_end handlers never observe this completed preflight as active, and queue all
+		// deferred nested prompts synchronously before yielding so fast streams see them in time.
+		if (preflightState && this._activePromptPreflight === preflightState) {
+			this._activePromptPreflight = restoreActive;
+		}
+		const runPromise = this._runAgentPrompt(messages);
+		runPromise.catch(() => {});
+		this._queueNestedSync(preflightState, nestedStartIndex);
+		return runPromise;
+	}
+
+	private async _prepareFirstReadyNested(
+		preflightState: PromptPreflightState | undefined,
+	): Promise<{ firstIdx: number; messages: AgentMessage[] } | undefined> {
+		if (!preflightState || preflightState.nested.length === 0) {
+			return undefined;
+		}
 		const firstIdx = preflightState.nested.findIndex((entry) => entry.ready && entry.text !== undefined);
 		if (firstIdx === -1) {
-			return {};
+			return undefined;
 		}
 		const first = preflightState.nested[firstIdx];
-		const firstMessages = await this._preparePromptMessages(first.text!, first.images);
-		const firstRunPromise = this._runAgentPrompt(firstMessages);
-		firstRunPromise.catch(() => {});
-		await queueFrom(firstIdx + 1);
-		return { runPromise: firstRunPromise };
+		const messages = await this._preparePromptMessages(first.text!, first.images);
+		return { firstIdx, messages };
 	}
 
 	private async _executePromptBody(
@@ -1649,8 +1709,10 @@ export class AgentSession {
 		expandPromptTemplates: boolean,
 		preflightResult: ((success: boolean) => void) | undefined,
 		preflightState: PromptPreflightState | undefined,
-	): Promise<{ runPromise?: Promise<void> }> {
+		restoreActive: PromptPreflightState | undefined,
+	): Promise<{ runPromise?: Promise<void>; caughtError?: { error: unknown } }> {
 		let messages: AgentMessage[] | undefined;
+		let promoted: { firstIdx: number; messages: AgentMessage[] } | undefined;
 		let wasHandled = false;
 		let wasQueued = false;
 
@@ -1663,8 +1725,11 @@ export class AgentSession {
 
 			const resolved = await this._runInputAndExpand(text, options, expandPromptTemplates, this.isStreaming);
 			if (!resolved) {
-				preflightResult?.(true);
 				wasHandled = true;
+				if (!this.isStreaming) {
+					promoted = await this._prepareFirstReadyNested(preflightState);
+				}
+				preflightResult?.(true);
 			} else if (this.isStreaming) {
 				// If streaming, queue via steer() or followUp() based on option
 				if (!options?.streamingBehavior) {
@@ -1673,36 +1738,65 @@ export class AgentSession {
 					);
 				}
 				if (options.streamingBehavior === "followUp") {
-					await this._queueFollowUp(resolved.text, resolved.images);
+					this._queueFollowUpSync(resolved.text, resolved.images);
 				} else {
-					await this._queueSteer(resolved.text, resolved.images);
+					this._queueSteerSync(resolved.text, resolved.images);
 				}
 				preflightResult?.(true);
 				wasQueued = true;
 			} else {
 				messages = await this._preparePromptMessages(resolved.text, resolved.images);
+				preflightResult?.(true);
 			}
 		} catch (error) {
 			preflightResult?.(false);
-			throw error;
+			if (!this.isStreaming && !wasHandled && preflightState) {
+				try {
+					const fallbackPromoted = await this._prepareFirstReadyNested(preflightState);
+					if (fallbackPromoted) {
+						const runPromise = this._launchRunAndDrainNested(
+							fallbackPromoted.messages,
+							preflightState,
+							restoreActive,
+							fallbackPromoted.firstIdx + 1,
+						);
+						return { runPromise, caughtError: { error } };
+					}
+				} catch {
+					// Keep the primary preflight error.
+				}
+			}
+			return { caughtError: { error } };
 		}
 
 		if (wasHandled) {
-			return await this._drainNestedPrompts(preflightState);
+			if (this.isStreaming) {
+				this._queueNestedSync(preflightState, 0);
+				return {};
+			}
+			if (!promoted) {
+				return {};
+			}
+			return {
+				runPromise: this._launchRunAndDrainNested(
+					promoted.messages,
+					preflightState,
+					restoreActive,
+					promoted.firstIdx + 1,
+				),
+			};
 		}
 		if (wasQueued) {
-			await this._drainNestedPrompts(preflightState);
+			this._queueNestedSync(preflightState, 0);
 			return {};
 		}
 		if (!messages) {
 			return {};
 		}
 
-		preflightResult?.(true);
-		const runPromise = this._runAgentPrompt(messages);
-		runPromise.catch(() => {});
-		await this._drainNestedPrompts(preflightState);
-		return { runPromise };
+		return {
+			runPromise: this._launchRunAndDrainNested(messages, preflightState, restoreActive, 0),
+		};
 	}
 
 	/**
@@ -1825,7 +1919,7 @@ export class AgentSession {
 	/**
 	 * Internal: Queue a steering message (already expanded, no extension command check).
 	 */
-	private async _queueSteer(text: string, images?: ImageContent[]): Promise<void> {
+	private _queueSteerSync(text: string, images?: ImageContent[]): void {
 		this._steeringMessages.push(text);
 		this._emitQueueUpdate();
 		const content: (TextContent | ImageContent)[] = [{ type: "text", text }];
@@ -1839,10 +1933,14 @@ export class AgentSession {
 		});
 	}
 
+	private async _queueSteer(text: string, images?: ImageContent[]): Promise<void> {
+		this._queueSteerSync(text, images);
+	}
+
 	/**
 	 * Internal: Queue a follow-up message (already expanded, no extension command check).
 	 */
-	private async _queueFollowUp(text: string, images?: ImageContent[]): Promise<void> {
+	private _queueFollowUpSync(text: string, images?: ImageContent[]): void {
 		this._followUpMessages.push(text);
 		this._emitQueueUpdate();
 		const content: (TextContent | ImageContent)[] = [{ type: "text", text }];
@@ -1854,6 +1952,10 @@ export class AgentSession {
 			content,
 			timestamp: Date.now(),
 		});
+	}
+
+	private async _queueFollowUp(text: string, images?: ImageContent[]): Promise<void> {
+		this._queueFollowUpSync(text, images);
 	}
 
 	/**

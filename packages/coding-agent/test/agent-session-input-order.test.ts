@@ -225,4 +225,93 @@ describe("AgentSession prompt submission order (#188)", () => {
 		expect(harness.faux.callCount).toBe(1);
 		expect(userTexts(harness)).toEqual(["First"]);
 	});
+
+	it("drains multiple nested followUps synchronously and keeps agent_end followUps independent", async () => {
+		let agentEndQueued = false;
+		harness = await createHarnessWithExtensions({
+			responses: ["outer done", "inner1 done", "inner2 done", "inner3 done", "agent_end done"],
+			extensionFactories: [
+				(pi) => {
+					pi.on("input", async (event) => {
+						if (event.text === "Outer") {
+							await harness?.session.prompt("Inner1", { streamingBehavior: "followUp" });
+							await harness?.session.prompt("Inner2", { streamingBehavior: "followUp" });
+							await harness?.session.prompt("Inner3", { streamingBehavior: "followUp" });
+						}
+					});
+					pi.on("agent_end", async (event) => {
+						if (!event.willRetry && !agentEndQueued) {
+							agentEndQueued = true;
+							await harness?.session.prompt("FromAgentEnd", { streamingBehavior: "followUp" });
+						}
+					});
+				},
+			],
+		});
+
+		await within(harness.session.prompt("Outer"));
+		await within(harness.session.agent.waitForIdle());
+
+		expect(harness.faux.callCount).toBe(5);
+		expect(userTexts(harness)).toEqual(["Outer", "Inner1", "Inner2", "Inner3", "FromAgentEnd"]);
+		expect(harness.session.pendingMessageCount).toBe(0);
+	});
+
+	it("isolates followUps queued inside a nested plain prompt without streamingBehavior", async () => {
+		harness = await createHarnessWithExtensions({
+			responses: ["inner done", "inner-followup done", "outer done"],
+			extensionFactories: [
+				(pi) => {
+					pi.on("input", async (event) => {
+						if (event.text === "Outer") {
+							await harness?.session.prompt("Inner");
+						} else if (event.text === "Inner") {
+							await harness?.session.prompt("InnerFollowUp", { streamingBehavior: "followUp" });
+						}
+					});
+				},
+			],
+		});
+
+		await within(harness.session.prompt("Outer"));
+		await within(harness.session.agent.waitForIdle());
+
+		expect(harness.faux.callCount).toBe(3);
+		expect(userTexts(harness)).toEqual(["Inner", "InnerFollowUp", "Outer"]);
+		expect(harness.session.pendingMessageCount).toBe(0);
+	});
+
+	it("reports preflightResult(false) without calling true when a promoted nested prompt fails preparation", async () => {
+		const outerPreflight: boolean[] = [];
+		const innerPreflight: boolean[] = [];
+		harness = await createHarnessWithExtensions({
+			responses: ["unused"],
+			extensionFactories: [
+				(pi) => {
+					pi.on("input", async (event) => {
+						if (event.text === "Outer") {
+							await harness?.session.prompt("Inner", {
+								streamingBehavior: "followUp",
+								preflightResult: (ok) => innerPreflight.push(ok),
+							});
+							harness?.authStorage.removeRuntimeApiKey(harness.session.model!.provider);
+							return { action: "handled" };
+						}
+					});
+				},
+			],
+		});
+
+		await expect(
+			within(
+				harness.session.prompt("Outer", {
+					preflightResult: (ok) => outerPreflight.push(ok),
+				}),
+			),
+		).rejects.toThrow(/No API key/);
+
+		expect(innerPreflight).toEqual([true]);
+		expect(outerPreflight).toEqual([false]);
+		expect(harness.faux.callCount).toBe(0);
+	});
 });
