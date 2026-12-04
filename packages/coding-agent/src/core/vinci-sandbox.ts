@@ -24,7 +24,7 @@
  * bypass. Gated by VINCI_CODE; upstream Pi is untouched.
  */
 
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import {
 	accessSync,
@@ -39,10 +39,27 @@ import {
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
+import { promisify } from "node:util";
 import { waitForChildProcess } from "../utils/child-process.ts";
 import { normalizePath, resolvePath } from "../utils/paths.ts";
 import { getShellConfig, killProcessTree } from "../utils/shell.ts";
 import { getSandboxRecoveryGuidance } from "./sandbox-guidance.ts";
+
+const execFileAsync = promisify(execFile);
+
+export type VinciSandboxDenialReason = "policy" | "startup";
+
+export interface VinciSandboxInvocation {
+	command: string;
+	backend?: "seatbelt" | "bwrap";
+	denialMarker?: string;
+	startupToken?: string;
+}
+
+export interface VinciSandboxPlanOptions {
+	trackStartup?: boolean;
+	trackDenials?: boolean;
+}
 
 export function vinciSandboxEnabled(): boolean {
 	return process.env.VINCI_CODE === "1" && process.env.VINCI_NO_SANDBOX !== "1";
@@ -462,8 +479,11 @@ function seatbeltProfile(
 	networkAllowed: boolean,
 	sensitiveReadAllowed: boolean,
 	toolConfigRoots: string[],
+	denialMarker?: string,
 ): string {
 	const esc = (p: string) => p.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+	const tag = denialMarker ? ` (with message "${esc(denialMarker)}")` : "";
+	const tagArg = denialMarker ? `(with message "${esc(denialMarker)}") ` : "";
 	const roots = [...vinciWritableRoots(cwd), ...toolConfigRoots].map((r) => `(subpath "${esc(r)}")`).join(" ");
 	// Re-deny the credential dirs LAST so they win even if a writable root (e.g. $HOME as cwd) covers them.
 	const sensitive = vinciSensitiveNoWrite(cwd)
@@ -489,14 +509,14 @@ function seatbeltProfile(
 		// boundary. Full network is restored only under a signed one-command grant.
 		networkAllowed
 			? ""
-			: '(deny network*) (allow network-bind (local ip)) (allow network-inbound (local ip)) (allow network-outbound (remote ip "localhost:*")) (allow network-outbound (remote unix-socket)) (allow network-bind (local unix-socket))',
-		"(deny file-write*)",
+			: `(deny network*${tag}) (allow network-bind (local ip)) (allow network-inbound (local ip)) (allow network-outbound (remote ip "localhost:*")) (allow network-outbound (remote unix-socket)) (allow network-bind (local unix-socket))`,
+		`(deny file-write*${tag})`,
 		`(allow file-write* ${roots})`,
 		'(allow file-write* (subpath "/dev"))', // /dev/null, /dev/tty, ptys
-		sensitive ? `(deny file-write* ${sensitive})` : "", // crown jewels stay read-only (last match wins)
+		sensitive ? `(deny file-write* ${tagArg}${sensitive})` : "", // crown jewels stay read-only (last match wins)
 		files ? `(allow file-write* ${files})` : "", // explicit file authority does not unlock its parent
-		ancestors ? `(deny file-write* ${ancestors})` : "", // after the file grants: a grant naming a chain directory cannot reopen it
-		!sensitiveReadAllowed && sensitiveReads ? `(deny file-read* ${sensitiveReads})` : "",
+		ancestors ? `(deny file-write* ${tagArg}${ancestors})` : "", // after the file grants: a grant naming a chain directory cannot reopen it
+		!sensitiveReadAllowed && sensitiveReads ? `(deny file-read* ${tagArg}${sensitiveReads})` : "",
 	]
 		.filter(Boolean)
 		.join(" ");
@@ -507,10 +527,15 @@ function sq(s: string): string {
 	return `'${s.replace(/'/g, `'\\''`)}'`;
 }
 
-function shellInvocation(command: string, shellPath?: string): string {
+function shellInvocation(command: string, shellPath?: string, startupToken?: string): string {
 	const shell = getShellConfig(shellPath);
 	const args = /(?:^|\/)bash$/.test(shell.shell) ? ["--noprofile", "--norc", "-p", ...shell.args] : shell.args;
-	return [shell.shell, ...args, command].map(sq).join(" ");
+	const inner = [shell.shell, ...args, command].map(sq).join(" ");
+	if (!startupToken) return inner;
+	// Write startupToken on inherited FD 3 once the OS sandbox runner has applied its policy and launched
+	// `/bin/sh`, then close FD 3 before exec'ing the user shell so the child cannot forge or silence it.
+	const shim = 'printf "%s\\n" "$1" >&3 2>/dev/null; exec 3>&-; shift; exec "$@"';
+	return `/bin/sh -c ${sq(shim)} _ ${sq(startupToken)} ${inner}`;
 }
 
 function bwrapPath(): string | undefined {
@@ -526,6 +551,7 @@ function bwrapWrap(
 	sensitiveReadAllowed: boolean,
 	toolConfigRoots: string[],
 	shellPath?: string,
+	startupToken?: string,
 ): string {
 	const roots = [...vinciWritableRoots(cwd), ...toolConfigRoots];
 	// Bubblewrap mounts cannot deny the creation of a missing child while its parent is writable.
@@ -569,7 +595,107 @@ function bwrapWrap(
 	const network = networkAllowed ? "" : "--unshare-net";
 	const fileBinds = files.map((path) => `--bind ${sq(path)} ${sq(path)}`).join(" ");
 	// A write-only file grant must not disclose a read-locked credential. The read masks remain last.
-	return `${bwrap} ${network} --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp ${binds} ${roBinds} ${fileBinds} ${hiddenReads} --chdir ${sq(cwd)} ${shellInvocation(command, shellPath)}`;
+	return `${bwrap} ${network} --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp ${binds} ${roBinds} ${fileBinds} ${hiddenReads} --chdir ${sq(cwd)} ${shellInvocation(command, shellPath, startupToken)}`;
+}
+
+/**
+ * Plan the OS-sandboxed invocation for a command, optionally attaching per-invocation kernel denial
+ * markers (`trackDenials`) and FD-3 startup verification tokens (`trackStartup`).
+ */
+export function vinciSandboxPlan(
+	command: string,
+	cwd: string,
+	shellPath?: string,
+	options: VinciSandboxPlanOptions = {},
+): VinciSandboxInvocation {
+	if (!vinciSandboxEnabled()) return { command };
+	const granted = unwrapSecurityGrant(command, cwd);
+	const toolConfigRoots = granted.toolConfigRoots.filter((path) => canonicalWritePath(path) === path);
+	const startupToken = options.trackStartup ? randomBytes(16).toString("hex") : undefined;
+
+	if (process.platform === "darwin" && existsSync(SEATBELT)) {
+		const denialMarker = options.trackDenials ? `vinci-deny-${randomBytes(16).toString("hex")}` : undefined;
+		return {
+			command: `${SEATBELT} -p ${sq(seatbeltProfile(cwd, granted.networkAllowed, granted.sensitiveReadAllowed, toolConfigRoots, denialMarker))} ${shellInvocation(granted.command, shellPath, startupToken)}`,
+			backend: "seatbelt",
+			denialMarker,
+			startupToken,
+		};
+	}
+	if (process.platform === "linux") {
+		const bwrap = bwrapPath();
+		if (bwrap) {
+			return {
+				command: bwrapWrap(
+					bwrap,
+					granted.command,
+					cwd,
+					granted.networkAllowed,
+					granted.sensitiveReadAllowed,
+					toolConfigRoots,
+					shellPath,
+					startupToken,
+				),
+				backend: "bwrap",
+				startupToken,
+			};
+		}
+	}
+	throw new Error(
+		`Vinci disabled bash because no enforceable OS sandbox is available. ${getSandboxRecoveryGuidance("no enforceable OS sandbox")!.nextStep}`,
+	);
+}
+
+/**
+ * Query macOS unified logs for a kernel `Sandbox` denial matching the per-invocation `denialMarker`.
+ * Returns `sandboxDenied: true` (`"policy"`) only when the kernel emitted that marker, `false` when the
+ * query completed with 0 matching kernel events, and `{}` when log inspection is unavailable.
+ */
+export async function vinciInspectSeatbeltDenial(
+	denialMarker: string,
+	startedAtMs: number,
+): Promise<{ sandboxDenied?: boolean; sandboxDenialReason?: VinciSandboxDenialReason }> {
+	if (process.platform !== "darwin" || !/^vinci-deny-[a-f0-9]{32}$/.test(denialMarker)) {
+		return {};
+	}
+	const secs = Math.max(5, Math.ceil((Date.now() - startedAtMs) / 1000) + 5);
+	try {
+		const { stdout } = await execFileAsync(
+			"/usr/bin/log",
+			[
+				"show",
+				"--last",
+				`${secs}s`,
+				"--style",
+				"ndjson",
+				"--predicate",
+				`processID == 0 AND sender == "Sandbox" AND eventMessage CONTAINS "${denialMarker}"`,
+			],
+			{ timeout: 5000, maxBuffer: 1_048_576 },
+		);
+		let finished = false;
+		for (const line of stdout.split("\n")) {
+			const trimmed = line.trim();
+			if (!trimmed) continue;
+			let parsed: { processID?: unknown; eventMessage?: unknown; finished?: unknown };
+			try {
+				parsed = JSON.parse(trimmed);
+			} catch {
+				continue;
+			}
+			if (
+				parsed.processID === 0 &&
+				typeof parsed.eventMessage === "string" &&
+				parsed.eventMessage.includes(denialMarker)
+			) {
+				return { sandboxDenied: true, sandboxDenialReason: "policy" };
+			}
+			if (parsed.finished === 1) finished = true;
+		}
+		return finished ? { sandboxDenied: false } : {};
+	} catch {
+		return {};
+	}
 }
 
 /**
@@ -589,29 +715,7 @@ function bwrapWrap(
  * warns at install time when bubblewrap is missing, checking the same paths bwrapPath() accepts.
  */
 export function vinciSandboxWrap(command: string, cwd: string, shellPath?: string): string {
-	if (!vinciSandboxEnabled()) return command;
-	const granted = unwrapSecurityGrant(command, cwd);
-	const toolConfigRoots = granted.toolConfigRoots.filter((path) => canonicalWritePath(path) === path);
-
-	if (process.platform === "darwin" && existsSync(SEATBELT)) {
-		return `${SEATBELT} -p ${sq(seatbeltProfile(cwd, granted.networkAllowed, granted.sensitiveReadAllowed, toolConfigRoots))} ${shellInvocation(granted.command, shellPath)}`;
-	}
-	if (process.platform === "linux") {
-		const bwrap = bwrapPath();
-		if (bwrap)
-			return bwrapWrap(
-				bwrap,
-				granted.command,
-				cwd,
-				granted.networkAllowed,
-				granted.sensitiveReadAllowed,
-				toolConfigRoots,
-				shellPath,
-			);
-	}
-	throw new Error(
-		`Vinci disabled bash because no enforceable OS sandbox is available. ${getSandboxRecoveryGuidance("no enforceable OS sandbox")!.nextStep}`,
-	);
+	return vinciSandboxPlan(command, cwd, shellPath).command;
 }
 
 /** Remove ambient execution hooks and grant-control material before any local child starts. */

@@ -18,7 +18,14 @@ import {
 } from "../../utils/shell.ts";
 import type { ToolDefinition, ToolRenderResultOptions } from "../extensions/types.ts";
 import { vinciMaskEnabled, vinciMaskSecrets } from "../vinci-mask-secrets.ts";
-import { vinciSandboxChildEnv, vinciSandboxEnabled, vinciSandboxWrap } from "../vinci-sandbox.ts";
+import {
+	type VinciSandboxDenialReason,
+	type VinciSandboxInvocation,
+	vinciInspectSeatbeltDenial,
+	vinciSandboxChildEnv,
+	vinciSandboxEnabled,
+	vinciSandboxPlan,
+} from "../vinci-sandbox.ts";
 import { OutputAccumulator } from "./output-accumulator.ts";
 import { getTextOutput, invalidArgText, str } from "./render-utils.ts";
 import { wrapToolDefinition } from "./tool-definition-wrapper.ts";
@@ -50,6 +57,8 @@ export type BashToolInput = Static<typeof bashSchema>;
 export interface BashToolDetails {
 	truncation?: TruncationResult;
 	fullOutputPath?: string;
+	sandboxDenied?: boolean;
+	sandboxDenialReason?: VinciSandboxDenialReason;
 	/** Observed completion only; no command text or child environment is retained here. */
 	execution?: {
 		exitCode: number | null;
@@ -57,6 +66,17 @@ export interface BashToolDetails {
 		originalCommand: boolean;
 		nonOriginalReasons: ("operations" | "commandPrefix" | "spawnHook" | "shellPath")[];
 	};
+}
+
+/** Error carrying structured tool details across the tool throws caught by agent-loop. */
+export class BashExecutionError extends Error {
+	readonly details?: BashToolDetails;
+
+	constructor(message: string, details?: BashToolDetails) {
+		super(message);
+		this.name = "BashExecutionError";
+		this.details = details;
+	}
 }
 
 /**
@@ -69,7 +89,7 @@ export interface BashOperations {
 	 * @param command The command to execute
 	 * @param cwd Working directory
 	 * @param options Execution options
-	 * @returns Promise resolving to exit code (null if killed)
+	 * @returns Promise resolving to exit code (null if killed) and optional sandbox denial status
 	 */
 	exec: (
 		command: string,
@@ -79,8 +99,13 @@ export interface BashOperations {
 			signal?: AbortSignal;
 			timeout?: number;
 			env?: NodeJS.ProcessEnv;
+			sandbox?: VinciSandboxInvocation;
 		},
-	) => Promise<{ exitCode: number | null }>;
+	) => Promise<{
+		exitCode: number | null;
+		sandboxDenied?: boolean;
+		sandboxDenialReason?: VinciSandboxDenialReason;
+	}>;
 }
 
 /**
@@ -91,7 +116,7 @@ export interface BashOperations {
  */
 export function createLocalBashOperations(options?: { shellPath?: string }): BashOperations {
 	return {
-		exec: async (command, cwd, { onData, signal, timeout, env }) => {
+		exec: async (command, cwd, { onData, signal, timeout, env, sandbox }) => {
 			const timeoutMs = resolveTimeoutMs(timeout);
 			if (signal?.aborted) {
 				throw new Error("aborted");
@@ -109,14 +134,36 @@ export function createLocalBashOperations(options?: { shellPath?: string }): Bas
 				throw new Error(`Working directory does not exist: ${cwd}\nCannot execute bash commands.`);
 			}
 
+			const startedAt = Date.now();
+			const trackStartupPipe = Boolean(sandbox?.startupToken);
 			const commandFromStdin = shellConfig.commandTransport === "stdin";
+			const stdio: Array<"pipe" | "ignore"> = [commandFromStdin ? "pipe" : "ignore", "pipe", "pipe"];
+			if (trackStartupPipe) stdio.push("pipe");
 			const child = spawn(shellConfig.shell, commandFromStdin ? shellArgs : [...shellArgs, command], {
 				cwd,
 				detached: process.platform !== "win32",
 				env: vinciSandboxChildEnv(env ?? getShellEnv(), env === undefined),
-				stdio: [commandFromStdin ? "pipe" : "ignore", "pipe", "pipe"],
+				stdio,
 				windowsHide: true,
 			});
+			const startupPipe = trackStartupPipe
+				? (child.stdio[3] as (NodeJS.ReadableStream & { destroy?: () => void }) | null)
+				: null;
+			let startupOutput = "";
+			let startupPipeEnded = startupPipe === null;
+			const onStartupData = (chunk: Buffer) => {
+				if (startupOutput.length < 128)
+					startupOutput += chunk.toString("utf8").slice(0, 128 - startupOutput.length);
+			};
+			const onStartupEnd = () => {
+				startupPipeEnded = true;
+			};
+			if (startupPipe) {
+				startupPipe.on("data", onStartupData);
+				startupPipe.on("end", onStartupEnd);
+				startupPipe.on("close", onStartupEnd);
+				startupPipe.on("error", onStartupEnd);
+			}
 			if (commandFromStdin) {
 				child.stdin?.on("error", () => {});
 				child.stdin?.end(command);
@@ -147,14 +194,41 @@ export function createLocalBashOperations(options?: { shellPath?: string }): Bas
 				// Handle shell spawn errors and wait for the process to terminate without hanging
 				// on inherited stdio handles held by detached descendants.
 				const exitCode = await waitForChildProcess(child);
+				if (startupPipe && !startupPipeEnded) {
+					await new Promise<void>((resolvePipe) => {
+						const settleTimer = setTimeout(resolvePipe, 50);
+						const finish = () => {
+							clearTimeout(settleTimer);
+							resolvePipe();
+						};
+						startupPipe.once("end", finish);
+						startupPipe.once("close", finish);
+						startupPipe.once("error", finish);
+					});
+				}
 				if (signal?.aborted) {
 					throw new Error("aborted");
 				}
 				if (timedOut) {
 					throw new Error(`timeout:${timeout}`);
 				}
+				if (exitCode !== 0 && exitCode !== null) {
+					if (sandbox?.startupToken && startupOutput.trim() !== sandbox.startupToken) {
+						return { exitCode, sandboxDenied: true, sandboxDenialReason: "startup" };
+					}
+					if (sandbox?.backend === "seatbelt" && sandbox.denialMarker) {
+						return { exitCode, ...(await vinciInspectSeatbeltDenial(sandbox.denialMarker, startedAt)) };
+					}
+				}
 				return { exitCode };
 			} finally {
+				if (startupPipe) {
+					startupPipe.removeListener("data", onStartupData);
+					startupPipe.removeListener("end", onStartupEnd);
+					startupPipe.removeListener("close", onStartupEnd);
+					startupPipe.removeListener("error", onStartupEnd);
+					startupPipe.destroy?.();
+				}
 				if (child.pid) untrackDetachedChildPid(child.pid);
 				if (timeoutHandle) clearTimeout(timeoutHandle);
 				if (signal) signal.removeEventListener("abort", onAbort);
@@ -167,6 +241,7 @@ export interface BashSpawnContext {
 	command: string;
 	cwd: string;
 	env: NodeJS.ProcessEnv;
+	sandbox?: VinciSandboxInvocation;
 }
 
 export type BashSpawnHook = (context: BashSpawnContext) => BashSpawnContext;
@@ -176,6 +251,7 @@ function resolveSpawnContext(
 	cwd: string,
 	spawnHook?: BashSpawnHook,
 	shellPath?: string,
+	trackSandbox = true,
 ): BashSpawnContext {
 	const shellEnv = vinciSandboxChildEnv(getShellEnv());
 	const baseContext: BashSpawnContext = { command, cwd, env: shellEnv };
@@ -184,10 +260,13 @@ function resolveSpawnContext(
 	// enforcement layer independent of the attention-dependent permission guards. Applied AFTER any
 	// spawnHook (so command prefixes are inside the sandbox too). Missing backends fail closed.
 	// Grant validation reads the parent environment; no signing material reaches the local child.
-	const wrapped = vinciSandboxWrap(hooked.command, hooked.cwd, shellPath);
+	const plan = vinciSandboxPlan(hooked.command, hooked.cwd, shellPath, {
+		trackStartup: trackSandbox,
+		trackDenials: trackSandbox,
+	});
 	// Trusted extensions may deliberately deliver credentials through spawnHook. Preserve those,
 	// while always stripping startup hooks and grant controls even when a hook reintroduces them.
-	return { ...hooked, command: wrapped, env: vinciSandboxChildEnv(hooked.env, false) };
+	return { ...hooked, command: plan.command, env: vinciSandboxChildEnv(hooked.env, false), sandbox: plan };
 }
 
 export interface BashToolOptions {
@@ -347,6 +426,7 @@ export function createBashToolDefinition(
 				cwd,
 				spawnHook,
 				options?.operations ? undefined : options?.shellPath,
+				!options?.operations,
 			);
 			const output = new OutputAccumulator({ tempFilePrefix: "pi-bash" });
 			let acceptingOutput = true;
@@ -434,14 +514,19 @@ export function createBashToolDefinition(
 
 			try {
 				let exitCode: number | null;
+				let sandboxDenied: boolean | undefined;
+				let sandboxDenialReason: VinciSandboxDenialReason | undefined;
 				try {
 					const result = await ops.exec(spawnContext.command, spawnContext.cwd, {
 						onData: handleData,
 						signal,
 						timeout,
 						env: spawnContext.env,
+						sandbox: spawnContext.sandbox,
 					});
 					exitCode = result.exitCode;
+					sandboxDenied = result.sandboxDenied;
+					sandboxDenialReason = result.sandboxDenialReason;
 				} catch (err) {
 					const snapshot = await finishOutput();
 					const { text } = formatOutput(snapshot, "");
@@ -458,7 +543,18 @@ export function createBashToolDefinition(
 				const snapshot = await finishOutput();
 				const { text: outputText, details } = formatOutput(snapshot);
 				if (exitCode !== 0 && exitCode !== null) {
-					throw new Error(appendStatus(outputText, `Command exited with code ${exitCode}`));
+					const errorDetails: BashToolDetails | undefined =
+						details || sandboxDenied !== undefined || sandboxDenialReason !== undefined
+							? {
+									...details,
+									...(sandboxDenied !== undefined ? { sandboxDenied } : {}),
+									...(sandboxDenialReason !== undefined ? { sandboxDenialReason } : {}),
+								}
+							: undefined;
+					throw new BashExecutionError(
+						appendStatus(outputText, `Command exited with code ${exitCode}`),
+						errorDetails,
+					);
 				}
 				return {
 					content: [{ type: "text", text: outputText }],

@@ -829,8 +829,16 @@ async function executePreparedToolCall(
 	} catch (error) {
 		acceptingUpdates = false;
 		await Promise.all(updateEvents);
+		const rawDetails =
+			error && typeof error === "object" && "details" in error
+				? (error as { details?: unknown }).details
+				: undefined;
+		const errorDetails =
+			rawDetails && typeof rawDetails === "object" && !Array.isArray(rawDetails)
+				? (rawDetails as Record<string, unknown>)
+				: {};
 		return {
-			result: createErrorToolResult(error instanceof Error ? error.message : String(error)),
+			result: createErrorToolResult(error instanceof Error ? error.message : String(error), errorDetails),
 			isError: true,
 		};
 	} finally {

@@ -1737,4 +1737,70 @@ describe("agentLoopContinue with AgentMessage", () => {
 		expect(messages.length).toBe(1);
 		expect(messages[0].role).toBe("assistant");
 	});
+
+	it("forwards plain-object error.details on thrown tool errors while ignoring non-object details (#149)", async () => {
+		const toolSchema = Type.Object({ mode: Type.String() });
+		class DetailedError extends Error {
+			readonly details: unknown;
+			constructor(message: string, details: unknown) {
+				super(message);
+				this.details = details;
+			}
+		}
+
+		const runCase = async (thrownDetails: unknown) => {
+			const tool: AgentTool<typeof toolSchema> = {
+				name: "failing",
+				label: "Failing",
+				description: "Throws detailed error",
+				parameters: toolSchema,
+				async execute() {
+					throw new DetailedError("failed", thrownDetails);
+				},
+			};
+			const context: AgentContext = { systemPrompt: "", messages: [], tools: [tool] };
+			let turn = 0;
+			const events: AgentEvent[] = [];
+			const stream = agentLoop(
+				[createUserMessage("run")],
+				context,
+				{ model: createModel(), convertToLlm: identityConverter },
+				undefined,
+				() => {
+					const mock = new MockAssistantStream();
+					queueMicrotask(() => {
+						const message =
+							turn++ === 0
+								? createAssistantMessage(
+										[{ type: "toolCall", id: "call-1", name: "failing", arguments: { mode: "x" } }],
+										"toolUse",
+									)
+								: createAssistantMessage([{ type: "text", text: "done" }]);
+						mock.push({ type: "done", reason: turn === 1 ? "toolUse" : "stop", message });
+					});
+					return mock;
+				},
+			);
+			for await (const event of stream) events.push(event);
+			const endEvent = events.find((e) => e.type === "tool_execution_end");
+			const resultMsg = (await stream.result()).find((m) => m.role === "toolResult");
+			return { endEvent, resultMsg };
+		};
+
+		const forwarded = await runCase({ sandboxDenied: true, sandboxDenialReason: "policy" });
+		expect(forwarded.endEvent?.type === "tool_execution_end" && forwarded.endEvent.result.details).toEqual({
+			sandboxDenied: true,
+			sandboxDenialReason: "policy",
+		});
+		expect(forwarded.resultMsg?.role === "toolResult" && forwarded.resultMsg.details).toEqual({
+			sandboxDenied: true,
+			sandboxDenialReason: "policy",
+		});
+
+		const arrayCase = await runCase(["invalid"]);
+		expect(arrayCase.resultMsg?.role === "toolResult" && arrayCase.resultMsg.details).toEqual({});
+
+		const primitiveCase = await runCase("invalid");
+		expect(primitiveCase.resultMsg?.role === "toolResult" && primitiveCase.resultMsg.details).toEqual({});
+	});
 });

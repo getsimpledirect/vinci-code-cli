@@ -272,6 +272,7 @@ export { createSyntheticSourceInfo } from "./core/source-info.ts";
 export { type EditDiffResult, generateDiffString, generateUnifiedPatch } from "./core/tools/edit-diff.ts";
 // Tools
 export {
+	BashExecutionError,
 	type BashOperations,
 	type BashSpawnContext,
 	type BashSpawnHook,
@@ -344,9 +345,12 @@ export {
 // [vinci] display-only secret masking, exported so the vinci-render extension can mask expanded tool output.
 export { vinciMaskEnabled, vinciMaskSecrets } from "./core/vinci-mask-secrets.ts";
 export {
+	type VinciSandboxDenialReason,
+	type VinciSandboxInvocation,
 	vinciGrantWriteDirectory,
 	vinciGrantWriteFile,
 	vinciResetSandboxPermissions,
+	vinciSandboxPlan,
 	vinciSandboxWriteGranted,
 	vinciSensitiveNoWrite,
 	vinciWritableRoots,

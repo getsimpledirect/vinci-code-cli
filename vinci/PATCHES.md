@@ -28,7 +28,7 @@ only patch core when there's no hook.)
 
 | File | What the `[vinci]` edit does | § |
 |---|---|---|
-| `agent/src/agent-loop.ts` | Canonicalize tool-name synonyms (`editor`→`edit`), and export the pure synonym lookup (`vinciCanonicalToolName`) the streamed-output mask classifies calls by; repair double-encoded arguments before validation; mark Vinci-blocked results for private display handling | 20,23 |
+| `agent/src/agent-loop.ts` | Canonicalize tool-name synonyms (`editor`→`edit`), and export the pure synonym lookup (`vinciCanonicalToolName`) the streamed-output mask classifies calls by; repair double-encoded arguments before validation; mark Vinci-blocked results for private display handling; forward plain-object `error.details` on thrown tool errors (#149) | 20,23 |
 | `agent/src/types.ts` | `tool_hooks_start` agent event so a hung extension hook can be timed and killed | — |
 | `ai/src/api/openai-completions.ts` | Mark failed/blocked tool results with an explicit `ERROR —` prefix on the wire | 15 |
 | `ai/src/utils/retry.ts` | Keep 401, invalid API key, 402, and refusal errors non-retryable despite transient gateway wording | — |
@@ -53,7 +53,7 @@ only patch core when there's no hook.)
 | `coding-agent/src/core/keybindings.ts` | Free `shift+tab` for the Auto/Plan cycle | 11 |
 | `coding-agent/src/core/sdk.ts` | One-line call into `vinci-degroove.ts` — collapse identical failed-call loops in the model's context view | 19 |
 | `coding-agent/src/core/system-prompt.ts` | Drop the blanket "Be concise" guideline — the Vinci pack owns the voice (narration) | 16 |
-| `coding-agent/src/core/tools/bash.ts` | Mask secrets in on-screen command output (`cat .env`) | 13 |
+| `coding-agent/src/core/tools/bash.ts` | Mask secrets in on-screen command output (`cat .env`); emit structured `sandboxDenied`/`sandboxDenialReason` details from OS sandbox signals on non-zero exit (#149) | 13 |
 | `coding-agent/src/core/tools/edit.ts` | No edit-panel background; keep atomic multi-edits source-local | 17,24 |
 | `coding-agent/src/core/tools/edit-diff.ts` | On failed atomic edits, report per-entry matches and bounded current-file evidence | 24 |
 | `coding-agent/src/core/tools/write.ts` | Mask secret-looking values in a write preview | 13 |

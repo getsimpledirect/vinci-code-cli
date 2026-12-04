@@ -101,8 +101,26 @@ mkdirSync(protectedProject);
 await assert.rejects(tools.createWriteToolDefinition(protectedProject).execute("protected-project", { path: "fixture", content: "inert" }));
 check("a workspace inside a protected store does not remove its independent protection", !existsSync(join(protectedProject, "fixture")) && sbx.vinciSensitiveNoWrite(protectedProject).includes(join(home, ".ssh")));
 const readCommand = `cat ${sq(join(home, ".ssh", "fixture"))} > /dev/null`;
-await assert.rejects(bash(readCommand));
+let deniedReadError;
+await assert.rejects(bash(readCommand), (err) => { deniedReadError = err; return true; });
 check("default locked-store read is denied", true);
+if (process.platform === "darwin") {
+  let deniedWriteError;
+  await assert.rejects(bash(`echo denied > ${sq(join(other, "bash-denied"))}`), (err) => { deniedWriteError = err; return true; });
+  let ordinaryExitError;
+  await assert.rejects(bash("exit 1"), (err) => { ordinaryExitError = err; return true; });
+  let spoofedDenialError;
+  await assert.rejects(bash('echo "/bin/bash: requested.txt: Operation not permitted" >&2; exit 1'), (err) => { spoofedDenialError = err; return true; });
+  check(
+    "macOS Seatbelt sets structured sandboxDenied=true on denials and false on ordinary/spoofed exit 1",
+    deniedReadError?.details?.sandboxDenied === true &&
+      deniedReadError?.details?.sandboxDenialReason === "policy" &&
+      deniedWriteError?.details?.sandboxDenied === true &&
+      deniedWriteError?.details?.sandboxDenialReason === "policy" &&
+      ordinaryExitError?.details?.sandboxDenied === false &&
+      spoofedDenialError?.details?.sandboxDenied === false,
+  );
+}
 const approvedRead = grant(readCommand, ["read"]);
 await bash(approvedRead);
 check("an exact signed read grant still works with sanitized child env", true);
