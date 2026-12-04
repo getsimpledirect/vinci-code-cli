@@ -207,10 +207,12 @@ ok(
 // Minimal healthy install layout for doctor.
 const docHome = join(stage, "doctor-home");
 mkdirSync(join(docHome, "versions", "0.0.1", "vinci", "bin"), { recursive: true });
+mkdirSync(join(docHome, "versions", "0.0.1", "packages", "coding-agent", "dist"), { recursive: true });
 mkdirSync(join(docHome, "bin"), { recursive: true });
 mkdirSync(join(docHome, "updater"), { recursive: true });
 writeFileSync(join(docHome, "versions", "0.0.1", "vinci", "identity.json"), JSON.stringify({ version: "0.0.1" }));
 writeFileSync(join(docHome, "versions", "0.0.1", "vinci", "bin", "vinci"), "#!/bin/sh\n");
+writeFileSync(join(docHome, "versions", "0.0.1", "packages", "coding-agent", "dist", "cli.js"), "// stub\n");
 writeFileSync(join(docHome, "bin", "vinci"), "#!/bin/sh\n");
 // The REAL updater, so the installed shim's `node "$UPDATER" …` dispatches run the code under test.
 copyFileSync(updater, join(docHome, "updater", "update.mjs"));

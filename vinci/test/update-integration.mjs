@@ -145,6 +145,8 @@ function createRelease(version, sequence, minimumVersion = version, updaterVersi
   const artifact = join(releaseDir, `vinci-code-${version}.tgz`);
   mkdirSync(join(payload, "vinci", "bin"), { recursive: true });
   mkdirSync(join(payload, "vinci", "updater"), { recursive: true });
+  mkdirSync(join(payload, "packages", "coding-agent", "dist"), { recursive: true });
+  writeFileSync(join(payload, "packages", "coding-agent", "dist", "cli.js"), `// fixture cli ${version}\n`);
   writeFileSync(
     join(payload, "vinci", "identity.json"),
     `${JSON.stringify({ productName: "Vinci Code", command: "vinci", version }, null, 2)}\n`,
@@ -1114,6 +1116,151 @@ if (command === "before-launch" && mode === "hang") {
     assert.ok(Date.now() - explicitStarted >= 1_300, "explicit updater commands must not use VINCI_UPDATER_TIMEOUT_MS");
 
     rmSync(timeoutHome, { recursive: true, force: true });
+  }
+
+  {
+    // #148: doctor detects missing packages/coding-agent/dist/cli.js and same-version
+    // update / reinstall replaces the damaged tree while preserving healthy installs and user data.
+    const repairTemp = mkdtempSync(join(tmpdir(), "vinci-update-repair-"));
+    const repairHome = join(repairTemp, "home", ".vinci-code");
+    const repairBinDir = join(repairTemp, "home", ".local", "bin");
+    mkdirSync(repairBinDir, { recursive: true });
+    const repairEnv = {
+      ...environment,
+      HOME: join(repairTemp, "home"),
+      VINCI_HOME: repairHome,
+      VINCI_BIN_DIR: repairBinDir,
+    };
+    try {
+      const repairRelease = createRelease("0.0.30", 30, "0.0.30");
+      const extractPayload = (label) => {
+        const dir = join(repairTemp, `extracted-${label}`);
+        mkdirSync(dir, { recursive: true });
+        run("tar", ["-xzf", repairRelease.artifact, "-C", dir]);
+        return dir;
+      };
+
+      const initialInstall = spawnSync(
+        process.execPath,
+        [
+          join(root, "vinci", "updater", "update.mjs"),
+          "install-extracted",
+          "--home",
+          repairHome,
+          "--bin-dir",
+          repairBinDir,
+          "--source",
+          extractPayload("initial"),
+          "--manifest",
+          manifestPath,
+        ],
+        { cwd: root, encoding: "utf8", env: repairEnv },
+      );
+      assert.equal(initialInstall.status, 0, initialInstall.stderr);
+
+      const healthyDoctor = spawnSync(join(repairBinDir, "vinci"), ["doctor"], {
+        cwd: root,
+        encoding: "utf8",
+        env: repairEnv,
+      });
+      assert.equal(healthyDoctor.status, 0, healthyDoctor.stderr);
+      assert.match(healthyDoctor.stdout, /Installation: healthy/);
+
+      const userDataPath = join(repairHome, "user-note.txt");
+      const versionRoot = join(repairHome, "versions", "0.0.30");
+      const runtimeCliPath = join(versionRoot, "packages", "coding-agent", "dist", "cli.js");
+      const healthySentinel = join(versionRoot, ".healthy-sentinel");
+      writeFileSync(userDataPath, "preserve me\n");
+      writeFileSync(healthySentinel, "keep on healthy tree\n");
+
+      const healthyUpdate = spawnSync(join(repairBinDir, "vinci"), ["update"], {
+        cwd: root,
+        encoding: "utf8",
+        env: repairEnv,
+      });
+      assert.equal(healthyUpdate.status, 0, healthyUpdate.stderr);
+      assert.match(healthyUpdate.stdout, /Vinci Code 0\.0\.30 is current\./);
+      assert.equal(existsSync(healthySentinel), true, "healthy same-version update must leave version tree untouched");
+
+      const healthyReinstall = spawnSync(
+        process.execPath,
+        [
+          join(root, "vinci", "updater", "update.mjs"),
+          "install-extracted",
+          "--home",
+          repairHome,
+          "--bin-dir",
+          repairBinDir,
+          "--source",
+          extractPayload("healthy-reinstall"),
+          "--manifest",
+          manifestPath,
+        ],
+        { cwd: root, encoding: "utf8", env: repairEnv },
+      );
+      assert.equal(healthyReinstall.status, 0, healthyReinstall.stderr);
+      assert.equal(existsSync(healthySentinel), true, "healthy same-version reinstall must leave version tree untouched");
+
+      rmSync(runtimeCliPath);
+      const damagedDoctor = spawnSync(join(repairBinDir, "vinci"), ["doctor"], {
+        cwd: root,
+        encoding: "utf8",
+        env: repairEnv,
+      });
+      assert.equal(damagedDoctor.status, 1, "doctor must exit 1 when runtime entrypoint is missing");
+      assert.match(damagedDoctor.stderr, /Missing installation component.*cli\.js/);
+      assert.doesNotMatch(damagedDoctor.stdout, /Installation: healthy/);
+
+      const repairUpdate = spawnSync(join(repairBinDir, "vinci"), ["update"], {
+        cwd: root,
+        encoding: "utf8",
+        env: repairEnv,
+      });
+      assert.equal(repairUpdate.status, 0, repairUpdate.stderr);
+      assert.doesNotMatch(repairUpdate.stdout, /is current\./);
+      assert.equal(existsSync(runtimeCliPath), true, "same-version update must restore missing runtime entrypoint");
+      assert.equal(existsSync(healthySentinel), false, "damaged tree must be replaced during update repair");
+      assert.equal(readFileSync(userDataPath, "utf8"), "preserve me\n");
+      const postUpdateDoctor = spawnSync(join(repairBinDir, "vinci"), ["doctor"], {
+        cwd: root,
+        encoding: "utf8",
+        env: repairEnv,
+      });
+      assert.equal(postUpdateDoctor.status, 0, postUpdateDoctor.stderr);
+      assert.match(postUpdateDoctor.stdout, /Installation: healthy/);
+
+      rmSync(runtimeCliPath);
+      writeFileSync(healthySentinel, "should be replaced on install-extracted repair\n");
+      const repairInstall = spawnSync(
+        process.execPath,
+        [
+          join(root, "vinci", "updater", "update.mjs"),
+          "install-extracted",
+          "--home",
+          repairHome,
+          "--bin-dir",
+          repairBinDir,
+          "--source",
+          extractPayload("damaged-reinstall"),
+          "--manifest",
+          manifestPath,
+        ],
+        { cwd: root, encoding: "utf8", env: repairEnv },
+      );
+      assert.equal(repairInstall.status, 0, repairInstall.stderr);
+      assert.equal(existsSync(runtimeCliPath), true, "same-version install-extracted must restore missing runtime");
+      assert.equal(existsSync(healthySentinel), false, "damaged tree must be replaced during install-extracted repair");
+      assert.equal(readFileSync(userDataPath, "utf8"), "preserve me\n");
+      const postInstallDoctor = spawnSync(join(repairBinDir, "vinci"), ["doctor"], {
+        cwd: root,
+        encoding: "utf8",
+        env: repairEnv,
+      });
+      assert.equal(postInstallDoctor.status, 0, postInstallDoctor.stderr);
+      assert.match(postInstallDoctor.stdout, /Installation: healthy/);
+    } finally {
+      rmSync(repairTemp, { recursive: true, force: true });
+    }
   }
 
 console.log("update-integration: signed install, bubblewrap preflight, concurrent update, mandatory failure, rollback, recovery, pruning, downloadAndInstall coverage, dangling symlink, symlinked versions, symlinked entry, bootstrap-heal, orphan-reaping, and launcher-timeout tests passed");
