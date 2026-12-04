@@ -352,11 +352,13 @@ else
   echo "  SKIP runtime-shared-task: an operator-selected private config and existing synthetic run are required; shared-store qualification remains unqualified."
 fi
 run_group deepinfra-provider-integration node "${ROOT}/vinci/test/deepinfra-provider-integration.mjs"
+run_group vllm-provider-integration node "${ROOT}/vinci/test/vllm-provider-integration.mjs"
 # BYOK: the launcher's provider-flag matrix, and proof that a BYOK session keeps every VINCI_CODE
 # guard. Both existed and passed for a while WITHOUT being listed here, so the aggregate gate was
 # green while neither ever ran — an inert guard. Wired in so a failure actually fails the release.
 run_group launcher-diagnostics node --test "${ROOT}/vinci/test/launcher-diagnostics.test.mjs"
 run_group byok-launcher-integration node "${ROOT}/vinci/test/byok-launcher-integration.mjs"
+run_group vinci-launcher-refusals node "${ROOT}/vinci/test/vinci-launcher-refusals.mjs"
 run_group byok-guards-integration env VINCI_CODE=1 node "${ROOT}/vinci/test/byok-guards-integration.mjs"
 # Public docs must not teach an obsolete opt-in, link a repo readers cannot open, or pin a version.
 # Each of those actually shipped during the open-sourcing work and was caught by eye, not by a gate.
@@ -840,6 +842,7 @@ run_group print-mode-liveness node --experimental-strip-types --input-type=modul
 # remains one store instead of leaving the composer stuck on "checking".
 run_group ui-state-integration node "${ROOT}/vinci/test/ui-state-integration.mjs"
 run_group vero-integration node "${ROOT}/vinci/test/vero-integration.mjs"
+run_group pairing-progress node "${ROOT}/vinci/test/pairing-progress.mjs"
 run_group vero-presentation-sources node --test --test-reporter=tap "${ROOT}/vinci/test/vero-presentation-sources.test.mjs"
 run_group look-render node "${ROOT}/vinci/test/look-render.mjs"
 run_group launcher-presentation node "${ROOT}/vinci/test/launcher-presentation.mjs"
@@ -850,6 +853,7 @@ run_group headless-required-operations node "${ROOT}/vinci/test/headless-require
 run_group queue-integration node "${ROOT}/vinci/test/queue-integration.mjs"
 # Requested/resolved model identity and route pins survive session resume; route drift is visible.
 run_group model-provenance-integration node "${ROOT}/vinci/test/model-provenance-integration.mjs"
+run_group model-drift-stop node "${ROOT}/vinci/test/model-drift-stop.mjs"
 run_group fortissimo-alias-integration node --test --test-concurrency=1 "${ROOT}/vinci/test/fortissimo-alias-integration.mjs"
 run_group fortissimo-launcher-host node --test --test-concurrency=1 "${ROOT}/vinci/test/fortissimo-launcher-host.mjs"
 # Dirty-tree grounding: current changes are injected as bounded data before coding work starts.
@@ -870,6 +874,7 @@ run_group verification-review-integration node "${ROOT}/vinci/test/verification-
 run_group checkpoint-integration node "${ROOT}/vinci/test/checkpoint-integration.mjs"
 # Real process-death lane: kill after a write lands but before its tool result, then resume by task ID.
 run_group checkpoint-process-integration node "${ROOT}/vinci/test/checkpoint-process-integration.mjs"
+run_group undo-integration node "${ROOT}/vinci/test/undo-integration.mjs"
 # Current/version-sensitive claims require live evidence, visible attribution, and semantic support.
 run_group fact-grounding-integration node "${ROOT}/vinci/test/fact-grounding-integration.mjs"
 # Completion cards render the verifier state rather than inferring success from tool exit alone.
@@ -988,6 +993,8 @@ else
 fi
 # Integration: vinci-crew git mechanic — worktree isolation + diff + apply (real git, no gateway).
 run_group crew-integration node "${ROOT}/vinci/test/crew-integration.mjs"
+run_group orchestrate-integration node "${ROOT}/vinci/test/orchestrate-integration.mjs"
+run_group council-integration node "${ROOT}/vinci/test/council-integration.mjs"
 # Integration: per-result context budget — read/grep/find keep tool output bounded (real modules).
 run_group resultbudget-integration node "${ROOT}/vinci/test/resultbudget-integration.mjs"
 
