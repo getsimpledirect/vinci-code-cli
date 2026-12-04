@@ -2,7 +2,12 @@ import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:f
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
-import { BashExecutionError, type BashOperations, createBashTool } from "../../../src/core/tools/bash.ts";
+import {
+	BashExecutionError,
+	type BashOperations,
+	createBashTool,
+	createLocalBashOperations,
+} from "../../../src/core/tools/bash.ts";
 import { vinciSandboxPlan, vinciSandboxWrap } from "../../../src/core/vinci-sandbox.ts";
 
 describe("issue #149: bash tool structured sandboxDenied marker", () => {
@@ -139,5 +144,95 @@ describe("issue #149: bash tool structured sandboxDenied marker", () => {
 				expect((zshErr as BashExecutionError).details?.sandboxDenialReason).toBe("policy");
 			}
 		},
+	);
+
+	test("createLocalBashOperations detects real FD 3 startup failures vs started non-zero exits", async () => {
+		delete process.env.VINCI_CODE;
+		delete process.env.VINCI_NO_SANDBOX;
+		const localOps = createLocalBashOperations();
+
+		const missingTokenResult = await localOps.exec("exit 71", projectDir, {
+			onData() {},
+			sandbox: { command: "exit 71", backend: "seatbelt", startupToken: "vinci-start-expected" },
+		});
+		expect(missingTokenResult).toEqual({
+			exitCode: 71,
+			sandboxDenied: true,
+			sandboxDenialReason: "startup",
+		});
+
+		const startedResult = await localOps.exec(
+			'printf "%s\\n" "vinci-start-expected" >&3 2>/dev/null; exec 3>&-; exit 1',
+			projectDir,
+			{
+				onData() {},
+				sandbox: { command: "started", backend: "seatbelt", startupToken: "vinci-start-expected" },
+			},
+		);
+		expect(startedResult).toEqual({ exitCode: 1 });
+	});
+
+	test.skipIf(process.platform !== "darwin")(
+		"real macOS Seatbelt monitor handles denial storms, startup failure, and rapid sequential checks",
+		async () => {
+			process.env.VINCI_CODE = "1";
+			delete process.env.VINCI_NO_SANDBOX;
+			const bash = createBashTool(projectDir);
+			const localOps = createLocalBashOperations();
+
+			// 1. Real Seatbelt startup failure (invalid profile causes sandbox-exec to exit before FD 3 write)
+			const startupRes = await localOps.exec(
+				'/usr/bin/sandbox-exec -p "(invalid-profile" /bin/sh -c \'printf "%s\\n" "tok-start" >&3; exit 0\'',
+				projectDir,
+				{
+					onData() {},
+					sandbox: {
+						command: "invalid-sandbox-exec",
+						backend: "seatbelt",
+						startupToken: "tok-start",
+						denialMarker: `vinci-deny-${"0".repeat(32)}`,
+					},
+				},
+			);
+			expect(startupRes.sandboxDenied).toBe(true);
+			expect(startupRes.sandboxDenialReason).toBe("startup");
+			expect(startupRes.exitCode).not.toBe(0);
+
+			// 2. Denial storm (>1,500 denied writes) must not overflow log buffers
+			let stormErr: unknown;
+			try {
+				await bash.execute("storm", {
+					command: `i=0; while [ $i -lt 1500 ]; do : > '${join(outsideDir, "storm.txt")}' 2>/dev/null; i=$((i+1)); done; exit 1`,
+				});
+			} catch (error) {
+				stormErr = error;
+			}
+			expect(stormErr).toBeInstanceOf(BashExecutionError);
+			expect((stormErr as BashExecutionError).details?.sandboxDenied).toBe(true);
+			expect((stormErr as BashExecutionError).details?.sandboxDenialReason).toBe("policy");
+
+			// 3. Rapid sequential denied + ordinary exit checks must never race
+			for (let i = 0; i < 5; i++) {
+				let dErr: unknown;
+				try {
+					await bash.execute(`seq-deny-${i}`, {
+						command: `echo x > '${join(outsideDir, `seq-${i}.txt`)}'`,
+					});
+				} catch (error) {
+					dErr = error;
+				}
+				expect((dErr as BashExecutionError).details?.sandboxDenied).toBe(true);
+				expect((dErr as BashExecutionError).details?.sandboxDenialReason).toBe("policy");
+
+				let oErr: unknown;
+				try {
+					await bash.execute(`seq-ok-${i}`, { command: "exit 1" });
+				} catch (error) {
+					oErr = error;
+				}
+				expect((oErr as BashExecutionError).details?.sandboxDenied).toBe(false);
+			}
+		},
+		30_000,
 	);
 });

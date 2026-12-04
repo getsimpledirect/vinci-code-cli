@@ -39,13 +39,10 @@ import {
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
-import { promisify } from "node:util";
 import { waitForChildProcess } from "../utils/child-process.ts";
 import { normalizePath, resolvePath } from "../utils/paths.ts";
 import { getShellConfig, killProcessTree } from "../utils/shell.ts";
 import { getSandboxRecoveryGuidance } from "./sandbox-guidance.ts";
-
-const execFileAsync = promisify(execFile);
 
 export type VinciSandboxDenialReason = "policy" | "startup";
 
@@ -646,56 +643,163 @@ export function vinciSandboxPlan(
 	);
 }
 
+export interface VinciSeatbeltMonitor {
+	waitReady(): Promise<boolean>;
+	finish(inspectOnMiss: boolean): Promise<{ sandboxDenied?: boolean; sandboxDenialReason?: VinciSandboxDenialReason }>;
+	stop(): void;
+}
+
 /**
- * Query macOS unified logs for a kernel `Sandbox` denial matching the per-invocation `denialMarker`.
- * Returns `sandboxDenied: true` (`"policy"`) only when the kernel emitted that marker, `false` when the
- * query completed with 0 matching kernel events, and `{}` when log inspection is unavailable.
+ * Live per-invocation macOS Seatbelt denial monitor backed by `/usr/bin/log stream` and a causal
+ * `/bin/test` fence rule. Avoids `log show`'s async `logd` flush race and buffer caps by watching
+ * kernel `Sandbox` events live, stopping immediately on the first match, and only returning
+ * `sandboxDenied: false` if the post-exit fence event itself arrives on the stream.
  */
-export async function vinciInspectSeatbeltDenial(
-	denialMarker: string,
-	startedAtMs: number,
-): Promise<{ sandboxDenied?: boolean; sandboxDenialReason?: VinciSandboxDenialReason }> {
-	if (process.platform !== "darwin" || !/^vinci-deny-[a-f0-9]{32}$/.test(denialMarker)) {
-		return {};
+export function vinciStartSeatbeltMonitor(denialMarker: string): VinciSeatbeltMonitor | undefined {
+	if (process.platform !== "darwin" || !/^vinci-deny-[a-f0-9]{32}$/.test(denialMarker) || !existsSync(SEATBELT)) {
+		return undefined;
 	}
-	const secs = Math.max(5, Math.ceil((Date.now() - startedAtMs) / 1000) + 5);
-	try {
-		const { stdout } = await execFileAsync(
-			"/usr/bin/log",
-			[
-				"show",
-				"--last",
-				`${secs}s`,
-				"--style",
-				"ndjson",
-				"--predicate",
-				`processID == 0 AND sender == "Sandbox" AND eventMessage CONTAINS "${denialMarker}"`,
-			],
-			{ timeout: 5000, maxBuffer: 1_048_576 },
-		);
-		let finished = false;
-		for (const line of stdout.split("\n")) {
-			const trimmed = line.trim();
-			if (!trimmed) continue;
-			let parsed: { processID?: unknown; eventMessage?: unknown; finished?: unknown };
+	const fenceMarker = `vinci-fence-${randomBytes(16).toString("hex")}`;
+	const proc = spawn(
+		"/usr/bin/log",
+		[
+			"stream",
+			"--style",
+			"ndjson",
+			"--predicate",
+			`processID == 0 AND sender == "Sandbox" AND (eventMessage CONTAINS "${denialMarker}" OR eventMessage CONTAINS "${fenceMarker}")`,
+		],
+		{ stdio: ["ignore", "pipe", "pipe"], env: { PATH: "/usr/bin:/bin" } },
+	);
+
+	let buffer = "";
+	let ready = false;
+	let matched = false;
+	let fenced = false;
+	let closed = false;
+	let resolveReady!: (ok: boolean) => void;
+	let resolveFence!: (ok: boolean) => void;
+	const readyPromise = new Promise<boolean>((resolvePromise) => {
+		resolveReady = resolvePromise;
+	});
+	const fencePromise = new Promise<boolean>((resolvePromise) => {
+		resolveFence = resolvePromise;
+	});
+
+	const stop = () => {
+		if (closed) return;
+		closed = true;
+		try {
+			proc.kill("SIGKILL");
+		} catch {}
+		proc.stdout?.destroy();
+		proc.stderr?.destroy();
+	};
+
+	const onClose = () => {
+		closed = true;
+		resolveReady(false);
+		resolveFence(false);
+	};
+	proc.on("exit", onClose);
+	proc.on("error", onClose);
+
+	proc.stdout?.on("data", (chunk: Buffer) => {
+		buffer += chunk.toString("utf8");
+		let newlineIndex = buffer.indexOf("\n");
+		while (newlineIndex !== -1) {
+			const line = buffer.slice(0, newlineIndex).trim();
+			buffer = buffer.slice(newlineIndex + 1);
+			newlineIndex = buffer.indexOf("\n");
+			if (!line) continue;
+			if (!ready && (line.startsWith("Filtering the log data") || line.startsWith("{"))) {
+				ready = true;
+				resolveReady(true);
+				if (!line.startsWith("{")) continue;
+			}
+			if (!line.startsWith("{")) continue;
+			let parsed: { processID?: unknown; eventMessage?: unknown; senderImagePath?: unknown };
 			try {
-				parsed = JSON.parse(trimmed);
+				parsed = JSON.parse(line);
 			} catch {
 				continue;
 			}
 			if (
-				parsed.processID === 0 &&
-				typeof parsed.eventMessage === "string" &&
-				parsed.eventMessage.includes(denialMarker)
+				parsed.processID !== 0 ||
+				typeof parsed.eventMessage !== "string" ||
+				typeof parsed.senderImagePath !== "string" ||
+				!parsed.senderImagePath.endsWith("/Sandbox")
 			) {
+				continue;
+			}
+			if (parsed.eventMessage.includes(denialMarker)) {
+				matched = true;
+				stop();
+				resolveFence(true);
+				return;
+			}
+			if (parsed.eventMessage.includes(fenceMarker)) {
+				fenced = true;
+				stop();
+				resolveFence(true);
+				return;
+			}
+		}
+	});
+
+	const waitWithTimeout = (promise: Promise<boolean>, timeoutMs: number): Promise<boolean> =>
+		new Promise((resolveWait) => {
+			let settled = false;
+			const timer = setTimeout(() => {
+				if (settled) return;
+				settled = true;
+				resolveWait(false);
+			}, timeoutMs);
+			promise.then(
+				(value) => {
+					if (settled) return;
+					settled = true;
+					clearTimeout(timer);
+					resolveWait(value);
+				},
+				() => {
+					if (settled) return;
+					settled = true;
+					clearTimeout(timer);
+					resolveWait(false);
+				},
+			);
+		});
+
+	return {
+		waitReady: () => waitWithTimeout(readyPromise, 1000),
+		finish: async (inspectOnMiss: boolean) => {
+			if (matched) {
+				stop();
 				return { sandboxDenied: true, sandboxDenialReason: "policy" };
 			}
-			if (parsed.finished === 1) finished = true;
-		}
-		return finished ? { sandboxDenied: false } : {};
-	} catch {
-		return {};
-	}
+			if (!inspectOnMiss || !ready || closed) {
+				stop();
+				return {};
+			}
+			const fenceProfile = `(version 1) (allow default) (deny file-read-metadata (literal "/dev/null") (with message "${fenceMarker}"))`;
+			const fenceChild = execFile(
+				SEATBELT,
+				["-p", fenceProfile, "/bin/test", "-e", "/dev/null"],
+				{ timeout: 1000, env: { PATH: "/usr/bin:/bin" } },
+				() => {},
+			);
+			await waitWithTimeout(fencePromise, 1000);
+			try {
+				fenceChild.kill("SIGKILL");
+			} catch {}
+			stop();
+			if (matched) return { sandboxDenied: true, sandboxDenialReason: "policy" };
+			if (fenced) return { sandboxDenied: false };
+			return {};
+		},
+		stop,
+	};
 }
 
 /**

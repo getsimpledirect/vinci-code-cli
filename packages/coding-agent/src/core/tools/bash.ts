@@ -21,10 +21,10 @@ import { vinciMaskEnabled, vinciMaskSecrets } from "../vinci-mask-secrets.ts";
 import {
 	type VinciSandboxDenialReason,
 	type VinciSandboxInvocation,
-	vinciInspectSeatbeltDenial,
 	vinciSandboxChildEnv,
 	vinciSandboxEnabled,
 	vinciSandboxPlan,
+	vinciStartSeatbeltMonitor,
 } from "../vinci-sandbox.ts";
 import { OutputAccumulator } from "./output-accumulator.ts";
 import { getTextOutput, invalidArgText, str } from "./render-utils.ts";
@@ -134,53 +134,64 @@ export function createLocalBashOperations(options?: { shellPath?: string }): Bas
 				throw new Error(`Working directory does not exist: ${cwd}\nCannot execute bash commands.`);
 			}
 
-			const startedAt = Date.now();
+			const seatbeltMonitor =
+				sandbox?.backend === "seatbelt" && sandbox.denialMarker
+					? vinciStartSeatbeltMonitor(sandbox.denialMarker)
+					: undefined;
 			const trackStartupPipe = Boolean(sandbox?.startupToken);
 			const commandFromStdin = shellConfig.commandTransport === "stdin";
-			const stdio: Array<"pipe" | "ignore"> = [commandFromStdin ? "pipe" : "ignore", "pipe", "pipe"];
-			if (trackStartupPipe) stdio.push("pipe");
-			const child = spawn(shellConfig.shell, commandFromStdin ? shellArgs : [...shellArgs, command], {
-				cwd,
-				detached: process.platform !== "win32",
-				env: vinciSandboxChildEnv(env ?? getShellEnv(), env === undefined),
-				stdio,
-				windowsHide: true,
-			});
-			const startupPipe = trackStartupPipe
-				? (child.stdio[3] as (NodeJS.ReadableStream & { destroy?: () => void }) | null)
-				: null;
-			let startupOutput = "";
-			let startupPipeEnded = startupPipe === null;
+			let child: ReturnType<typeof spawn> | undefined;
+			let startupPipe: (NodeJS.ReadableStream & { destroy?: () => void }) | null = null;
 			const onStartupData = (chunk: Buffer) => {
 				if (startupOutput.length < 128)
 					startupOutput += chunk.toString("utf8").slice(0, 128 - startupOutput.length);
 			};
+			let startupOutput = "";
+			let startupPipeEnded = !trackStartupPipe;
 			const onStartupEnd = () => {
 				startupPipeEnded = true;
 			};
-			if (startupPipe) {
-				startupPipe.on("data", onStartupData);
-				startupPipe.on("end", onStartupEnd);
-				startupPipe.on("close", onStartupEnd);
-				startupPipe.on("error", onStartupEnd);
-			}
-			if (commandFromStdin) {
-				child.stdin?.on("error", () => {});
-				child.stdin?.end(command);
-			}
-			if (child.pid) trackDetachedChildPid(child.pid);
 			let timedOut = false;
 			let timeoutHandle: NodeJS.Timeout | undefined;
 			const onAbort = () => {
-				if (child.pid) killProcessTree(child.pid);
+				if (child?.pid) killProcessTree(child.pid);
 			};
 
 			try {
+				await seatbeltMonitor?.waitReady();
+				if (signal?.aborted) {
+					throw new Error("aborted");
+				}
+				const stdio: Array<"pipe" | "ignore"> = [commandFromStdin ? "pipe" : "ignore", "pipe", "pipe"];
+				if (trackStartupPipe) stdio.push("pipe");
+				child = spawn(shellConfig.shell, commandFromStdin ? shellArgs : [...shellArgs, command], {
+					cwd,
+					detached: process.platform !== "win32",
+					env: vinciSandboxChildEnv(env ?? getShellEnv(), env === undefined),
+					stdio,
+					windowsHide: true,
+				});
+				startupPipe = trackStartupPipe
+					? (child.stdio[3] as (NodeJS.ReadableStream & { destroy?: () => void }) | null)
+					: null;
+				startupPipeEnded = startupPipe === null;
+				if (startupPipe) {
+					startupPipe.on("data", onStartupData);
+					startupPipe.on("end", onStartupEnd);
+					startupPipe.on("close", onStartupEnd);
+					startupPipe.on("error", onStartupEnd);
+				}
+				if (commandFromStdin) {
+					child.stdin?.on("error", () => {});
+					child.stdin?.end(command);
+				}
+				if (child.pid) trackDetachedChildPid(child.pid);
+
 				// Set timeout if provided.
 				if (timeoutMs !== undefined) {
 					timeoutHandle = setTimeout(() => {
 						timedOut = true;
-						if (child.pid) killProcessTree(child.pid);
+						if (child?.pid) killProcessTree(child.pid);
 					}, timeoutMs);
 				}
 				// Stream stdout and stderr.
@@ -201,9 +212,9 @@ export function createLocalBashOperations(options?: { shellPath?: string }): Bas
 							clearTimeout(settleTimer);
 							resolvePipe();
 						};
-						startupPipe.once("end", finish);
-						startupPipe.once("close", finish);
-						startupPipe.once("error", finish);
+						startupPipe?.once("end", finish);
+						startupPipe?.once("close", finish);
+						startupPipe?.once("error", finish);
 					});
 				}
 				if (signal?.aborted) {
@@ -214,14 +225,17 @@ export function createLocalBashOperations(options?: { shellPath?: string }): Bas
 				}
 				if (exitCode !== 0 && exitCode !== null) {
 					if (sandbox?.startupToken && startupOutput.trim() !== sandbox.startupToken) {
+						seatbeltMonitor?.stop();
 						return { exitCode, sandboxDenied: true, sandboxDenialReason: "startup" };
 					}
-					if (sandbox?.backend === "seatbelt" && sandbox.denialMarker) {
-						return { exitCode, ...(await vinciInspectSeatbeltDenial(sandbox.denialMarker, startedAt)) };
+					if (seatbeltMonitor) {
+						return { exitCode, ...(await seatbeltMonitor.finish(true)) };
 					}
 				}
+				seatbeltMonitor?.stop();
 				return { exitCode };
 			} finally {
+				seatbeltMonitor?.stop();
 				if (startupPipe) {
 					startupPipe.removeListener("data", onStartupData);
 					startupPipe.removeListener("end", onStartupEnd);
@@ -229,7 +243,7 @@ export function createLocalBashOperations(options?: { shellPath?: string }): Bas
 					startupPipe.removeListener("error", onStartupEnd);
 					startupPipe.destroy?.();
 				}
-				if (child.pid) untrackDetachedChildPid(child.pid);
+				if (child?.pid) untrackDetachedChildPid(child.pid);
 				if (timeoutHandle) clearTimeout(timeoutHandle);
 				if (signal) signal.removeEventListener("abort", onAbort);
 			}

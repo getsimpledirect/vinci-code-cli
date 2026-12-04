@@ -47,19 +47,20 @@ only patch core when there's no hook.)
 | `coding-agent/src/core/extensions/runner.ts` | Default the extension overlay-focus query to false outside interactive UI; `emitEmergencyHeldRetryFlushSync()` runs opt-in `agent_end_emergency_flush` handlers synchronously with `hasUI: false` and a bounded deadline (#179) | — |
 | `coding-agent/src/core/extensions/types.ts` | Expose an optional overlay-focus query to extensions; optional `AgentEndEvent.retryCancelled` (#166, #183); `newRequest` send option and `AgentStartEvent.newRequest` (#170); `AgentEndEmergencyFlushEvent` (`agent_end_emergency_flush`) for dead-terminal retry flush (#179); optional `AgentEndEvent.sourceLeafId` / `sourceBranchRevision` and `AppendEntryOptions` (`parentId`, `keepLeaf`, #192) | — |
 | `coding-agent/src/core/vinci-grader.ts` | Shared grader core (verification system): untracked-aware diff, skeptical prompt, verdict parse, completion-claim detector — one check for core + `vinci-review`/`vinci-todo` | 8 |
-| `coding-agent/src/core/vinci-sandbox.ts` | Refuse renaming the ancestor directories the user could replace, of each link on a protected startup file's chain (macOS seatbelt; denied after explicit file grants) | — |
+| `coding-agent/src/core/vinci-sandbox.ts` | Refuse renaming the ancestor directories the user could replace, of each link on a protected startup file's chain (macOS seatbelt; denied after explicit file grants); plan FD-3 startup token and live Seatbelt kernel denial monitor for structured `sandboxDenied` signals (#149) | — |
 | `coding-agent/src/core/auth-guidance.ts` | Warm managed sign-in copy; selected-provider credential guidance through `/other` | 4,9 |
 | `coding-agent/src/core/slash-commands.ts` | Register the Vinci-only `/other` command for autocomplete | 4 |
 | `coding-agent/src/core/keybindings.ts` | Free `shift+tab` for the Auto/Plan cycle | 11 |
 | `coding-agent/src/core/sdk.ts` | One-line call into `vinci-degroove.ts` — collapse identical failed-call loops in the model's context view | 19 |
 | `coding-agent/src/core/system-prompt.ts` | Drop the blanket "Be concise" guideline — the Vinci pack owns the voice (narration) | 16 |
 | `coding-agent/src/core/tools/bash.ts` | Mask secrets in on-screen command output (`cat .env`); emit structured `sandboxDenied`/`sandboxDenialReason` details from OS sandbox signals on non-zero exit (#149) | 13 |
+| `coding-agent/src/core/tools/index.ts` | Export `BashExecutionError` for structured bash error details (#149) | — |
 | `coding-agent/src/core/tools/edit.ts` | No edit-panel background; keep atomic multi-edits source-local | 17,24 |
 | `coding-agent/src/core/tools/edit-diff.ts` | On failed atomic edits, report per-entry matches and bounded current-file evidence | 24 |
 | `coding-agent/src/core/tools/write.ts` | Mask secret-looking values in a write preview | 13 |
 | `coding-agent/src/core/tools/vinci-result-budget.ts` | Tighter per-result truncation budget for a 9B (env-tunable) | 21 |
 | `coding-agent/src/core/tools/read.ts`, `grep.ts`, `find.ts` | Apply the Vinci result budget; steer `read` to grep over offset-paging | 21 |
-| `coding-agent/src/index.ts` | Export `vinciMaskEnabled`/`vinciMaskSecrets` for the render extension; export `copyToClipboardWithRoute` for the vinci-copy picker's route-aware status | 13 |
+| `coding-agent/src/index.ts` | Export `vinciMaskEnabled`/`vinciMaskSecrets` for the render extension; export `copyToClipboardWithRoute` for the vinci-copy picker's route-aware status; export `BashExecutionError`, `vinciSandboxPlan`, `VinciSandboxDenialReason`, and `VinciSandboxInvocation` (#149) | 13 |
 | `coding-agent/src/main.ts` | Auto-resume the recent session on interactive relaunch (TTY-gated; opens the validated session); gate the fullscreen startup clipboard environment override | 6,14 |
 | `coding-agent/src/modes/interactive/components/assistant-message.ts` | Friendly errors + display-mask prose/thinking | 12,13 |
 | `coding-agent/src/modes/interactive/components/diff.ts` | Mask secrets in edit diffs on screen; GitHub-style row tints on added/removed lines | 13,18 |
@@ -122,6 +123,10 @@ against the table: `git grep -l '\[vinci\]' -- 'packages/*/src/**' | grep -v /vi
   project-trust and Yes/No confirm selectors open highlighted on their non-saving / `"No"` option
   unconditionally so a single or typed-ahead `Enter` never saves trust or confirms a consequential action
   (#208). `ExtensionSelectorComponent` retains `initialIndex = 0` by default for callers that omit it.
+- **Structured tool error details** (`packages/agent/src/agent-loop.ts:832-846`):
+  `executePreparedToolCall` forwards plain-object `error.details` from thrown tool errors (such as
+  `BashExecutionError`) into `createErrorToolResult` regardless of `VINCI_CODE`, while ignoring arrays
+  and primitives so callers receive `{}` when no details object was attached (#149).
 
 ## 1. `/login` goes straight to Vinci (no provider picker)
 

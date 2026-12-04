@@ -829,6 +829,9 @@ async function executePreparedToolCall(
 	} catch (error) {
 		acceptingUpdates = false;
 		await Promise.all(updateEvents);
+		// [vinci] Forward plain-object error.details (e.g. BashExecutionError's sandboxDenied signal)
+		// through tool_execution_end and persisted toolResult messages so downstream status logic sees
+		// structured failure metadata without parsing output text (#149).
 		const rawDetails =
 			error && typeof error === "object" && "details" in error
 				? (error as { details?: unknown }).details
