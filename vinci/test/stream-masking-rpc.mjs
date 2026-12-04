@@ -4067,3 +4067,235 @@ test("rpc #224: interrupted non-built-in tool call over-masks cut partial argume
 		assert.ok(serial.includes(PLACEHOLDER), "vinciMaskViewEvent must mask assistantMessageEvent.toolCall");
 	});
 }
+
+function stripCallIds(events) {
+	return events.map((event) => {
+		const copy = structuredClone(event);
+		for (const msg of [copy.message, copy.assistantMessageEvent?.partial, copy.assistantMessageEvent?.message]) {
+			if (Array.isArray(msg?.content)) {
+				for (const block of msg.content) {
+					if (block?.type === "toolCall") delete block.id;
+				}
+			}
+		}
+		if (copy.assistantMessageEvent?.toolCall) delete copy.assistantMessageEvent.toolCall.id;
+		return copy;
+	});
+}
+
+test("rpc #219: interrupted id-less call without partial text stays over-masked across copied finals and transcripts", async () => {
+	const cutPrefix = `${"gh"}p_cutPrefix219RpcIdLess`;
+	const raw = JSON.stringify({ path: "notes/cut.txt", content: cutPrefix });
+	const built = toolCallEvents("write", fragmentsOf(raw.slice(0, raw.length - 2), 7), {
+		ending: "message_end",
+		stopReason: "stop",
+		partialOnEnd: false,
+	});
+	const events = stripCallIds(built.events);
+	const rawFinal = events.find((e) => e.type === "message_end").message;
+	const cloneMsg = () => JSON.parse(JSON.stringify(rawFinal));
+	const entries = [{ type: "message", id: "e-219-idless", parentId: null, timestamp: "2026-01-01T00:00:00.000Z", message: cloneMsg() }];
+	const tree = [{ entry: { ...entries[0], message: cloneMsg() }, children: [] }];
+	let gotMessages;
+	let gotEntries;
+	let gotTree;
+
+	const out = await runRpc(
+		[
+			...events,
+			{ type: "turn_end", message: cloneMsg(), toolResults: [] },
+			{ type: "agent_end", messages: [cloneMsg()] },
+		],
+		{
+			state: {
+				messages: [cloneMsg()],
+				sessionManager: { getEntries: () => entries, getTree: () => tree, getLeafId: () => "e-219-idless" },
+			},
+			during: async ({ send }) => {
+				gotMessages = (await send({ type: "get_messages" })).response.data.messages;
+				gotEntries = (await send({ type: "get_entries" })).response.data.entries;
+				gotTree = (await send({ type: "get_tree" })).response.data.tree;
+			},
+		},
+	);
+	assert.equal(out.exitCode, 0);
+	assert.ok(!out.stdout.includes(cutPrefix), "cut prefix must not leak on RPC stdout");
+	for (const type of ["message_end", "turn_end"]) {
+		assert.equal(out.events.find((e) => e.type === type)?.message?.content?.[0]?.arguments?.content, PLACEHOLDER, `${type}: over-masks cut id-less copy`);
+	}
+	assert.equal(out.events.find((e) => e.type === "agent_end")?.messages?.[0]?.content?.[0]?.arguments?.content, PLACEHOLDER, "agent_end: over-masks cut id-less copy");
+	assert.equal(gotMessages?.[0]?.content?.[0]?.arguments?.content, PLACEHOLDER, "get_messages: over-masks cut id-less copy");
+	assert.equal(gotEntries?.[0]?.message?.content?.[0]?.arguments?.content, PLACEHOLDER, "get_entries: over-masks cut id-less copy");
+	assert.equal(gotTree?.[0]?.entry?.message?.content?.[0]?.arguments?.content, PLACEHOLDER, "get_tree: over-masks cut id-less copy");
+});
+
+test("rpc #219: call id reuse keeps interrupted and completed calls distinct across copied finals and transcripts", async () => {
+	const cutPrefix = `${"gh"}p_cutPrefix219RpcReuse`;
+	const cutRaw = JSON.stringify({ path: "notes/cut-reuse.txt", content: cutPrefix });
+	const cutRun = toolCallEvents("write", fragmentsOf(cutRaw.slice(0, cutRaw.length - 2), 7), {
+		id: "call-reuse",
+		ending: "message_end",
+		stopReason: "stop",
+		partialOnEnd: false,
+	});
+	const okArgs = { path: "notes/ok-reuse.txt", content: "completed-body-no-newline" };
+	const okRun = toolCallEvents("write", fragmentsOf(JSON.stringify(okArgs), 7), {
+		id: "call-reuse",
+		ending: "end",
+		stopReason: "toolUse",
+	});
+	cutRun.final.timestamp = 1;
+	okRun.final.timestamp = 2;
+	for (const ev of cutRun.events) {
+		if (ev.message) ev.message.timestamp = 1;
+		if (ev.assistantMessageEvent?.partial) ev.assistantMessageEvent.partial.timestamp = 1;
+	}
+	for (const ev of okRun.events) {
+		if (ev.message) ev.message.timestamp = 2;
+		if (ev.assistantMessageEvent?.partial) ev.assistantMessageEvent.partial.timestamp = 2;
+	}
+
+	const clonePair = () => [JSON.parse(JSON.stringify(cutRun.final)), JSON.parse(JSON.stringify(okRun.final))];
+	const entries1 = clonePair().map((message, i) => ({ type: "message", id: `e1-${i}`, parentId: i === 0 ? null : "e1-0", timestamp: "2026-01-01T00:00:00.000Z", message }));
+	const tree1 = clonePair().map((message, i) => ({ entry: { ...entries1[i], message }, children: [] }));
+	let msgs1;
+	let gotEntries1;
+	let gotTree1;
+
+	const out1 = await runRpc(
+		[
+			...cutRun.events,
+			...okRun.events,
+			{ type: "turn_end", message: JSON.parse(JSON.stringify(cutRun.final)), toolResults: [] },
+			{ type: "agent_end", messages: clonePair() },
+		],
+		{
+			state: {
+				messages: clonePair(),
+				sessionManager: { getEntries: () => entries1, getTree: () => tree1, getLeafId: () => "e1-1" },
+			},
+			during: async ({ send }) => {
+				msgs1 = (await send({ type: "get_messages" })).response.data.messages;
+				gotEntries1 = (await send({ type: "get_entries" })).response.data.entries;
+				gotTree1 = (await send({ type: "get_tree" })).response.data.tree;
+			},
+		},
+	);
+	assert.equal(out1.exitCode, 0);
+	assert.ok(!out1.stdout.includes(cutPrefix));
+	assert.equal(out1.events.find((e) => e.type === "turn_end")?.message?.content?.[0]?.arguments?.content, PLACEHOLDER);
+	const agentEnd1 = out1.events.find((e) => e.type === "agent_end");
+	assert.equal(agentEnd1?.messages?.[0]?.content?.[0]?.arguments?.content, PLACEHOLDER);
+	assert.deepEqual(agentEnd1?.messages?.[1]?.content?.[0]?.arguments, vinciMaskJson(okArgs));
+	assert.equal(msgs1?.[0]?.content?.[0]?.arguments?.content, PLACEHOLDER);
+	assert.deepEqual(msgs1?.[1]?.content?.[0]?.arguments, vinciMaskJson(okArgs));
+	assert.equal(gotEntries1?.[0]?.message?.content?.[0]?.arguments?.content, PLACEHOLDER);
+	assert.deepEqual(gotEntries1?.[1]?.message?.content?.[0]?.arguments, vinciMaskJson(okArgs));
+	assert.equal(gotTree1?.[0]?.entry?.message?.content?.[0]?.arguments?.content, PLACEHOLDER);
+	assert.deepEqual(gotTree1?.[1]?.entry?.message?.content?.[0]?.arguments, vinciMaskJson(okArgs));
+
+	// Reverse order: completed call first, then interrupted call reusing the same id.
+	const revOkRun = toolCallEvents("write", fragmentsOf(JSON.stringify(okArgs), 7), {
+		id: "call-reuse-rev",
+		ending: "end",
+		stopReason: "toolUse",
+	});
+	const revCutRun = toolCallEvents("write", fragmentsOf(cutRaw.slice(0, cutRaw.length - 2), 7), {
+		id: "call-reuse-rev",
+		ending: "message_end",
+		stopReason: "stop",
+		partialOnEnd: false,
+	});
+	revOkRun.final.timestamp = 1;
+	revCutRun.final.timestamp = 2;
+	for (const ev of revOkRun.events) {
+		if (ev.message) ev.message.timestamp = 1;
+		if (ev.assistantMessageEvent?.partial) ev.assistantMessageEvent.partial.timestamp = 1;
+	}
+	for (const ev of revCutRun.events) {
+		if (ev.message) ev.message.timestamp = 2;
+		if (ev.assistantMessageEvent?.partial) ev.assistantMessageEvent.partial.timestamp = 2;
+	}
+
+	const cloneRev = () => [JSON.parse(JSON.stringify(revOkRun.final)), JSON.parse(JSON.stringify(revCutRun.final))];
+	const entries2 = cloneRev().map((message, i) => ({ type: "message", id: `e2-${i}`, parentId: i === 0 ? null : "e2-0", timestamp: "2026-01-01T00:00:00.000Z", message }));
+	const tree2 = cloneRev().map((message, i) => ({ entry: { ...entries2[i], message }, children: [] }));
+	let msgs2;
+	let gotEntries2;
+	let gotTree2;
+
+	const out2 = await runRpc(
+		[
+			...revOkRun.events,
+			...revCutRun.events,
+			{ type: "agent_end", messages: cloneRev() },
+		],
+		{
+			state: {
+				messages: cloneRev(),
+				sessionManager: { getEntries: () => entries2, getTree: () => tree2, getLeafId: () => "e2-1" },
+			},
+			during: async ({ send }) => {
+				msgs2 = (await send({ type: "get_messages" })).response.data.messages;
+				gotEntries2 = (await send({ type: "get_entries" })).response.data.entries;
+				gotTree2 = (await send({ type: "get_tree" })).response.data.tree;
+			},
+		},
+	);
+	assert.equal(out2.exitCode, 0);
+	const agentEnd2 = out2.events.find((e) => e.type === "agent_end");
+	assert.deepEqual(agentEnd2?.messages?.[0]?.content?.[0]?.arguments, vinciMaskJson(okArgs));
+	assert.equal(agentEnd2?.messages?.[1]?.content?.[0]?.arguments?.content, PLACEHOLDER);
+	assert.deepEqual(msgs2?.[0]?.content?.[0]?.arguments, vinciMaskJson(okArgs));
+	assert.equal(msgs2?.[1]?.content?.[0]?.arguments?.content, PLACEHOLDER);
+	assert.deepEqual(gotEntries2?.[0]?.message?.content?.[0]?.arguments, vinciMaskJson(okArgs));
+	assert.equal(gotEntries2?.[1]?.message?.content?.[0]?.arguments?.content, PLACEHOLDER);
+	assert.deepEqual(gotTree2?.[0]?.entry?.message?.content?.[0]?.arguments, vinciMaskJson(okArgs));
+	assert.equal(gotTree2?.[1]?.entry?.message?.content?.[0]?.arguments?.content, PLACEHOLDER);
+});
+
+test("rpc #219: blockIndexOf resolves toolcall_end by id when contentIndex names no block", async () => {
+	const token = inlineToken();
+	const args0 = { path: "notes/first.txt", content: `notes:\n${token}\nok.` };
+	const args1 = { command: "echo second" };
+	const json0 = JSON.stringify(args0);
+	const call0Start = { type: "toolCall", id: "call-first", name: "write", arguments: {}, partialJson: "" };
+	const call0Mid = { type: "toolCall", id: "call-first", name: "write", arguments: args0, partialJson: json0 };
+	const call0Done = { type: "toolCall", id: "call-first", name: "write", arguments: args0 };
+	const call1Start = { type: "toolCall", id: "call-second", name: "bash", arguments: {}, partialJson: "" };
+	const call1Done = { type: "toolCall", id: "call-second", name: "bash", arguments: args1 };
+
+	const msgStart = assistant([call0Start, call1Start], "toolUse");
+	const msgMid0 = assistant([call0Mid, call1Start], "toolUse");
+	const msgEnd0 = assistant([call0Done, call1Start], "toolUse");
+	const msgDone = assistant([call0Done, call1Done], "toolUse");
+	const cloneDone = () => JSON.parse(JSON.stringify(msgDone));
+	let msgs;
+
+	const out = await runRpc(
+		[
+			{ type: "message_start", message: assistant([]) },
+			{ type: "message_update", message: msgStart, assistantMessageEvent: { type: "toolcall_start", contentIndex: 0, partial: msgStart } },
+			{ type: "message_update", message: msgMid0, assistantMessageEvent: { type: "toolcall_delta", contentIndex: 0, delta: json0, partial: msgMid0 } },
+			{ type: "message_update", message: msgEnd0, assistantMessageEvent: { type: "toolcall_end", contentIndex: 99, toolCall: call0Done, partial: msgEnd0 } },
+			{ type: "message_update", message: msgDone, assistantMessageEvent: { type: "toolcall_start", contentIndex: 1, partial: msgDone } },
+			{ type: "message_update", message: msgDone, assistantMessageEvent: { type: "toolcall_delta", contentIndex: 1, delta: JSON.stringify(args1), partial: msgDone } },
+			{ type: "message_update", message: msgDone, assistantMessageEvent: { type: "toolcall_end", contentIndex: 1, toolCall: call1Done, partial: msgDone } },
+			{ type: "message_end", message: msgDone },
+			{ type: "agent_end", messages: [cloneDone()] },
+		],
+		{
+			state: { messages: [cloneDone()] },
+			during: async ({ send }) => {
+				msgs = (await send({ type: "get_messages" })).response.data.messages;
+			},
+		},
+	);
+	assert.equal(out.exitCode, 0);
+	assertNoRawSecret(out.stdout, token, "rpc #219 fallback id lookup");
+	const firstDelta = out.events.find((e) => e.assistantMessageEvent?.type === "toolcall_delta" && e.assistantMessageEvent.delta)?.assistantMessageEvent?.delta;
+	assert.equal(firstDelta, JSON.stringify(vinciMaskJson(args0)), "call 0 releases masked JSON via id lookup instead of fallback");
+	assert.deepEqual(out.events.find((e) => e.type === "message_end")?.message?.content?.[0]?.arguments, vinciMaskJson(args0));
+	assert.deepEqual(out.events.find((e) => e.type === "agent_end")?.messages?.[0]?.content?.[0]?.arguments, vinciMaskJson(args0));
+	assert.deepEqual(msgs?.[0]?.content?.[0]?.arguments, vinciMaskJson(args0));
+});

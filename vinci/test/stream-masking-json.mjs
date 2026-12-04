@@ -3249,3 +3249,158 @@ test("json #224: interrupted non-built-in tool call over-masks cut partial argum
 		});
 	}
 }
+
+function stripCallIds(events) {
+	return events.map((event) => {
+		const copy = structuredClone(event);
+		for (const msg of [copy.message, copy.assistantMessageEvent?.partial, copy.assistantMessageEvent?.message]) {
+			if (Array.isArray(msg?.content)) {
+				for (const block of msg.content) {
+					if (block?.type === "toolCall") delete block.id;
+				}
+			}
+		}
+		if (copy.assistantMessageEvent?.toolCall) delete copy.assistantMessageEvent.toolCall.id;
+		return copy;
+	});
+}
+
+test("json #219: interrupted id-less call without partial text stays over-masked across copied final events", async () => {
+	const cutPrefix = `${"gh"}p_cutPrefix219IdLess`;
+	const raw = JSON.stringify({ path: "notes/cut.txt", content: cutPrefix });
+	const built = toolCallEvents("write", fragmentsOf(raw.slice(0, raw.length - 2), 7), {
+		ending: "message_end",
+		stopReason: "stop",
+		partialOnEnd: false,
+	});
+	const events = stripCallIds(built.events);
+	const copiedFinal = JSON.parse(JSON.stringify(events.find((e) => e.type === "message_end").message));
+	assert.equal(copiedFinal.content[0].id, undefined);
+	assert.equal(copiedFinal.content[0].partialJson, undefined);
+	assert.equal(copiedFinal.stopReason, "stop");
+
+	const out = await runJson([
+		...events,
+		{ type: "turn_end", message: JSON.parse(JSON.stringify(copiedFinal)), toolResults: [] },
+		{ type: "agent_end", messages: [JSON.parse(JSON.stringify(copiedFinal))] },
+	]);
+	assert.equal(out.exitCode, 0);
+	assert.ok(!out.stdout.includes(cutPrefix), "cut prefix must not leak in copied finals");
+	for (const type of ["message_end", "turn_end"]) {
+		const ev = out.events.find((e) => e.type === type);
+		assert.equal(ev?.message?.content?.[0]?.arguments?.content, PLACEHOLDER, `${type}: over-masks cut id-less copy`);
+	}
+	const agentEnd = out.events.find((e) => e.type === "agent_end");
+	assert.equal(agentEnd?.messages?.[0]?.content?.[0]?.arguments?.content, PLACEHOLDER, "agent_end: over-masks cut id-less copy");
+});
+
+test("json #219: call id reuse keeps interrupted and completed calls distinct across copied finals", async () => {
+	const cutPrefix = `${"gh"}p_cutPrefix219Reuse`;
+	const cutRaw = JSON.stringify({ path: "notes/cut-reuse.txt", content: cutPrefix });
+	const cutRun = toolCallEvents("write", fragmentsOf(cutRaw.slice(0, cutRaw.length - 2), 7), {
+		id: "call-reuse",
+		ending: "message_end",
+		stopReason: "stop",
+		partialOnEnd: false,
+	});
+	const okArgs = { path: "notes/ok-reuse.txt", content: "completed-body-no-newline" };
+	const okRun = toolCallEvents("write", fragmentsOf(JSON.stringify(okArgs), 7), {
+		id: "call-reuse",
+		ending: "end",
+		stopReason: "toolUse",
+	});
+	cutRun.final.timestamp = 1;
+	okRun.final.timestamp = 2;
+	for (const ev of cutRun.events) {
+		if (ev.message) ev.message.timestamp = 1;
+		if (ev.assistantMessageEvent?.partial) ev.assistantMessageEvent.partial.timestamp = 1;
+	}
+	for (const ev of okRun.events) {
+		if (ev.message) ev.message.timestamp = 2;
+		if (ev.assistantMessageEvent?.partial) ev.assistantMessageEvent.partial.timestamp = 2;
+	}
+
+	const out1 = await runJson([
+		...cutRun.events,
+		...okRun.events,
+		{ type: "turn_end", message: JSON.parse(JSON.stringify(cutRun.final)), toolResults: [] },
+		{ type: "agent_end", messages: [JSON.parse(JSON.stringify(cutRun.final)), JSON.parse(JSON.stringify(okRun.final))] },
+	]);
+	assert.equal(out1.exitCode, 0);
+	assert.ok(!out1.stdout.includes(cutPrefix), "interrupted call prefix must not leak after id reuse");
+	const turnEnd1 = out1.events.find((e) => e.type === "turn_end");
+	assert.equal(turnEnd1?.message?.content?.[0]?.arguments?.content, PLACEHOLDER, "turn_end keeps first interrupted call over-masked");
+	const agentEnd1 = out1.events.find((e) => e.type === "agent_end");
+	assert.equal(agentEnd1?.messages?.[0]?.content?.[0]?.arguments?.content, PLACEHOLDER, "agent_end keeps first interrupted call over-masked");
+	assert.deepEqual(agentEnd1?.messages?.[1]?.content?.[0]?.arguments, vinciMaskJson(okArgs), "agent_end keeps second completed call standard-masked");
+
+	// Reverse order: completed call first, then interrupted call reusing the same id.
+	const revCutRun = toolCallEvents("write", fragmentsOf(cutRaw.slice(0, cutRaw.length - 2), 7), {
+		id: "call-reuse-rev",
+		ending: "message_end",
+		stopReason: "stop",
+		partialOnEnd: false,
+	});
+	const revOkRun = toolCallEvents("write", fragmentsOf(JSON.stringify(okArgs), 7), {
+		id: "call-reuse-rev",
+		ending: "end",
+		stopReason: "toolUse",
+	});
+	revOkRun.final.timestamp = 1;
+	revCutRun.final.timestamp = 2;
+	for (const ev of revOkRun.events) {
+		if (ev.message) ev.message.timestamp = 1;
+		if (ev.assistantMessageEvent?.partial) ev.assistantMessageEvent.partial.timestamp = 1;
+	}
+	for (const ev of revCutRun.events) {
+		if (ev.message) ev.message.timestamp = 2;
+		if (ev.assistantMessageEvent?.partial) ev.assistantMessageEvent.partial.timestamp = 2;
+	}
+
+	const out2 = await runJson([
+		...revOkRun.events,
+		...revCutRun.events,
+		{ type: "agent_end", messages: [JSON.parse(JSON.stringify(revOkRun.final)), JSON.parse(JSON.stringify(revCutRun.final))] },
+	]);
+	assert.equal(out2.exitCode, 0);
+	const agentEnd2 = out2.events.find((e) => e.type === "agent_end");
+	assert.deepEqual(agentEnd2?.messages?.[0]?.content?.[0]?.arguments, vinciMaskJson(okArgs), "earlier completed call stays standard-masked when later call reuses id");
+	assert.equal(agentEnd2?.messages?.[1]?.content?.[0]?.arguments?.content, PLACEHOLDER, "later interrupted call stays over-masked");
+});
+
+test("json #219: blockIndexOf resolves toolcall_end by id when contentIndex names no block", async () => {
+	const token = inlineToken();
+	const args0 = { path: "notes/first.txt", content: `notes:\n${token}\nok.` };
+	const args1 = { command: "echo second" };
+	const json0 = JSON.stringify(args0);
+	const call0Start = { type: "toolCall", id: "call-first", name: "write", arguments: {}, partialJson: "" };
+	const call0Mid = { type: "toolCall", id: "call-first", name: "write", arguments: args0, partialJson: json0 };
+	const call0Done = { type: "toolCall", id: "call-first", name: "write", arguments: args0 };
+	const call1Start = { type: "toolCall", id: "call-second", name: "bash", arguments: {}, partialJson: "" };
+	const call1Done = { type: "toolCall", id: "call-second", name: "bash", arguments: args1 };
+
+	const msgStart = assistant([call0Start, call1Start], "toolUse");
+	const msgMid0 = assistant([call0Mid, call1Start], "toolUse");
+	const msgEnd0 = assistant([call0Done, call1Start], "toolUse");
+	const msgDone = assistant([call0Done, call1Done], "toolUse");
+
+	const out = await runJson([
+		{ type: "message_start", message: assistant([]) },
+		{ type: "message_update", message: msgStart, assistantMessageEvent: { type: "toolcall_start", contentIndex: 0, partial: msgStart } },
+		{ type: "message_update", message: msgMid0, assistantMessageEvent: { type: "toolcall_delta", contentIndex: 0, delta: json0, partial: msgMid0 } },
+		{ type: "message_update", message: msgEnd0, assistantMessageEvent: { type: "toolcall_end", contentIndex: 99, toolCall: call0Done, partial: msgEnd0 } },
+		{ type: "message_update", message: msgDone, assistantMessageEvent: { type: "toolcall_start", contentIndex: 1, partial: msgDone } },
+		{ type: "message_update", message: msgDone, assistantMessageEvent: { type: "toolcall_delta", contentIndex: 1, delta: JSON.stringify(args1), partial: msgDone } },
+		{ type: "message_update", message: msgDone, assistantMessageEvent: { type: "toolcall_end", contentIndex: 1, toolCall: call1Done, partial: msgDone } },
+		{ type: "message_end", message: msgDone },
+		{ type: "agent_end", messages: [JSON.parse(JSON.stringify(msgDone))] },
+	]);
+	assert.equal(out.exitCode, 0);
+	assertNoRawSecret(out.stdout, token, "json #219 fallback id lookup");
+	const firstDelta = out.events.find((e) => e.assistantMessageEvent?.type === "toolcall_delta" && e.assistantMessageEvent.delta)?.assistantMessageEvent?.delta;
+	assert.equal(firstDelta, JSON.stringify(vinciMaskJson(args0)), "call 0 releases masked JSON via id lookup instead of fallback");
+	const endMsg = out.events.find((e) => e.type === "message_end")?.message;
+	assert.deepEqual(endMsg?.content?.[0]?.arguments, vinciMaskJson(args0), "call 0 stays completed instead of over-masked interrupted");
+	const agentEndMsg = out.events.find((e) => e.type === "agent_end")?.messages?.[0];
+	assert.deepEqual(agentEndMsg?.content?.[0]?.arguments, vinciMaskJson(args0), "copied agent_end keeps call 0 standard-masked");
+});
