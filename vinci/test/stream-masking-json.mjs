@@ -2238,11 +2238,11 @@ test("json 206t (D01): the open-angle rule of a cut block agrees with the mask: 
 	assert.ok(angleCrossCheckInputs().some(({ keyed, text }) => keyed && vinciOpenAngleLine(text) < 0), "fixture sanity: a closed keyed value");
 });
 
-// 206t (D01): every construct of the mask that lets later text change how earlier complete lines are masked is held at
-// a cut. Cross-check against the mask itself: on each input the mask is run on the opened and the closed text, and
+// 206t (D01) & #220: every construct of the mask that lets later text change how earlier complete lines are masked is held
+// at a cut. Cross-check against the mask itself: on each input the mask is run on the opened and the closed text, and
 // whether the later text changed the earlier masked lines is observed, not assumed; the lines the hold releases
-// (vinciCutHeadEnd), masked, must be how the closed text masks them (trailing white space aside: an END marker joins
-// its run to the line before it), and a control the mask does not change is released whole.
+// (vinciCutHeadEnd), masked, must be a strict prefix of how the closed text masks them, and a control the mask does
+// not change is released whole.
 for (const construct of [...new Set(cutHoldCrossCheckInputs().map((input) => input.construct))]) {
 	test(`json 206t (D01): the cut hold agrees with the mask for ${construct}: the lines it releases are masked as the closed text masks them`, () => {
 		const headEnd = streamMaskModule.vinciCutHeadEnd;
@@ -2251,12 +2251,12 @@ for (const construct of [...new Set(cutHoldCrossCheckInputs().map((input) => inp
 		for (const { opened, closed, changes, release, held } of inputs) {
 			const where = `${construct}: ${JSON.stringify(opened.slice(-40))}`;
 			const maskedClosed = vinciMaskSecrets(closed);
-			const changed = !maskedClosed.startsWith(vinciMaskSecrets(opened).trimEnd());
+			const changed = !maskedClosed.startsWith(vinciMaskSecrets(opened));
 			assert.equal(changed, changes, `${where}: fixture sanity: the mask ${changes ? "changes" : "does not change"} the earlier lines once the later text arrives`);
 			const end = headEnd(opened);
 			assert.ok(Number.isInteger(end) && end >= 0 && end <= opened.length, `${where}: the released end is an offset into the text`);
 			const released = opened.slice(0, end);
-			assert.ok(maskedClosed.startsWith(vinciMaskSecrets(released).trimEnd()), `${where}: the released lines are masked as the closed text masks them`);
+			assert.ok(maskedClosed.startsWith(vinciMaskSecrets(released)), `${where}: the released lines are masked as a strict prefix of the closed text`);
 			if (release) assert.equal(released, opened, `${where}: control: a text the mask does not change is released whole`);
 			if (held !== undefined) assert.ok(end <= held, `${where}: the construct's lines are held`);
 		}
@@ -3403,4 +3403,186 @@ test("json #219: blockIndexOf resolves toolcall_end by id when contentIndex name
 	assert.deepEqual(endMsg?.content?.[0]?.arguments, vinciMaskJson(args0), "call 0 stays completed instead of over-masked interrupted");
 	const agentEndMsg = out.events.find((e) => e.type === "agent_end")?.messages?.[0];
 	assert.deepEqual(agentEndMsg?.content?.[0]?.arguments, vinciMaskJson(args0), "copied agent_end keeps call 0 standard-masked");
+});
+
+test("json #220: cut blocks never release a prefix that gains an extra placeholder in full text, and leading newlines terminate", async () => {
+	const { end: keyEnd } = keyMarkers();
+	const cases = [
+		{
+			label: "open ${ across a blank line",
+			full: `Start.\npassword=${"$"}{\n\nabc}\nDone.\n`,
+			cutAt: `Start.\npassword=${"$"}{\n\na`,
+		},
+		{
+			label: 'open ${ with quoted "}"',
+			full: `Start.\npassword=${"$"}{"}".\nsecret12345}\nDone.\n`,
+			cutAt: `Start.\npassword=${"$"}{"}".\nsec`,
+		},
+		{
+			label: "open interpolation key across a blank line",
+			full: `Start.\n${"$"}{pwd:\n\nval}\nDone.\n`,
+			cutAt: `Start.\n${"$"}{pwd:\n\nv`,
+		},
+		{
+			label: "END-only private key after a completed line",
+			full: `Start.\nAAAA1111BBBB2222CCCC3333DDDD4444\n${keyEnd}\n`,
+			cutAt: "Start.\nAAAA1111BBBB2222CCC",
+		},
+		{
+			label: "double-quoted assignment continued across line break via backslash",
+			full: 'Start.\npassword="abc\\\nsecret123"\nDone.\n',
+			cutAt: 'Start.\npassword="abc\\\nsec',
+		},
+		{
+			label: "short double-quoted assignment continued across line break via backslash",
+			full: 'Start.\npassword="a\\\nsecret123"\nDone.\n',
+			cutAt: 'Start.\npassword="a\\\nsec',
+		},
+		{
+			label: "single-quoted assignment continued across line break via backslash",
+			full: "Start.\npassword='abc\\\nsecret123'\nDone.\n",
+			cutAt: "Start.\npassword='abc\\\nsec",
+		},
+		{
+			label: "backtick-quoted assignment continued across line break via backslash",
+			full: "Start.\npassword=`abc\\\nsecret123`\nDone.\n",
+			cutAt: "Start.\npassword=`abc\\\nsec",
+		},
+		{
+			label: "Bearer token eating preceding assignment before open interpolation",
+			full: `Start.\nBearer\npassword=\npassword=${"$"}{"\n\nsecret123}\n`,
+			cutAt: `Start.\nBearer\npassword=\npassword=${"$"}{"\n\na`,
+		},
+		{
+			label: "Bearer token eating preceding assignment before backslash-continued quote",
+			full: 'Start.\nBearer\npassword=\npassword="abc\\\nsecret123"\n',
+			cutAt: 'Start.\nBearer\npassword=\npassword="abc\\\na',
+		},
+		{
+			label: "Bearer token eating quoted assignment before open delimited lookup",
+			full: "Start.\nBearer\npassword='abc\\\npassword=getenv(\n.SECRET\n",
+			cutAt: "Start.\nBearer\npassword='abc\\\npassword=getenv(\n",
+		},
+		{
+			label: "outer assignment eating inner quoted continuation before open delimited lookup",
+			full: "Start.\npassword=\npassword='abc\\\npassword=getenv(\nab.\n",
+			cutAt: "Start.\npassword=\npassword='abc\\\npassword=getenv(\na",
+		},
+	];
+	for (const { label, full, cutAt } of cases) {
+		const maskedFull = vinciMaskSecrets(full);
+		for (const [ending, stopReason, withError] of EARLY_ENDINGS) {
+			const out = await runJson(earlyEndEvents(cutAt, stopReason, withError));
+			assertCompleted(out, ["message_end", "agent_end"], `json #220 (${label}, ${ending})`);
+			const streamed = deltasOf(out.events);
+			assert.ok(streamed.endsWith(PLACEHOLDER), `${label} (${ending}): cut output ends with placeholder`);
+			const releasedPrefix = streamed.slice(0, streamed.length - PLACEHOLDER.length);
+			assert.ok(
+				maskedFull.startsWith(releasedPrefix),
+				`${label} (${ending}): released prefix ${JSON.stringify(releasedPrefix)} must remain a strict prefix of ${JSON.stringify(maskedFull)}`,
+			);
+			for (const [type, shown] of finalTexts(out.events)) {
+				assert.equal(shown, streamed, `${label} (${ending}): ${type} matches streamed text`);
+			}
+		}
+	}
+
+	assert.equal(streamMaskModule.vinciCutHeadEnd("\npassword=<\n"), 0, "leading newline terminates cleanly in settledEnd");
+	const leadingNl = await runJson(earlyEndEvents("\npassword=<\n", "aborted", false));
+	assertCompleted(leadingNl, ["message_end", "agent_end"], "json #220 leading newline");
+	assert.equal(deltasOf(leadingNl.events), PLACEHOLDER, "leading newline with open value cuts cleanly to placeholder");
+
+	const nestedAssignStart = performance.now();
+	const nestedValue = `${`password=${"$"}{`.repeat(20000)}${"}".repeat(20000)}\n`;
+	const nestedKey = `${`${"$"}{password:`.repeat(20000)}${"}".repeat(20000)}\n`;
+	assert.equal(streamMaskModule.vinciCutHeadEnd(nestedValue), nestedValue.length);
+	assert.equal(streamMaskModule.vinciCutHeadEnd(nestedKey), nestedKey.length);
+	assert.ok(performance.now() - nestedAssignStart < 2000, "deeply nested closed ${...} assignments scan in linear time");
+});
+
+test("json #220: 4000-case seeded mixed shapes keep released cut prefixes consistent with full masking", () => {
+	const { begin, end: keyEnd } = keyMarkers();
+	const b64Secret = Buffer.from(`${"SECRET"}=${"Z9yX8wV7uT6sR5qP4oN3"}`).toString("base64");
+	const b64A = b64Secret.slice(0, 20);
+	const b64B = b64Secret.slice(20);
+	const hexSecret = Buffer.from(`${"SECRET"}=${"Z9yX8wV7uT6sR5qP4oN3"}`).toString("hex");
+	const hexA = hexSecret.slice(0, 20);
+	const hexB = hexSecret.slice(20);
+	const pieces = [
+		"",
+		"   ",
+		"Hello world.",
+		"Done!",
+		"Check:",
+		b64A,
+		b64B,
+		`${b64A} `,
+		hexA,
+		hexB,
+		`${hexA} `,
+		`password=${"$"}{`,
+		`password=${"$"}{"`,
+		`password=${"$"}{a`,
+		`password=${"$"}{FOO:-`,
+		`password=${"$"}{"}".`,
+		`password=${"$"}'${"}"}'.`,
+		`${"$"}{pwd:`,
+		"}",
+		"secretVal12345}",
+		"abc}",
+		"password=<",
+		"password: <",
+		"password=",
+		"api_key:",
+		"Authorization:",
+		"Bearer",
+		"password=Bearer",
+		"password=process.env",
+		"password=getenv(",
+		'password=getenv(")".',
+		"password=os.environ[",
+		"password=$ENV{",
+		".SECRET",
+		'"SECRET")',
+		'"SECRET"]',
+		begin,
+		keyEnd,
+		"AAAA1111BBBB2222CCCC3333DDDD4444",
+		"end>",
+		"foo.",
+		"ab.",
+		"a>b",
+		"a<b",
+		'password="a\\',
+		'password="abc\\',
+		"password='abc\\",
+		'secret123"',
+	];
+	let seed = 0x220a1b;
+	const rand = () => {
+		seed = (seed + 0x6d2b79f5) | 0;
+		let v = Math.imul(seed ^ (seed >>> 15), seed | 1);
+		v ^= v + Math.imul(v ^ (v >>> 7), v | 61);
+		return ((v ^ (v >>> 14)) >>> 0) / 4294967296;
+	};
+	let nonEmptyPrefixes = 0;
+	for (let i = 0; i < 4000; i++) {
+		const count = 1 + Math.floor(rand() * 6);
+		const lines = [];
+		for (let j = 0; j < count; j++) lines.push(pieces[Math.floor(rand() * pieces.length)]);
+		const full = `${lines.join("\n")}\n`;
+		const cut = 1 + Math.floor(rand() * (full.length - 1));
+		const prefix = full.slice(0, cut);
+		const headEnd = streamMaskModule.vinciCutHeadEnd(prefix);
+		assert.ok(Number.isInteger(headEnd) && headEnd >= 0 && headEnd <= prefix.length, `case ${i}: valid headEnd`);
+		if (headEnd === 0) continue;
+		nonEmptyPrefixes++;
+		const releasedMasked = vinciMaskSecrets(prefix.slice(0, headEnd));
+		const fullMasked = vinciMaskSecrets(full);
+		assert.ok(
+			fullMasked.startsWith(releasedMasked),
+			`case ${i}: releasedMasked ${JSON.stringify(releasedMasked)} is not a prefix of fullMasked ${JSON.stringify(fullMasked)}`,
+		);
+	}
+	assert.ok(nonEmptyPrefixes > 100, "seeded suite exercised non-empty released cut prefixes");
 });

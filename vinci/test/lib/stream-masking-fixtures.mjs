@@ -982,9 +982,8 @@ export function encodedRunLines() {
  * 206t (D01): inputs for the cross-check of the cut block's hold against the mask, one group per construct of the mask
  * that lets later text change how earlier complete lines are masked. `opened`: complete lines as a cut leaves them;
  * `closed`: the same lines and what the construct could still take. `changes`: what the mask does (the masked closed
- * text does not start with the masked opened text, trailing white space aside); `release`: a control the hold must
- * release whole; `held`: the hold must keep back the text from this offset on (a construct the mask closes at the
- * text's end, which the hold keeps back anyway).
+ * text does not start with the masked opened text); `release`: a control the hold must release whole; `held`: the hold
+ * must keep back the text from this offset on (a construct the mask closes at the text's end, which the hold keeps back anyway).
  */
 export function cutHoldCrossCheckInputs() {
 	const { begin, end } = keyMarkers();
@@ -1003,7 +1002,11 @@ export function cutHoldCrossCheckInputs() {
 		{ construct: "encoded run", opened: "Note: see the docs.\n", closed: `Note: see the docs.\n${base64[1]}\n`, changes: false, release: true },
 		{ construct: "open ${", opened: `password=${"$"}{\n`, closed: `password=${"$"}{\nx}\n`, changes: true },
 		{ construct: "open ${", opened: `${here}password=${"$"}{\n`, closed: `${here}password=${"$"}{\nx}\n`, changes: true },
+		{ construct: "open ${", opened: `${here}password=${"$"}{\n\n`, closed: `${here}password=${"$"}{\n\nsecret12345}\n`, changes: true, held: here.length },
+		{ construct: "open ${", opened: `${here}password=${"$"}{"}".\n`, closed: `${here}password=${"$"}{"}".\nsecret12345}\n`, changes: true, held: here.length },
+		{ construct: "open ${", opened: `${here}${"$"}{pwd:\n\n`, closed: `${here}${"$"}{pwd:\n\nval}\n`, changes: true, held: here.length },
 		{ construct: "open ${", opened: `password=${"$"}{HOME}\n`, closed: `password=${"$"}{HOME}\nx}\n`, changes: false, release: true },
+		{ construct: "open ${", opened: `${here}password=${"$"}{"}"}\n`, closed: `${here}password=${"$"}{"}"}\nx}\n`, changes: false, release: true },
 		{ construct: "chained call", opened: "password=q7;\n", closed: "password=q7;\n.x()\n", changes: true },
 		{
 			construct: "chained call",
