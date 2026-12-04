@@ -450,7 +450,7 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntime, options: Pr
 			} else {
 				prestreamWatchdog?.activity();
 			}
-			const limit = event.type === "agent_end" ? session.vinciActionLimit : undefined;
+			const limit = event.type === "agent_end" && event.willRetry !== true ? session.vinciActionLimit : undefined;
 			const actionLimit = limit === undefined ? undefined : { limit, resumeCommand: 'vinci -p -c "continue"' };
 			if (actionLimit) {
 				process.stderr.write(

@@ -239,6 +239,48 @@ function hasActionLimit(value) {
     (Object.hasOwn(value, "vinciActionLimit") || Object.values(value).some(hasActionLimit));
 }
 
+async function capturePrint(session, mode) {
+  const stdout = [];
+  const stderr = [];
+  const ends = [];
+  const unsubscribe = session.subscribe((event) => {
+    if (event.type === "agent_end") {
+      // This listener runs before print mode's listener for the same event.
+      ends.push({ willRetry: event.willRetry, limit: session.vinciActionLimit, stderrOffset: stderr.length });
+    }
+  });
+  const runtime = { session, setRebindSession() {}, async dispose() { session.dispose(); } };
+  const stdoutWrite = process.stdout.write;
+  const stderrWrite = process.stderr.write;
+  process.stdout.write = (chunk, callback) => { stdout.push(String(chunk)); callback?.(); return true; };
+  process.stderr.write = (chunk) => { stderr.push(String(chunk)); return true; };
+  try {
+    const exitCode = await runPrintMode(runtime, { mode, initialMessage: "Write the requested files." });
+    return { stdout: stdout.join(""), stderr, ends, exitCode };
+  } finally {
+    process.stdout.write = stdoutWrite;
+    process.stderr.write = stderrWrite;
+    unsubscribe();
+  }
+}
+
+async function retryAtActionCap(mode) {
+  const { session, faux } = await fixture();
+  session.settingsManager.setRetryEnabled(true);
+  const retryWrites = Array.from({ length: 26 }, (_, index) => call("write", `retry-write-${index + 1}`));
+  faux.setResponses([
+    exhaust(),
+    fauxAssistantMessage([], { stopReason: "error", errorMessage: "503 Service Unavailable" }),
+    fauxAssistantMessage(retryWrites, { stopReason: "toolUse" }),
+    fauxAssistantMessage(closing),
+  ]);
+  const result = await capturePrint(session, mode);
+  assert.deepEqual(result.ends.map(({ willRetry, limit }) => [willRetry, limit]), [[true, 25], [false, 25]],
+    "the provider error will retry with the cap set and the retry also ends capped");
+  assert.equal(result.exitCode, 0, "the provider retry completes with a final answer");
+  return result;
+}
+
 let failures = 0;
 async function check(name, run) {
   try {
@@ -469,6 +511,53 @@ try {
     assert.deepEqual(warnings.filter((warning) => warning.includes("120 read-only lookups")), [
       "Vinci reached the limit of 120 read-only lookups for this turn — telling it to stop and answer. Press Escape if you want to step in.",
     ], "the lookup-cap warning names the default interrupt key");
+  });
+
+  await check("N1 print skips the cap line on a will-retry agent_end", async () => {
+    const { stdout, stderr, ends: [retryEnd, finalEnd] } = await retryAtActionCap("text");
+    assert.equal(stdout, `${closing}\n`, "print emits the answer from the completed retry");
+    assert.doesNotMatch(stderr.slice(retryEnd.stderrOffset, finalEnd.stderrOffset).join(""), /Vinci stopped at the limit/,
+      "stderr has no cap line on the will-retry agent_end");
+    assert.equal(stderr.slice(finalEnd.stderrOffset).join(""), `${capLine}\n`,
+      "stderr has one cap line on the final capped agent_end");
+  });
+
+  await check("N1 JSON skips vinciActionLimit on a will-retry agent_end", async () => {
+    const { stdout } = await retryAtActionCap("json");
+    const ends = jsonEvents(stdout).filter((event) => event.type === "agent_end");
+    assert.deepEqual(ends.map((event) => event.willRetry), [true, false],
+      "JSON publishes the retrying and final agent_end events");
+    assert.equal(Object.hasOwn(ends[0], "vinciActionLimit"), false,
+      "JSON has no vinciActionLimit field on the will-retry agent_end");
+    assert.deepEqual(ends[1].vinciActionLimit, { limit: 25, resumeCommand },
+      "the final capped agent_end carries vinciActionLimit");
+  });
+
+  await check("M5 print keeps a streaming continue in the capped run", async () => {
+    const { session, faux } = await fixture();
+    faux.setResponses([exhaust(), fauxAssistantMessage(closing), fauxAssistantMessage("Continue was handled.")]);
+    const timeline = [];
+    let submission;
+    let atSubmission;
+    const unsubscribe = session.agent.subscribe(async (event) => {
+      if (event.type === "agent_start" || event.type === "agent_end") timeline.push(event.type);
+      if (event.type === "message_start" && event.message.role === "user" &&
+          event.message.content[0]?.text === "continue") timeline.push("continue");
+      if (submission || event.type !== "message_update" || event.assistantMessageEvent.type !== "text_delta") return;
+      atSubmission = { streaming: session.isStreaming, limit: session.vinciActionLimit };
+      submission = session.prompt("continue", { streamingBehavior: "steer" });
+      await submission;
+    });
+    try {
+      const { exitCode } = await capturePrint(session, "text");
+      await submission;
+      assert.deepEqual(atSubmission, { streaming: true, limit: 25 }, "continue is submitted while capped and streaming");
+      assert.deepEqual(timeline, ["agent_start", "continue", "agent_end"],
+        "print delivers streaming continue inside the capped run");
+      assert.equal(exitCode, 0, "print completes the prompt after consuming continue");
+    } finally {
+      unsubscribe();
+    }
   });
 } finally {
   rmSync(scratch, { recursive: true, force: true });
