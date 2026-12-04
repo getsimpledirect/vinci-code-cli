@@ -38,12 +38,15 @@ any non-JSON text to a line breaks every one of those consumers at once.
   copying. A missing working directory leaves no imported copy; an explicit cwd override can
   retry the import. Existing damaged-record recovery remains available, and an external empty
   file is initialized only in the imported copy.
-  The copy is revalidated before runtime teardown. A pre-switch failure removes only this
-  attempt's new file if its identity still matches; cleanup failures report the retained path.
-  Once runtime replacement starts, the imported copy is retained on failure and its path is
-  reported. Import does not lock a concurrently edited source or provide a filesystem snapshot.
-  Import does not guard the session directory against a concurrent process replacing the
-  destination between its identity check and use.
+  The copy is staged inside a private `0700` directory within the session directory, validated
+  and initialized (if empty) directly on its open file descriptor via `SessionManager.openFromFd`,
+  and published with atomic no-replace `linkSync` only after validation succeeds. Same-file
+  resumes open with `O_NOFOLLOW`, verify `fstat` identity, and hand that open file descriptor
+  to `SessionManager.openFromFd` without reopening by path. Pre-publish failures clean up only
+  the private staging directory (never unlinking the destination path); cleanup failures report
+  the retained staging path. Once published and runtime replacement starts, the imported copy is
+  retained on failure and its path is reported. Import does not lock a concurrently edited
+  source or provide a filesystem snapshot, closing both destination check/use races (#132).
 
 ## What Is Deliberately Not Guaranteed
 
