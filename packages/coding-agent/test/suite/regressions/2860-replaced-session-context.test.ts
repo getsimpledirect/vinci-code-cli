@@ -271,4 +271,134 @@ describe("regression #2860: replaced session callbacks", () => {
 			"assistant:switch reply",
 		]);
 	});
+
+	it("invalidates stale pi/ctx after ctx.reload() (#178)", async () => {
+		let oldCtx: ExtensionCommandContext | undefined;
+		let oldPi: ExtensionAPI | undefined;
+		let reloadCount = 0;
+		let staleCtxErr = "";
+		let stalePiErr = "";
+		let staleSendErr = "";
+		let freshCommandRan = false;
+		let reloadedPi: ExtensionAPI | undefined;
+
+		const { runtime } = await createRuntimeForTest(
+			(pi) => {
+				const generation = ++reloadCount;
+				if (generation === 1) {
+					oldPi = pi;
+				} else {
+					reloadedPi = pi;
+					pi.registerCommand("fresh-check", {
+						description: "fresh-check",
+						handler: async () => {
+							freshCommandRan = true;
+						},
+					});
+				}
+				pi.registerCommand("reload-it", {
+					description: "reload-it",
+					handler: async (_args, ctx) => {
+						if (generation === 1) {
+							oldCtx = ctx;
+						}
+						await ctx.reload();
+					},
+				});
+			},
+			["post-reload reply"],
+		);
+
+		await runtime.session.prompt("/reload-it");
+		expect(reloadCount).toBe(2);
+
+		try {
+			oldCtx?.sessionManager.getSessionFile();
+		} catch (error) {
+			staleCtxErr = error instanceof Error ? error.message : String(error);
+		}
+		try {
+			oldPi?.appendEntry("stale-write", { from: "old" });
+		} catch (error) {
+			stalePiErr = error instanceof Error ? error.message : String(error);
+		}
+		try {
+			oldPi?.sendUserMessage("stale send");
+		} catch (error) {
+			staleSendErr = error instanceof Error ? error.message : String(error);
+		}
+
+		expect(staleCtxErr).toMatch(/This extension ctx is stale after session replacement or reload/);
+		expect(stalePiErr).toMatch(/This extension ctx is stale after session replacement or reload/);
+		expect(staleSendErr).toMatch(/This extension ctx is stale after session replacement or reload/);
+		expect(
+			runtime.session.sessionManager
+				.getEntries()
+				.some((entry) => entry.type === "custom" && entry.customType === "stale-write"),
+		).toBe(false);
+
+		reloadedPi?.appendEntry("fresh-write", { from: "new" });
+		expect(
+			runtime.session.sessionManager
+				.getEntries()
+				.some((entry) => entry.type === "custom" && entry.customType === "fresh-write"),
+		).toBe(true);
+		await runtime.session.prompt("/fresh-check");
+		expect(freshCommandRan).toBe(true);
+	});
+
+	it("short-circuits dedicated ExtensionRunner emitters on invalidated runners (#178)", async () => {
+		let releaseSuspended: (() => void) | undefined;
+		const suspended = new Promise<void>((resolve) => {
+			releaseSuspended = resolve;
+		});
+		let trailingToolCallRan = false;
+		let trailingMessageEndRan = false;
+		let handlerIndex = 0;
+
+		const { runtime } = await createRuntimeForTest((pi) => {
+			const instance = ++handlerIndex;
+			if (instance === 1) {
+				pi.on("tool_call", async () => {
+					await suspended;
+					return undefined;
+				});
+				pi.on("tool_call", () => {
+					trailingToolCallRan = true;
+					return { block: true, reason: "stale" };
+				});
+				pi.on("message_end", async () => {
+					await suspended;
+					return undefined;
+				});
+				pi.on("message_end", () => {
+					trailingMessageEndRan = true;
+					return { message: fauxAssistantMessage("stale replacement") };
+				});
+			}
+		}, []);
+
+		const oldRunner = runtime.session.extensionRunner;
+		const pendingToolCall = oldRunner.emitToolCall({
+			type: "tool_call",
+			toolName: "read",
+			toolCallId: "tc-1",
+			input: { path: "a" },
+		});
+		const seedMsg = fauxAssistantMessage("seed");
+		const pendingMessageEnd = oldRunner.emitMessageEnd({
+			type: "message_end",
+			message: seedMsg,
+		});
+
+		await runtime.session.reload();
+		releaseSuspended?.();
+
+		expect(await pendingToolCall).toBeUndefined();
+		expect(await pendingMessageEnd).toBeUndefined();
+		expect(trailingToolCallRan).toBe(false);
+		expect(trailingMessageEndRan).toBe(false);
+		expect(await oldRunner.emitContext([])).toEqual([]);
+		expect(await oldRunner.emitInput("hi", undefined, "interactive")).toEqual({ action: "continue" });
+	});
 });
