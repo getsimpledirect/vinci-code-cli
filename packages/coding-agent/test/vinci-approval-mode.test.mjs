@@ -58,4 +58,21 @@ describe("Vinci review in production InteractiveMode", () => {
     ui.sendKeys("\x1b");
     expect(await choice).toBe(false);
   });
+
+  test("showExtensionConfirm defaults to No on bare Enter (#208)", async () => {
+    const ui = await createUi();
+    const choice = ui.mode.showExtensionConfirm("Confirm", "Save preference?");
+    await ui.waitForText("Save preference?");
+    ui.sendKeys("\r");
+    expect(await choice).toBe(false);
+  });
+
+  test("createProjectTrustContext select defaults to non-saving session option on bare Enter (#208)", async () => {
+    const ui = await createUi();
+    const ctx = ui.mode.createProjectTrustContext("/tmp/untrusted");
+    const choice = ctx.ui.select("Trust project?", ["Trust", "Do not trust (this session only)"]);
+    await ui.waitForText("Do not trust (this session only)");
+    ui.sendKeys("\r");
+    expect(await choice).toBe("Do not trust (this session only)");
+  });
 });

@@ -61,6 +61,7 @@ import {
 import { groupVinciModels } from "../../../../../vinci/extensions/lib/model-catalogue.ts";
 import { getVinciVersion } from "../../../../../vinci/extensions/lib/product-version.ts";
 import { setVinciConnection, setVinciPromptState } from "../../../../../vinci/extensions/lib/ui-state.ts";
+import { resolveProjectTrustSelectInitialIndex } from "../../cli/project-trust.ts";
 import {
 	APP_NAME,
 	APP_TITLE,
@@ -2354,7 +2355,17 @@ export class InteractiveMode {
 			mode: "tui",
 			hasUI: true,
 			ui: {
-				select: ui.select,
+				// [vinci] Open project-trust selectors on their non-saving option on in-session /resume too.
+				select: (title, selectOptions, selectOpts) =>
+					this.withVinciPrompt(
+						() =>
+							this.showExtensionSelector(
+								selectOpts?.vinciReviewContext ? `Needs your OK\n${title}` : title,
+								selectOptions,
+								{ ...selectOpts, initialIndex: resolveProjectTrustSelectInitialIndex(selectOptions) },
+							),
+						selectOpts?.vinciReviewContext ? "approval" : "input",
+					),
 				confirm: ui.confirm,
 				input: ui.input,
 				notify: ui.notify,
@@ -2438,7 +2449,7 @@ export class InteractiveMode {
 	private showExtensionSelector(
 		title: string,
 		options: string[],
-		opts?: ExtensionUIDialogOptions & { vinciReviewContext?: boolean },
+		opts?: ExtensionUIDialogOptions & { vinciReviewContext?: boolean; initialIndex?: number },
 	): Promise<string | undefined> {
 		return new Promise((resolve) => {
 			if (opts?.signal?.aborted) {
@@ -2468,6 +2479,7 @@ export class InteractiveMode {
 				{
 					tui: this.ui,
 					timeout: opts?.timeout,
+					initialIndex: opts?.initialIndex,
 					onToggleToolsExpanded: () => this.toggleToolOutputExpansion(),
 					// [vinci] The TUI anchors the editor above these trailing components.
 					reviewContextDimensions: opts?.vinciReviewContext
@@ -2528,6 +2540,8 @@ export class InteractiveMode {
 				this.showExtensionSelector(`${heading}\n${message}`, ["Yes", "No"], {
 					signal: opts?.signal,
 					timeout: opts?.timeout,
+					// [vinci] Open Yes/No confirm selectors on "No" so bare Enter never saves/confirms (#208).
+					initialIndex: 1,
 				}),
 			"approval",
 		);

@@ -116,6 +116,12 @@ against the table: `git grep -l '\[vinci\]' -- 'packages/*/src/**' | grep -v /vi
   core imports `vinci/extensions/lib/vinci-class.ts`; `isManagedVinciProvider` gates aliases on the
   provider name `vinci`, not `VINCI_CODE`. Managed model names must resolve consistently for SDK
   and plain `pi` callers selecting that provider.
+- **Safe selector defaults** (`packages/coding-agent/src/cli/project-trust.ts`,
+  `packages/coding-agent/src/modes/interactive/interactive-mode.ts` `showExtensionConfirm` / `createProjectTrustContext`,
+  `packages/coding-agent/src/modes/interactive/components/extension-selector.ts`):
+  project-trust and Yes/No confirm selectors open highlighted on their non-saving / `"No"` option
+  unconditionally so a single or typed-ahead `Enter` never saves trust or confirms a consequential action
+  (#208). `ExtensionSelectorComponent` retains `initialIndex = 0` by default for callers that omit it.
 
 ## 1. `/login` goes straight to Vinci (no provider picker)
 

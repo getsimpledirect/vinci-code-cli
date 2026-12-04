@@ -100,4 +100,41 @@ describe("ExtensionSelectorComponent", () => {
 		confirmSelector.handleInput("\n");
 		expect(confirmSelected).toHaveBeenCalledWith("No");
 	});
+
+	it("sanitizes NaN, out-of-range initialIndex values, and empty options safely (#208)", () => {
+		const onNanSelect = vi.fn();
+		const nanSelector = new ExtensionSelectorComponent("Confirm?", ["Yes", "No"], onNanSelect, () => {}, {
+			initialIndex: Number.NaN,
+		});
+		expect(stripAnsi(nanSelector.render(80).join("\n"))).toContain("→ Yes");
+		nanSelector.handleInput("j");
+		expect(stripAnsi(nanSelector.render(80).join("\n"))).toContain("→ No");
+		nanSelector.handleInput("k");
+		expect(stripAnsi(nanSelector.render(80).join("\n"))).toContain("→ Yes");
+		nanSelector.handleInput("j");
+		nanSelector.handleInput("\n");
+		expect(onNanSelect).toHaveBeenCalledWith("No");
+
+		const onNegSelect = vi.fn();
+		const negSelector = new ExtensionSelectorComponent("Confirm?", ["Yes", "No"], onNegSelect, () => {}, {
+			initialIndex: -5,
+		});
+		negSelector.handleInput("\n");
+		expect(onNegSelect).toHaveBeenCalledWith("Yes");
+
+		const onHighSelect = vi.fn();
+		const highSelector = new ExtensionSelectorComponent("Confirm?", ["Yes", "No"], onHighSelect, () => {}, {
+			initialIndex: 99,
+		});
+		highSelector.handleInput("\n");
+		expect(onHighSelect).toHaveBeenCalledWith("No");
+
+		const onEmptySelect = vi.fn();
+		const emptySelector = new ExtensionSelectorComponent("Empty?", [], onEmptySelect, () => {}, {
+			initialIndex: 1,
+		});
+		expect(() => emptySelector.render(80)).not.toThrow();
+		expect(() => emptySelector.handleInput("\n")).not.toThrow();
+		expect(onEmptySelect).not.toHaveBeenCalled();
+	});
 });

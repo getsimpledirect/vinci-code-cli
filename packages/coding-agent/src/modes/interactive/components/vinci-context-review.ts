@@ -13,6 +13,7 @@ export class VinciContextReview implements Component {
 	private usable = false;
 	private reviewed = false;
 	private seconds: number | undefined;
+	private readonly initialSelected: number;
 	private readonly title: string;
 	private readonly options: string[];
 	private readonly dimensions: () => { width: number; rows: number };
@@ -25,6 +26,7 @@ export class VinciContextReview implements Component {
 		dimensions: () => { width: number; rows: number },
 		onSelect: (option: string) => void,
 		onCancel: () => void,
+		initialIndex = 0,
 	) {
 		// [vinci] Escape only the display copy: terminals disagree about Unicode cell widths.
 		// Fixed-width UTF-16 escapes preserve controls, backslashes and lone surrogates unambiguously.
@@ -33,6 +35,11 @@ export class VinciContextReview implements Component {
 			(char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`,
 		);
 		this.options = options;
+		this.initialSelected =
+			Number.isFinite(initialIndex) && options.length > 0
+				? Math.max(0, Math.min(options.length - 1, Math.trunc(initialIndex)))
+				: 0;
+		this.selected = this.initialSelected;
 		this.dimensions = dimensions;
 		this.onSelect = onSelect;
 		this.onCancel = onCancel;
@@ -52,7 +59,7 @@ export class VinciContextReview implements Component {
 			this.page = 0;
 			this.renderedPage = -1;
 			this.visited.clear();
-			this.selected = 0;
+			this.selected = this.initialSelected;
 		}
 		if (width <= 0 || rows <= 0) {
 			this.usable = false;
@@ -85,11 +92,11 @@ export class VinciContextReview implements Component {
 		this.usable &&= pageRows >= 2;
 		if (!this.usable) {
 			this.reviewed = false;
-			this.selected = 0;
+			this.selected = this.initialSelected;
 			return [
 				...countdown,
 				...textLines(
-					`Resize to review\n${keyText("tui.select.confirm")} No · ${keyText("tui.select.cancel")} cancel`,
+					`Resize to review\n${keyText("tui.select.confirm")} ${this.options[this.initialSelected] ?? "No"} · ${keyText("tui.select.cancel")} cancel`,
 				),
 			]
 				.slice(0, rows)
@@ -111,7 +118,7 @@ export class VinciContextReview implements Component {
 			...visibleContext,
 			status,
 			...navigation,
-			...(this.reviewed ? choices : textLines(theme.fg("accent", `→ ${this.options[0]}`))),
+			...(this.reviewed ? choices : textLines(theme.fg("accent", `→ ${this.options[this.initialSelected]}`))),
 			...countdown,
 			...hints,
 		];
@@ -126,13 +133,13 @@ export class VinciContextReview implements Component {
 		const { width, rows } = this.dimensions();
 		// Resize can arrive before paint. Never use an approval selected in the old layout.
 		if (this.layout !== `${width}:${rows}`) {
-			this.selected = 0;
+			this.selected = this.initialSelected;
 			this.reviewed = false;
-			if (kb.matches(data, "tui.select.confirm") || data === "\n") this.onSelect(this.options[0]);
+			if (kb.matches(data, "tui.select.confirm") || data === "\n") this.onSelect(this.options[this.initialSelected]);
 			return;
 		}
 		if (kb.matches(data, "tui.select.confirm") || data === "\n") {
-			this.onSelect(this.options[this.reviewed ? this.selected : 0]);
+			this.onSelect(this.options[this.reviewed ? this.selected : this.initialSelected]);
 		} else if (this.usable && this.renderedPage === this.page && kb.matches(data, "tui.select.pageDown")) {
 			this.page = Math.min(this.pageCount - 1, this.page + 1);
 		} else if (this.usable && this.renderedPage === this.page && kb.matches(data, "tui.select.pageUp")) {
