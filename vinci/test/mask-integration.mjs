@@ -926,32 +926,42 @@ console.log(`\nmask-integration: ${pass}/${pass} checks passed (real vinciMaskSe
 
   // #222: direct view masker normalises control-sequence and zero-width split secrets while keeping benign formatting.
   {
-    const tok = `vinci_live_${"z9x8c7v6b5n4m3k2j1h0g9f8d7"}`;
+    const tok = `uN1que${"z9x8c7v6b5n4"}`;
     const controlSplitCases = [
-      ["7-bit DCS", `pass\x1bPignored\x1b\\word=${tok}`, true],
-      ["7-bit APC", `pass\x1b_ignored\x1b\\word=${tok}`, true],
-      ["7-bit PM", `pass\x1b^ignored\x1b\\word=${tok}`, true],
-      ["7-bit SOS", `pass\x1bXignored\x1b\\word=${tok}`, true],
-      ["unterminated OSC", `password=${tok}\x1b]0;title`, true],
-      ["C1 DCS", `pass\x90ignored\x9cword=${tok}`, true],
-      ["C1 OSC", `pass\x9d0;title\x9cword=${tok}`, true],
-      ["C1 NEL", `pass\x85word=${tok}`, true],
-      ["CSI >4 digits", `pass\x1b[12345mword=${tok}`, true],
-      ["C1 CSI >4 digits", `pass\x9b12345mword=${tok}`, true],
-      ["C0 NUL", `pass\x00word=${tok}`, true],
-      ["DEL", `pass\x7fword=${tok}`, true],
-      ["ZWSP", `pass\u200bword=${tok}`, true],
-      ["ZWNJ", `pass\u200cword=${tok}`, true],
-      ["ZWJ", `pass\u200dword=${tok}`, true],
-      ["BOM", `pass\ufeffword=${tok}`, true],
-      ["bidi override", `pass\u202eword=${tok}`, true],
-      ["soft hyphen", `pass\u00adword=${tok}`, true],
-      ["CGJ", `pass\u034fword=${tok}`, true],
+      ["7-bit DCS", `pass\x1bPignored\x1b\\word=${tok}`, { expectPlaceholder: true, forbiddenPayload: "ignored" }],
+      ["7-bit DCS+BEL", `pass\x1bPfoo\x07ignored\x1b\\word=${tok}`, { expectPlaceholder: true, forbiddenPayload: "ignored" }],
+      ["7-bit APC", `pass\x1b_ignored\x1b\\word=${tok}`, { expectPlaceholder: true, forbiddenPayload: "ignored" }],
+      ["7-bit PM", `pass\x1b^ignored\x1b\\word=${tok}`, { expectPlaceholder: true, forbiddenPayload: "ignored" }],
+      ["7-bit SOS", `pass\x1bXignored\x1b\\word=${tok}`, { expectPlaceholder: true, forbiddenPayload: "ignored" }],
+      ["unterminated OSC", `pass\x1b]0;titleword=${tok}`, { expectPlaceholder: false, forbiddenPayload: "title" }],
+      ["unterminated OSC trailing", `password=${tok}\x1b]0;title`, { expectPlaceholder: true, forbiddenPayload: "title" }],
+      ["C1 DCS", `pass\x90ignored\x9cword=${tok}`, { expectPlaceholder: true, forbiddenPayload: "ignored" }],
+      ["C1 OSC", `pass\x9d0;title\x9cword=${tok}`, { expectPlaceholder: true, forbiddenPayload: "title" }],
+      ["C1 NEL", `pass\x85word=${tok}`, { expectPlaceholder: true }],
+      ["CSI >4 digits", `pass\x1b[12345mword=${tok}`, { expectPlaceholder: true }],
+      ["C1 CSI >4 digits", `pass\x9b12345mword=${tok}`, { expectPlaceholder: true }],
+      ["CSI + NUL", `pass\x1b[31\x00mword=${tok}`, { expectPlaceholder: true }],
+      ["C0 NUL", `pass\x00word=${tok}`, { expectPlaceholder: true }],
+      ["DEL", `pass\x7fword=${tok}`, { expectPlaceholder: true }],
+      ["ZWSP", `pass\u200bword=${tok}`, { expectPlaceholder: true }],
+      ["ZWNJ", `pass\u200cword=${tok}`, { expectPlaceholder: true }],
+      ["ZWJ", `pass\u200dword=${tok}`, { expectPlaceholder: true }],
+      ["BOM", `pass\ufeffword=${tok}`, { expectPlaceholder: true }],
+      ["bidi override", `pass\u202eword=${tok}`, { expectPlaceholder: true }],
+      ["soft hyphen", `pass\u00adword=${tok}`, { expectPlaceholder: true }],
+      ["CGJ", `pass\u034fword=${tok}`, { expectPlaceholder: true }],
+      ["ZWSP in ESC", `pass\x1b\u200b[31mword=${tok}`, { expectPlaceholder: true }],
     ];
-    for (const [label, input] of controlSplitCases) {
+    for (const [label, input, opts] of controlSplitCases) {
       const masked = vinciMaskSecrets(input);
       if (masked.includes(tok)) {
         failures.push(`#222 direct view [${label}] leaked secret: ${JSON.stringify(masked)}`);
+      }
+      if (opts.expectPlaceholder && !masked.includes("‹redacted›")) {
+        failures.push(`#222 direct view [${label}] missing redacted placeholder: ${JSON.stringify(masked)}`);
+      }
+      if (opts.forbiddenPayload && masked.includes(opts.forbiddenPayload)) {
+        failures.push(`#222 direct view [${label}] leaked control payload ${opts.forbiddenPayload}: ${JSON.stringify(masked)}`);
       }
       checks++;
     }

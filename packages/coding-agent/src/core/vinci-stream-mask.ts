@@ -2162,6 +2162,12 @@ function shapeAssistantEvent(source: Json): Json {
 	if (source.partial) shaped.partial = shapeMessage(source.partial);
 	if (source.message) shaped.message = shapeMessage(source.message);
 	if (source.error) shaped.error = shapeMessage(source.error);
+	if (source.toolCall?.type === "toolCall") {
+		shaped.toolCall =
+			source.type !== "toolcall_end" && source.partial && endedEarly(source.partial)
+				? maskCutCall(source.toolCall)
+				: maskCompletedPartial(source.toolCall);
+	}
 	return shaped;
 }
 

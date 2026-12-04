@@ -4053,4 +4053,17 @@ test("rpc #224: interrupted non-built-in tool call over-masks cut partial argume
 			assertCompleted(out, ["message_end", "turn_end", "agent_end"], `rpc #222 (${entry.shape})`);
 		});
 	}
+	test("rpc #222: standalone vinciMaskViewEvent shapes assistantMessageEvent.toolCall raw args", () => {
+		const rawJson = `{"note":"pass\\u001b[12345mword=${secret}"}`;
+		const call = { type: "toolCall", id: "c-view", name: "extension_tool", arguments: JSON.parse(rawJson), partialJson: rawJson };
+		const msg = assistant([call], "toolUse");
+		const masked = vinciMaskViewEvent({
+			type: "message_update",
+			message: msg,
+			assistantMessageEvent: { type: "toolcall_end", contentIndex: 0, toolCall: call, partial: msg },
+		});
+		const serial = JSON.stringify(masked);
+		assert.ok(!serial.includes(secret), "vinciMaskViewEvent must not leak secret in assistantMessageEvent.toolCall");
+		assert.ok(serial.includes(PLACEHOLDER), "vinciMaskViewEvent must mask assistantMessageEvent.toolCall");
+	});
 }

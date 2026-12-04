@@ -1165,8 +1165,9 @@ export function normalisationBypassCases() {
 	return {
 		secret,
 		textAndToolCases: [
-			// Shape 1: DCS, APC, PM, SOS strings (7-bit)
+			// Shape 1: DCS, APC, PM, SOS strings (7-bit), including BEL inside payload
 			{ shape: "1-dcs", label: "7-bit DCS string inside assignment", text: `pass\x1bPignored\x1b\\word=${secret}`, expectsPlaceholder: true, testTool: true },
+			{ shape: "1-dcs-bel", label: "7-bit DCS with embedded BEL before ST", text: `pass\x1bPfoo\x07ignored\x1b\\word=${secret}`, expectsPlaceholder: true, testTool: true },
 			{ shape: "1-apc", label: "7-bit APC string inside assignment", text: `pass\x1b_ignored\x1b\\word=${secret}`, expectsPlaceholder: true, testTool: true },
 			{ shape: "1-pm", label: "7-bit PM string inside assignment", text: `pass\x1b^ignored\x1b\\word=${secret}`, expectsPlaceholder: true, testTool: true },
 			{ shape: "1-sos", label: "7-bit SOS string inside assignment", text: `pass\x1bXignored\x1b\\word=${secret}`, expectsPlaceholder: true, testTool: true },
@@ -1180,9 +1181,10 @@ export function normalisationBypassCases() {
 			{ shape: "3-c1-pm", label: "8-bit C1 PM string inside assignment", text: `pass\x9eignored\x9cword=${secret}`, expectsPlaceholder: true, testTool: true },
 			{ shape: "3-c1-apc", label: "8-bit C1 APC string inside assignment", text: `pass\x9fignored\x9cword=${secret}`, expectsPlaceholder: true, testTool: true },
 			{ shape: "3-c1-nel", label: "8-bit C1 NEL inside assignment", text: `pass\x85word=${secret}`, expectsPlaceholder: true, testTool: true },
-			// Shape 4: CSI sequences with a parameter longer than four digits
+			// Shape 4: CSI sequences with a parameter longer than four digits or NUL in parameter
 			{ shape: "4-csi-5digit", label: "7-bit CSI with >4 digit parameter", text: `pass\x1b[12345mword=${secret}`, expectsPlaceholder: true, testTool: true },
 			{ shape: "4-csi-c1-long", label: "8-bit C1 CSI with >4 digit parameter", text: `pass\x9b12345;67890mword=${secret}`, expectsPlaceholder: true, testTool: true },
+			{ shape: "4-csi-nul", label: "7-bit CSI with NUL in parameter", text: `pass\x1b[31\x00mword=${secret}`, expectsPlaceholder: true, testTool: true },
 			// Shape 5: Lone C0 control bytes and DEL
 			{ shape: "5-c0-nul", label: "lone C0 NUL byte inside assignment", text: `pass\x00word=${secret}`, expectsPlaceholder: true, testTool: true },
 			{ shape: "5-c0-bs", label: "lone C0 BS byte inside assignment", text: `pass\x08word=${secret}`, expectsPlaceholder: true, testTool: true },
@@ -1202,6 +1204,7 @@ export function normalisationBypassCases() {
 			{ shape: "7-json-sgr", label: "JSON-escaped CSI SGR in custom tool raw args", rawJson: `{"note":"pass\\u001b[31mword=${secret}"}` },
 			{ shape: "7-json-csi-long", label: "JSON-escaped >4 digit CSI in custom tool raw args", rawJson: `{"note":"pass\\u001b[12345mword=${secret}"}` },
 			{ shape: "7-json-dcs", label: "JSON-escaped DCS string in custom tool raw args", rawJson: `{"note":"pass\\u001bPignored\\u001b\\\\word=${secret}"}` },
+			{ shape: "7-json-dcs-bel", label: "JSON-escaped DCS with embedded BEL in custom tool raw args", rawJson: `{"note":"pass\\u001bPfoo\\u0007bar\\u001b\\\\word=${secret}"}` },
 			{ shape: "7-json-zwsp", label: "JSON-escaped U+200B in custom tool raw args", rawJson: `{"note":"pass\\u200bword=${secret}"}` },
 		],
 	};

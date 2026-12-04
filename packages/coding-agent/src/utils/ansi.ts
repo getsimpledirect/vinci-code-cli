@@ -61,29 +61,33 @@ export function stripAnsi(value: string): string {
 	return value.replace(regex, "");
 }
 
-const VINCI_CONTROL_STRING_RE = /(?:\x1b[PX\]^_]|[\x90\x98\x9d\x9e\x9f])[\s\S]*?(?:\x1b\\|\x07|\x9c|$)/g;
+const VINCI_CONTROL_STRING_RE =
+	/(?:\x1b\]|\x9d)[\s\S]*?(?:\x1b\\|\x07|\x9c|$)|(?:\x1b[PX^_]|[\x90\x98\x9e\x9f])[\s\S]*?(?:\x1b\\|\x9c|$)/g;
 const VINCI_CONTROL_STRING_INTRODUCER_RE = /\x1b[PX\]^_]|[\x90\x98\x9d\x9e\x9f]/;
 const VINCI_CSI_RE = /(?:\x1b\[|\x9b)[\x30-\x3f]*[\x20-\x2f]*(?:[\x40-\x7e]|$)/g;
 const VINCI_LONE_CONTROL_RE = /[\x00-\x08\x0b-\x1f\x7f-\x9f]/g;
 const VINCI_CONTROL_FAST_RE = /[\x00-\x08\x0b-\x1f\x7f-\x9f]/;
 const VINCI_ZERO_WIDTH_FORMAT_RE = /(?:\p{Cf}|\u034f)/gu;
+const VINCI_PRE_CONTROL_STRIP_RE = /(?:\x00|\p{Cf}|\u034f)/gu;
 const VINCI_FAST_MASK_NORMALISE_RE = /(?:[\x00-\x08\x0b-\x1f\x7f-\x9f\p{Cf}]|\u034f)/u;
 
 /** Whether `text` contains a 7-bit or 8-bit DCS/SOS/OSC/PM/APC control string introducer. */
 export function vinciHasControlString(text: string): boolean {
 	if (!VINCI_CONTROL_FAST_RE.test(text)) return false;
-	return VINCI_CONTROL_STRING_INTRODUCER_RE.test(text.replace(VINCI_ZERO_WIDTH_FORMAT_RE, ""));
+	return VINCI_CONTROL_STRING_INTRODUCER_RE.test(text.replace(VINCI_PRE_CONTROL_STRIP_RE, ""));
 }
 
 /**
- * [vinci] Text with terminal control strings and control bytes removed: 7-bit & 8-bit DCS/SOS/OSC/PM/APC
- * strings (terminated or unterminated), 7-bit & 8-bit CSI sequences with arbitrary parameter lengths,
- * stripVTControlCharacters/stripAnsi, and remaining lone C0 controls (except tab/LF), DEL, and C1 bytes.
+ * [vinci] Text with terminal control strings and control bytes removed: NUL first (terminals ignore NUL inside
+ * CSI/control parameters), then 7-bit & 8-bit OSC (BEL/ST/EOF-terminated) and DCS/SOS/PM/APC (ST/EOF-terminated),
+ * 7-bit & 8-bit CSI sequences with arbitrary parameter lengths, stripVTControlCharacters/stripAnsi, and remaining
+ * lone C0 controls (except tab/LF), DEL, and C1 bytes.
  */
 export function vinciStripControlText(text: string): string {
 	if (!VINCI_CONTROL_FAST_RE.test(text)) return text;
+	const noNul = text.replace(/\x00/g, "");
 	return stripAnsi(
-		stripVTControlCharacters(text.replace(VINCI_CONTROL_STRING_RE, "").replace(VINCI_CSI_RE, "")),
+		stripVTControlCharacters(noNul.replace(VINCI_CONTROL_STRING_RE, "").replace(VINCI_CSI_RE, "")),
 	).replace(VINCI_LONE_CONTROL_RE, "");
 }
 
