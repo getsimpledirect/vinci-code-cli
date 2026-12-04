@@ -509,7 +509,7 @@ export function destructiveFindRootTargets(command: string): string[][] {
 }
 
 const COMMAND_PREFIX = /^(?:(?:[A-Za-z_][A-Za-z0-9_]*=(?:[^\s]+|"[^"]*"|'[^']*'))\s+)*(?:sudo\s+)?(?:command\s+)?/i;
-const FILE_REDIRECT = /(?<![0-9&>])>>?(?!\s*(?:\/dev\/null\b|&))\s*\S/;
+const FILE_REDIRECT = /(?<![0-9&>])>>?(?!\s*(?:\/dev\/null\b|&)|\()\s*\S/;
 // The clobber form `>|` (also `2>|`) and stdout+stderr `&>`/`&>>`, matched as whole operators so
 // `>| /dev/null` and `&>> /dev/null` stay allowed like `> /dev/null`; `&>&2` duplicates, not writes.
 // It runs on text whose escaped characters are masked (see clobberOrBothRedirectWrite), so `\&>` is
@@ -742,7 +742,9 @@ function extractHeredocSubstitutions(
       }
       if (ch === "`") {
         const closed = frames.pop()!;
-        if (frames.length === 0) nested.push(decodeBacktickBody(body.slice(closed.contentStart, i), false));
+        if (!frames.some((outer) => outer.close === ")" || outer.close === "`")) {
+          nested.push(decodeBacktickBody(body.slice(closed.contentStart, i), false));
+        }
         i++;
         continue;
       }
@@ -772,7 +774,9 @@ function extractHeredocSubstitutions(
       if (ahead.text.startsWith(frame.close)) {
         const end = ahead.ends[frame.close.length - 1];
         const closed = frames.pop()!;
-        if (frames.length === 0 && closed.close === ")") nested.push(body.slice(closed.contentStart, i));
+        if (closed.close === ")" && !frames.some((outer) => outer.close === ")" || outer.close === "`")) {
+          nested.push(body.slice(closed.contentStart, i));
+        }
         i = end;
         continue;
       }
@@ -909,7 +913,12 @@ function shellWriteTokens(command: string, depth: number): {
       current.redirects.push({ op: redirect, target: value });
       if (redirect === "<<" || redirect === "<<-") heredocs.push({ delimiter: value, stripTabs: redirect === "<<-", quoted });
       redirect = undefined;
-    } else if (current.words.length === 0 && current.redirects.length === 0 && !quoted && COMPOUND_INTRODUCERS.has(value)) {
+    } else if (
+      current.redirects.length === 0 &&
+      !quoted &&
+      COMPOUND_INTRODUCERS.has(value) &&
+      (current.words.length === 0 || (current.words[0] === "time" && current.words.slice(1).every((w) => w === "-p")))
+    ) {
       // Compound introducers (`{`, `!`, `if`, `then`, …) precede another command word in the same slice.
     } else {
       current.words.push(value);
@@ -1347,7 +1356,16 @@ function perlHasInPlace(words: readonly string[]): boolean {
         if (j === word.length - 1) i++;
         break;
       }
-      if ("MmFdDx0lCV".includes(ch)) break;
+      // `-0` and `-l` take only optional octal digits; `-d` and `-V` take a value only after `:`.
+      if (ch === "0" || ch === "l") {
+        while (j + 1 < word.length && word[j + 1] >= "0" && word[j + 1] <= "7") j++;
+        continue;
+      }
+      if (ch === "d" || ch === "V") {
+        if (word[j + 1] === ":") break;
+        continue;
+      }
+      if ("MmFDxC".includes(ch)) break;
     }
   }
   return false;
