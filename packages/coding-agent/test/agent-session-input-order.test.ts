@@ -314,4 +314,33 @@ describe("AgentSession prompt submission order (#188)", () => {
 		expect(outerPreflight).toEqual([false]);
 		expect(harness.faux.callCount).toBe(0);
 	});
+
+	it("delivers an agent_end followUp from a nested plain prompt before returning to the outer prompt", async () => {
+		let queuedFromInnerAgentEnd = false;
+		harness = await createHarnessWithExtensions({
+			responses: ["inner done", "from-inner-agent-end done", "outer done"],
+			extensionFactories: [
+				(pi) => {
+					pi.on("input", async (event) => {
+						if (event.text === "Outer") {
+							await harness?.session.prompt("Inner");
+						}
+					});
+					pi.on("agent_end", async (event) => {
+						if (!event.willRetry && !queuedFromInnerAgentEnd) {
+							queuedFromInnerAgentEnd = true;
+							await harness?.session.prompt("FromInnerAgentEnd", { streamingBehavior: "followUp" });
+						}
+					});
+				},
+			],
+		});
+
+		await within(harness.session.prompt("Outer"));
+		await within(harness.session.agent.waitForIdle());
+
+		expect(harness.faux.callCount).toBe(3);
+		expect(userTexts(harness)).toEqual(["Inner", "FromInnerAgentEnd", "Outer"]);
+		expect(harness.session.pendingMessageCount).toBe(0);
+	});
 });

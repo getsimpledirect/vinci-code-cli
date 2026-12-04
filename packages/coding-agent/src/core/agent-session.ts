@@ -1453,12 +1453,12 @@ export class AgentSession {
 				}
 			}
 
-			// Nested plain prompt (no streamingBehavior) gets its own preflight scope so any
-			// follow-ups queued from its own input/before_agent_start attach to it, not the outer
-			// prompt (#188).
+			// Nested plain prompt (no streamingBehavior) gets its own isolated preflight token so
+			// follow-ups queued from its own input/before_agent_start attach to it, while its
+			// subsequent agent_end handlers (once _activePromptPreflight is restored) do not match
+			// the suspended outer preflight and still avoid deadlocking on _promptPreflightTail (#188).
 			const childState: PromptPreflightState = { token: {}, nested: [] };
-			const childChain = new Set(store);
-			childChain.add(childState.token);
+			const childChain = new Set<object>([childState.token]);
 			this._activePromptPreflight = childState;
 			let runPromise: Promise<void> | undefined;
 			let caughtError: { error: unknown } | undefined;
