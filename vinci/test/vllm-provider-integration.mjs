@@ -24,10 +24,10 @@
 // stays green. That is not hypothetical -- it happened here, and only an end-to-end run caught it.
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
-import { dirname, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createJiti } from "jiti/static";
 
@@ -194,30 +194,64 @@ const probeServer = createServer((req, res) => {
         capturedBodies.push(null);
       }
     }
-    res.writeHead(400, { "Content-Type": "application/json" });
+    res.writeHead(400, { "Content-Type": "application/json", Connection: "close" });
     res.end(JSON.stringify({ error: { message: "stubbed vllm probe" } }));
   });
 });
-await new Promise((resolveListen, rejectListen) => {
-  probeServer.once("error", rejectListen);
-  probeServer.listen(0, "127.0.0.1", resolveListen);
-});
-const probeAddress = probeServer.address();
-assert.ok(probeAddress && typeof probeAddress === "object", "stubbed vLLM probe server must bind an address");
-const agentDir = mkdtempSync(resolve(tmpdir(), "vinci-vllm-test-"));
+
+let probeRoot;
 let reached;
+let spawnedPid;
+const terminateChildGroup = (pid, signal) => {
+  if (!pid) return;
+  try {
+    if (process.platform !== "win32") process.kill(-pid, signal);
+    else process.kill(pid, signal);
+  } catch {
+    // Already exited.
+  }
+};
+
 try {
+  await new Promise((resolveListen, rejectListen) => {
+    probeServer.once("error", rejectListen);
+    probeServer.listen(0, "127.0.0.1", resolveListen);
+  });
+  const probeAddress = probeServer.address();
+  assert.ok(probeAddress && typeof probeAddress === "object", "stubbed vLLM probe server must bind an address");
+
+  probeRoot = mkdtempSync(join(tmpdir(), "vinci-vllm-test-"));
+  const probeHome = join(probeRoot, "home");
+  const probeAgentDir = join(probeRoot, "agent");
+  const probeTmpDir = join(probeRoot, "tmp");
+  mkdirSync(probeHome, { recursive: true });
+  mkdirSync(probeAgentDir, { recursive: true });
+  mkdirSync(probeTmpDir, { recursive: true });
+
+  const {
+    VINCI_ENV: _ignoredEnv,
+    VINCI_HOME: _ignoredHome,
+    VINCI_CODING_AGENT_DIR: _ignoredVinciAgentDir,
+    PI_CODING_AGENT_DIR: _ignoredPiAgentDir,
+    HOME: _ignoredHostHome,
+    ...probeBaseEnv
+  } = process.env;
+
   reached = await new Promise((resolveSpawn, rejectSpawn) => {
-    const child = spawn("bash", [launcher, "-p", "hi"], {
+    const child = spawn("bash", [launcher, "--no-session", "-p", "hi"], {
       cwd: root,
+      detached: process.platform !== "win32",
       stdio: ["ignore", "pipe", "pipe"],
       env: {
-        ...process.env,
+        ...probeBaseEnv,
+        HOME: probeHome,
+        TMPDIR: probeTmpDir,
+        VINCI_CODING_AGENT_DIR: probeAgentDir,
+        PI_CODING_AGENT_DIR: probeAgentDir,
         VINCI_PROVIDER: "vllm",
         VINCI_MODEL: MODEL_ID,
         VLLM_API_KEY: "k",
         VLLM_BASE_URL: `http://127.0.0.1:${probeAddress.port}/v1`,
-        VINCI_AGENT_DIR: agentDir,
         VINCI_SOURCE_CLI: "1",
         VINCI_NO_BOOTSTRAP_HEAL: "1",
         VINCI_TOOL_BOOTSTRAP: "0",
@@ -227,9 +261,11 @@ try {
         VINCI_NO_VERIFY: "1",
       },
     });
+    spawnedPid = child.pid;
     let stdout = "";
     let stderr = "";
     let timedOut = false;
+    let killTimer;
     child.stdout.on("data", (chunk) => {
       stdout += String(chunk);
     });
@@ -238,20 +274,30 @@ try {
     });
     const timer = setTimeout(() => {
       timedOut = true;
-      child.kill("SIGKILL");
+      terminateChildGroup(child.pid, "SIGTERM");
+      killTimer = setTimeout(() => terminateChildGroup(child.pid, "SIGKILL"), 2_000);
+      killTimer.unref?.();
     }, 30_000);
     child.once("error", (error) => {
       clearTimeout(timer);
+      if (killTimer) clearTimeout(killTimer);
       rejectSpawn(error);
     });
     child.once("close", (status) => {
       clearTimeout(timer);
+      if (killTimer) clearTimeout(killTimer);
       resolveSpawn({ status, stdout, stderr, timedOut });
     });
   });
 } finally {
-  await new Promise((resolveClose) => probeServer.close(() => resolveClose()));
-  rmSync(agentDir, { recursive: true, force: true });
+  terminateChildGroup(spawnedPid, "SIGKILL");
+  if (probeServer.listening) {
+    probeServer.closeAllConnections?.();
+    await new Promise((resolveClose) => probeServer.close(() => resolveClose()));
+  }
+  if (probeRoot) {
+    rmSync(probeRoot, { recursive: true, force: true });
+  }
 }
 assert.equal(reached.timedOut, false, `stubbed vLLM probe timed out: ${reached.stderr}`);
 assert.notEqual(reached.status, 2, `launcher refused a fully-configured vllm lane: ${reached.stderr}`);
