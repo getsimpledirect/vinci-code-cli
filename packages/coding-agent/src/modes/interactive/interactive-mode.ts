@@ -5241,6 +5241,8 @@ export class InteractiveMode {
 					void this.updateAvailableProviderCount();
 				},
 				() => done(),
+				// [vinci] Open on the non-saving "Cancel" option so bare Enter never saves a preference change.
+				{ initialIndex: 1 },
 			);
 			return { component: selector, focus: selector };
 		});
