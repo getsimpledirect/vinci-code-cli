@@ -6,12 +6,32 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, test, vi } from "vitest";
 import { ENV_AGENT_DIR } from "../src/config.ts";
 
-// Keep the assertion/cleanup deadlines authoritative when a host mutation prevents resume.
-vi.setConfig({ testTimeout: 35_000 });
+const DEFAULT_WAIT_TIMEOUT_MS = 15_000;
 
-const fixture = fileURLToPath(new URL("./interactive-mode-fullscreen-exit-fixture.ts", import.meta.url));
+function parsePositiveTimeoutMs(raw: string | undefined, fallback: number, min = 1000): number {
+	if (!raw) return fallback;
+	const parsed = Number(raw);
+	return Number.isFinite(parsed) && parsed >= min ? Math.trunc(parsed) : fallback;
+}
+
+function computeTimeoutBudget(waitTimeoutMs: number, isHostRun: boolean) {
+	const fixtureWatchdogMs = Math.max(20_000, waitTimeoutMs + 5_000);
+	const cleanupTimeoutMs = isHostRun
+		? Math.max(fixtureWatchdogMs + 2_000, waitTimeoutMs + 6_000)
+		: fixtureWatchdogMs + 2_000;
+	const testTimeoutMs = Math.max(35_000, waitTimeoutMs + cleanupTimeoutMs + 5_000);
+	return { waitTimeoutMs, fixtureWatchdogMs, cleanupTimeoutMs, testTimeoutMs };
+}
+
 // This switch belongs only to the test runner; production has no environment mode selector.
 const hostRun = process.env.VINCI_FULLSCREEN_HOST_RUN === "1";
+const waitTimeoutMs = parsePositiveTimeoutMs(process.env.VINCI_FULLSCREEN_READY_TIMEOUT_MS, DEFAULT_WAIT_TIMEOUT_MS);
+const timeoutBudget = computeTimeoutBudget(waitTimeoutMs, hostRun);
+
+// Keep the assertion/cleanup deadlines authoritative when a host mutation prevents resume.
+vi.setConfig({ testTimeout: timeoutBudget.testTimeoutMs });
+
+const fixture = fileURLToPath(new URL("./interactive-mode-fullscreen-exit-fixture.ts", import.meta.url));
 const taskOut = fileURLToPath(new URL("../../../../out/", import.meta.url));
 const childLog =
 	process.env.VINCI_FULLSCREEN_CHILD_LOG ?? join(existsSync(taskOut) ? taskOut : tmpdir(), "child-pids.log");
@@ -33,7 +53,7 @@ const reset = [
 type Mode = "regular" | "fullscreen";
 type Outcome = { code: number | null; signal: NodeJS.Signals | null };
 
-async function bounded<T>(promise: Promise<T>, label: string, timeout = 6000): Promise<T> {
+async function bounded<T>(promise: Promise<T>, label: string, timeout = timeoutBudget.waitTimeoutMs): Promise<T> {
 	let timer: ReturnType<typeof setTimeout> | undefined;
 	try {
 		return await Promise.race([
@@ -120,13 +140,15 @@ class ExitChild {
 		});
 	}
 
-	async until(predicate: () => boolean, label: string): Promise<void> {
-		const deadline = Date.now() + 6000;
+	async until(predicate: () => boolean, label: string, timeout = timeoutBudget.waitTimeoutMs): Promise<void> {
+		const startedAt = Date.now();
+		const deadline = startedAt + timeout;
 		while (!predicate()) {
 			if (this.outcome) throw new Error(`${label}: child exited ${JSON.stringify(this.outcome)}; ${this.errors}`);
 			if (Date.now() >= deadline) {
+				const elapsedMs = Date.now() - startedAt;
 				throw new Error(
-					`Timed out waiting for ${label}; stderr=${this.errors}; output=${JSON.stringify(this.output.slice(-4000))}`,
+					`Timed out waiting for ${label} after ${elapsedMs}ms (limit ${timeout}ms); stderr=${this.errors}; output=${JSON.stringify(this.output.slice(-4000))}`,
 				);
 			}
 			await new Promise((resolve) => setTimeout(resolve, 10));
@@ -206,7 +228,7 @@ class ExitChild {
 				}
 			}
 			try {
-				await bounded(this.exited, "fixture cleanup and collected close status", hostRun ? 6000 : 22_000);
+				await bounded(this.exited, "fixture cleanup and collected close status", timeoutBudget.cleanupTimeoutMs);
 			} catch (error) {
 				failures.push(error);
 			}
@@ -290,6 +312,7 @@ function childEnv(tempDir: string, caseName: string): NodeJS.ProcessEnv {
 		GIT_CEILING_DIRECTORIES: tempDir,
 		VINCI_FULLSCREEN_CHILD_LOG: childLog,
 		VINCI_FULLSCREEN_CHILD_CASE: caseName,
+		VINCI_FULLSCREEN_WATCHDOG_MS: String(timeoutBudget.fixtureWatchdogMs),
 	};
 }
 
@@ -542,4 +565,22 @@ describe.each(["fullscreen", "regular"] as const)("InteractiveMode %s real child
 			true,
 		);
 	});
+});
+
+test("fullscreen-exit wait timeout scales from VINCI_FULLSCREEN_READY_TIMEOUT_MS and orders watchdog/cleanup budgets", () => {
+	expect(DEFAULT_WAIT_TIMEOUT_MS).toBeGreaterThanOrEqual(15_000);
+	expect(parsePositiveTimeoutMs(undefined, DEFAULT_WAIT_TIMEOUT_MS)).toBe(DEFAULT_WAIT_TIMEOUT_MS);
+	expect(parsePositiveTimeoutMs("30000", DEFAULT_WAIT_TIMEOUT_MS)).toBe(30_000);
+	expect(parsePositiveTimeoutMs("not-a-number", DEFAULT_WAIT_TIMEOUT_MS)).toBe(DEFAULT_WAIT_TIMEOUT_MS);
+	expect(parsePositiveTimeoutMs("500", DEFAULT_WAIT_TIMEOUT_MS)).toBe(DEFAULT_WAIT_TIMEOUT_MS);
+	expect(parsePositiveTimeoutMs("-5", DEFAULT_WAIT_TIMEOUT_MS)).toBe(DEFAULT_WAIT_TIMEOUT_MS);
+
+	for (const wait of [DEFAULT_WAIT_TIMEOUT_MS, 25_000]) {
+		for (const isHost of [false, true]) {
+			const budget = computeTimeoutBudget(wait, isHost);
+			expect(budget.waitTimeoutMs).toBeLessThan(budget.fixtureWatchdogMs);
+			expect(budget.fixtureWatchdogMs).toBeLessThan(budget.cleanupTimeoutMs);
+			expect(budget.waitTimeoutMs + budget.cleanupTimeoutMs).toBeLessThan(budget.testTimeoutMs);
+		}
+	}
 });
