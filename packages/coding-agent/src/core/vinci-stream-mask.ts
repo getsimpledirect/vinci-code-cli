@@ -55,9 +55,9 @@
  * one delta, the masked JSON of the parsed arguments (the masker the final arguments go through). A call
  * of any other tool releases at its end one delta too: the masked JSON of its held argument text when that
  * text parses (so a value is masked by its property name, as the final arguments are), otherwise only the
- * placeholder; its arguments are the call's arguments as given at its end. A built-in call that ends any
- * other way releases the masked JSON of its argument text when that text parses, and otherwise only the
- * placeholder. Until then its partial argument text is empty and its partial `arguments` are `{}`. A call
+ * placeholder; its arguments are the call's arguments as given at its end. A call of any tool that ends any
+ * other way (interrupted or early-ended) over-masks its arguments and releases the masked JSON of its argument
+ * text when that text parses (for built-in tools), or only the placeholder. Until then its partial argument text is empty and its partial `arguments` are `{}`. A call
  * whose name has not arrived yet is held the same way, and a call that ends with no name is released
  * masked. A tool-name synonym of a built-in tool (which the agent loop folds onto the tool only when the
  * stream ends) is classified as that tool from the moment the name is known. A completed call of any tool
@@ -83,7 +83,7 @@
  * and String, Number and Boolean objects (of any realm) are written as their own values, read with the
  * prototype's valueOf (an own override is not called), and an own `__proto__` key is kept.
  * `vinciMaskViewEvent` / `vinciMaskViewMessage` / `vinciMaskViewEntry` / `vinciMaskViewTree` first show interrupted
- * and early-ended built-in calls over-masked, retained partial
+ * and early-ended calls over-masked, retained partial
  * argument text replaced and tool output joined, then apply it.
  */
 
@@ -499,16 +499,26 @@ function unboxed(value: Json): Json {
  * Iterative, so that a deep session tree cannot exhaust the stack; a shared object is masked once, and a cycle
  * stays a cycle (which JSON.stringify then refuses, as it refuses the raw value).
  */
+const MAX_TO_JSON_EXPANSIONS = 10_000;
+const EMPTY_HOOK_ANCESTORS: ReadonlyMap<object, Json> = new Map();
+
 export function vinciMaskStreamJson(value: unknown): unknown {
 	const memo = new Map<object, Map<string, unknown>>();
-	const pending: { source: Json; target: Json; name: string }[] = [];
-	const visit = (entry: unknown, key: string, name: string): unknown => {
+	const pending: { source: Json; target: Json; name: string; hookAncestors: ReadonlyMap<object, Json> }[] = [];
+	let toJsonCalls = 0;
+	const visit = (entry: unknown, key: string, name: string, hookAncestors: ReadonlyMap<object, Json>): unknown => {
 		let current: Json = entry;
+		let hookSource: object | undefined;
 		if (
 			current !== null &&
 			(typeof current === "object" || typeof current === "function") &&
 			typeof current.toJSON === "function"
 		) {
+			if (hookAncestors.has(current)) return hookAncestors.get(current);
+			if (++toJsonCalls > MAX_TO_JSON_EXPANSIONS) {
+				throw new RangeError("Maximum toJSON expansion limit exceeded");
+			}
+			hookSource = current;
 			current = current.toJSON(key);
 		}
 		if (typeof current === "function") return DROPPED;
@@ -530,20 +540,26 @@ export function vinciMaskStreamJson(value: unknown): unknown {
 			memo.set(current, seen);
 		}
 		seen.set(inherited, target);
-		pending.push({ source: current, target, name: inherited });
+		const nextHooks = hookSource ? new Map(hookAncestors).set(hookSource, target) : hookAncestors;
+		pending.push({ source: current, target, name: inherited, hookAncestors: nextHooks });
 		return target;
 	};
-	const root = visit(value, "", "");
+	const root = visit(value, "", "", EMPTY_HOOK_ANCESTORS);
 	while (pending.length > 0) {
-		const { source, target, name } = pending.pop() as { source: Json; target: Json; name: string };
+		const { source, target, name, hookAncestors } = pending.pop() as {
+			source: Json;
+			target: Json;
+			name: string;
+			hookAncestors: ReadonlyMap<object, Json>;
+		};
 		if (Array.isArray(source)) {
 			for (let at = 0; at < source.length; at++) {
-				const shown = visit(source[at], String(at), name);
+				const shown = visit(source[at], String(at), name, hookAncestors);
 				target[at] = shown === DROPPED ? null : shown;
 			}
 		} else {
 			for (const [key, entry] of Object.entries(source)) {
-				const shown = visit(entry, key, name || key);
+				const shown = visit(entry, key, name || key, hookAncestors);
 				if (shown === DROPPED) continue;
 				// An own "__proto__" key is defined: assigning it would set the target's prototype instead.
 				if (key === "__proto__") {
@@ -1034,15 +1050,15 @@ function closedValueStrings(block: Json): Set<string> {
 
 /**
  * A completed call's retained partial argument text (`partialJson` / `partialArgs`, a non-empty string): the
- * masked JSON of its arguments, the text its released delta carries. A built-in call whose text is not
- * complete JSON is shown as cut (maskCutCall); a call of any other tool whose text is not complete JSON
- * carries the placeholder there (its arguments are kept, and masked by the writer). Other blocks, an empty
- * text and an interrupted call's placeholder are kept as given (the same object when nothing changes).
+ * masked JSON of its arguments, the text its released delta carries. A call of any tool whose text is not
+ * complete JSON is shown as cut (maskCutCall: arguments over-masked and partial text replaced by the
+ * placeholder). Other blocks, an empty text and an interrupted call's placeholder are kept as given (the
+ * same object when nothing changes).
  */
 function maskCompletedPartial(block: Json): Json {
 	if (block?.type !== "toolCall") return block;
 	const builtIn = viewMasksCall(block);
-	if (builtIn && isCutCall(block)) return maskCutCall(block);
+	if (isCutCall(block)) return maskCutCall(block);
 	let shown = block;
 	for (const field of ["partialJson", "partialArgs"]) {
 		const text = block[field];
@@ -1533,8 +1549,9 @@ export class VinciStreamMask {
 	private markInterrupted(message: Json): void {
 		if (!isAssistant(message)) return;
 		message.content.forEach((block: Json, index: number) => {
-			if (block?.type !== "toolCall" || (!this.fallback && !viewMasksCall(block))) return;
+			if (block?.type !== "toolCall") return;
 			const state = this.tools.get(index);
+			if (!this.fallback && !viewMasksCall(block) && !state && !endedEarly(message) && !isCutCall(block)) return;
 			// A built-in call with no state of its own, whose state took fallback text, or that went out at a bound
 			// is interrupted too; after a tool event that named no call, every call of the message is.
 			if (!this.fallback && state && state.released && !state.guessed && !state.bounded) return;
@@ -1643,23 +1660,25 @@ export class VinciStreamMask {
 	 * otherwise only the placeholder; its arguments are the call's arguments as given at its end. Text the
 	 * fallback took is not released. Returns the released delta (empty when no argument text was streamed).
 	 */
-	private releaseOther(state: ToolCallState, block: Json, ended?: unknown): string {
+	private releaseOther(state: ToolCallState, _block: Json, ended?: unknown): string {
 		if (state.released) return "";
 		if (state.guessed) return this.dropGuessed(state);
 		state.released = true;
 		state.metadata.clear();
-		state.arguments = ended ?? block.arguments;
-		if (state.raw === "") state.shown = "";
-		else {
-			let parsed: unknown;
-			let parses = true;
-			try {
-				parsed = JSON.parse(state.raw);
-			} catch {
-				parses = false;
-			}
-			state.shown = parses ? JSON.stringify(vinciMaskStreamJson(parsed)) : UNPARSED_ARGUMENTS;
+		if (state.raw === "") {
+			state.shown = "";
+			state.arguments = ended ?? {};
+			return "";
 		}
+		let parsed: unknown;
+		let parses = true;
+		try {
+			parsed = JSON.parse(state.raw);
+		} catch {
+			parses = false;
+		}
+		state.arguments = ended ?? (parses ? parsed : {});
+		state.shown = parses ? JSON.stringify(vinciMaskStreamJson(parsed)) : UNPARSED_ARGUMENTS;
 		return state.shown;
 	}
 
@@ -2041,8 +2060,8 @@ function endedEarly(message: Json): boolean {
 }
 
 /**
- * A message shaped for the whole-object mask: in an assistant message, each built-in call is over-masked
- * when the message ended early; every other call carries the masked JSON of its arguments in place of any
+ * A message shaped for the whole-object mask: in an assistant message, each cut or early-ended call of any
+ * tool is over-masked (maskCutCall); every other call carries the masked JSON of its arguments in place of any
  * retained partial argument text (maskCompletedPartial); a tool result message's output is masked joined.
  * Other messages, and everything else, are unchanged here.
  */
@@ -2053,7 +2072,7 @@ function shapeMessage(message: Json): Json {
 	let changed = false;
 	const content = message.content.map((block: Json) => {
 		if (block?.type !== "toolCall") return block;
-		const shown = early && viewMasksCall(block) ? maskCutCall(block) : maskCompletedPartial(block);
+		const shown = early ? maskCutCall(block) : maskCompletedPartial(block);
 		if (shown !== block) changed = true;
 		return shown;
 	});

@@ -50,7 +50,7 @@ const src = resolve(here, "../../packages/coding-agent/src");
 const { runPrintMode, setPrintModeTerminatingForTest } = await import(resolve(src, "modes/print-mode.ts"));
 const { vinciMaskJson, vinciMaskSecrets } = await import(resolve(src, "core/vinci-mask-secrets.ts"));
 const { waitForRawStdoutBackpressure } = await import(resolve(src, "core/output-guard.ts"));
-const { VinciStreamMask } = await import(resolve(src, "core/vinci-stream-mask.ts"));
+const { VinciStreamMask, vinciMaskStreamJson } = await import(resolve(src, "core/vinci-stream-mask.ts"));
 
 const realWrite = process.stdout.write;
 
@@ -3126,4 +3126,90 @@ test("json: every remaining AgentEvent and AgentSessionEvent masks secrets and p
 	assert.equal(byType.auto_retry_end.success, false);
 	assert.equal(byType.auto_retry_end.attempt, 3);
 	assert.ok(byType.auto_retry_end.finalError.includes(PLACEHOLDER));
+});
+
+test("json #224: vinciMaskStreamJson breaks fresh-object toJSON cycles and bounds unbounded fresh chains", () => {
+	let cycleCalls = 0;
+	const cyclic = {
+		toJSON() {
+			cycleCalls++;
+			return { self: cyclic };
+		},
+	};
+	const maskedCyclic = vinciMaskStreamJson(cyclic);
+	assert.equal(cycleCalls, 1, "cycle-producing toJSON is expanded once");
+	assert.throws(() => JSON.stringify(maskedCyclic), TypeError, "preserved cycle fails JSON.stringify like raw input");
+
+	let chainCalls = 0;
+	const makeChain = () => ({
+		toJSON() {
+			chainCalls++;
+			return { next: makeChain() };
+		},
+	});
+	assert.throws(
+		() => vinciMaskStreamJson(makeChain()),
+		(error) => error instanceof RangeError && /toJSON/i.test(error.message),
+		"unbounded fresh-object toJSON chain fails with bounded RangeError instead of hanging",
+	);
+	assert.ok(chainCalls > 1 && chainCalls <= 10_001, `hook expansions bounded (${chainCalls})`);
+
+	// Positive controls: `toJSON() { return this; }` and shared sibling toJSON values still work normally.
+	const token = inlineToken();
+	const selfHook = { ok: "hello", secret: token, toJSON() { return this; } };
+	assert.deepEqual(vinciMaskStreamJson(selfHook), vinciMaskJson({ ok: "hello", secret: token }));
+
+	const shared = { toJSON: () => ({ secret: token, plain: "safe" }) };
+	assert.deepEqual(
+		vinciMaskStreamJson({ a: shared, b: shared }),
+		vinciMaskJson({ a: { secret: token, plain: "safe" }, b: { secret: token, plain: "safe" } }),
+	);
+});
+
+test("json #224: interrupted non-built-in tool call over-masks cut partial arguments", async () => {
+	const shortPrefix = "ghp_1234567890";
+	const partialJson = `{"note":"${shortPrefix}`;
+	const startMsg = {
+		role: "assistant",
+		content: [{ type: "toolCall", id: "call-custom-1", name: "extension_tool", arguments: {}, partialJson: "" }],
+		stopReason: "toolUse",
+		timestamp: 1,
+	};
+	const cutMsg = {
+		role: "assistant",
+		content: [
+			{
+				type: "toolCall",
+				id: "call-custom-1",
+				name: "extension_tool",
+				arguments: { note: shortPrefix },
+				partialJson,
+			},
+		],
+		stopReason: "aborted",
+		timestamp: 1,
+	};
+	const out = await runJson([
+		{ type: "message_start", message: startMsg },
+		{ type: "message_update", message: startMsg, assistantMessageEvent: { type: "toolcall_start", contentIndex: 0, partial: startMsg } },
+		{
+			type: "message_update",
+			message: cutMsg,
+			assistantMessageEvent: { type: "toolcall_delta", contentIndex: 0, delta: partialJson, partial: cutMsg },
+		},
+		{ type: "message_end", message: cutMsg },
+		{ type: "agent_end", messages: [cutMsg] },
+	]);
+	assert.equal(out.exitCode, 0);
+	assert.ok(!out.stdout.includes(shortPrefix), "cut prefix under non-secret key must not leak to stdout");
+	const endCall = out.events.find((e) => e.type === "message_end")?.message?.content?.[0];
+	assert.equal(endCall?.arguments?.note, PLACEHOLDER);
+	assert.equal(endCall?.partialJson, PLACEHOLDER);
+
+	// Positive control: completed non-built-in tool call retains plain arguments.
+	const fullJson = JSON.stringify({ note: "plain note" });
+	const { events } = toolCallEvents("extension_tool", fragmentsOf(fullJson, 5));
+	const completed = await runJson(events);
+	const completedEnd = completed.events.find((e) => e.type === "message_end")?.message?.content?.[0];
+	assert.deepEqual(completedEnd?.arguments, { note: "plain note" });
 });
