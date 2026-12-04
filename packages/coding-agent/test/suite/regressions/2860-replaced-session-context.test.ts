@@ -346,4 +346,59 @@ describe("regression #2860: replaced session callbacks", () => {
 		await runtime.session.prompt("/fresh-check");
 		expect(freshCommandRan).toBe(true);
 	});
+
+	it("short-circuits dedicated ExtensionRunner emitters on invalidated runners (#178)", async () => {
+		let releaseSuspended: (() => void) | undefined;
+		const suspended = new Promise<void>((resolve) => {
+			releaseSuspended = resolve;
+		});
+		let trailingToolCallRan = false;
+		let trailingMessageEndRan = false;
+		let handlerIndex = 0;
+
+		const { runtime } = await createRuntimeForTest((pi) => {
+			const instance = ++handlerIndex;
+			if (instance === 1) {
+				pi.on("tool_call", async () => {
+					await suspended;
+					return undefined;
+				});
+				pi.on("tool_call", () => {
+					trailingToolCallRan = true;
+					return { block: true, reason: "stale" };
+				});
+				pi.on("message_end", async () => {
+					await suspended;
+					return undefined;
+				});
+				pi.on("message_end", () => {
+					trailingMessageEndRan = true;
+					return { message: fauxAssistantMessage("stale replacement") };
+				});
+			}
+		}, []);
+
+		const oldRunner = runtime.session.extensionRunner;
+		const pendingToolCall = oldRunner.emitToolCall({
+			type: "tool_call",
+			toolName: "read",
+			toolCallId: "tc-1",
+			input: { path: "a" },
+		});
+		const seedMsg = fauxAssistantMessage("seed");
+		const pendingMessageEnd = oldRunner.emitMessageEnd({
+			type: "message_end",
+			message: seedMsg,
+		});
+
+		await runtime.session.reload();
+		releaseSuspended?.();
+
+		expect(await pendingToolCall).toBeUndefined();
+		expect(await pendingMessageEnd).toBeUndefined();
+		expect(trailingToolCallRan).toBe(false);
+		expect(trailingMessageEndRan).toBe(false);
+		expect(await oldRunner.emitContext([])).toEqual([]);
+		expect(await oldRunner.emitInput("hi", undefined, "interactive")).toEqual({ action: "continue" });
+	});
 });

@@ -1997,6 +1997,7 @@ const cases = {
         }
       },
     });
+    const oldRunner = f.session.extensionRunner;
     let completion;
     try {
       await assertWithin((async () => {
@@ -2014,6 +2015,8 @@ const cases = {
       })(), 9_000, `${name}: did not finish within 9 s`);
       const outcomesAfterB = f.outcomes();
       assert.ok(outcomesAfterB.length >= 1, `${name}: request B recorded its own outcome before A resumed`);
+      const oldRunnerErrors = [];
+      oldRunner.onError((err) => oldRunnerErrors.push(err));
       releaseDelivery();
       await assertWithin(Promise.resolve(completion), 2_000, `${name}: A completion did not settle after delivery release`);
       await delay(20);
@@ -2025,7 +2028,8 @@ const cases = {
         `${name}: stale runner must not append entries after reload`,
       );
       assert.deepEqual(f.outcomes(), outcomesAfterB, `${name}: stalled receipt from A must not append after B`);
-      assert.deepEqual(f.extensionErrors, [], `${name}: old runner must not run trailing receipt handler into stale errors`);
+      assert.deepEqual(oldRunnerErrors, [], `${name}: old runner must short-circuit before running trailing receipt handler into stale errors`);
+      assert.deepEqual(f.extensionErrors, [], `${name}: no extension errors emitted`);
     } finally {
       releaseDelivery();
       f.session.abortRetry();

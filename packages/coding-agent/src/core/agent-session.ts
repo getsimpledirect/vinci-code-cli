@@ -3194,15 +3194,18 @@ export class AgentSession {
 		this.syncQueueModesFromSettings();
 		resetApiProviders();
 		await this._resourceLoader.reload();
-		this._buildRuntime({
-			activeToolNames: this.getActiveToolNames(),
-			flagValues: previousFlagValues,
-			includeAllExtensionTools: true,
-		});
-		if (this._extensionRunner !== previousRunner) {
-			previousRunner.invalidate(undefined, {
-				skipRuntime: previousRunner.sharesRuntimeWith(this._extensionRunner),
+		try {
+			this._buildRuntime({
+				activeToolNames: this.getActiveToolNames(),
+				flagValues: previousFlagValues,
+				includeAllExtensionTools: true,
 			});
+		} finally {
+			if (this._extensionRunner !== previousRunner) {
+				previousRunner.invalidate(undefined, {
+					skipRuntime: previousRunner.sharesRuntimeWith(this._extensionRunner),
+				});
+			}
 		}
 
 		const hasBindings =
