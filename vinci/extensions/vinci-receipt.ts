@@ -161,7 +161,8 @@ function receiptWidget(outcome: Readonly<VinciTaskOutcome>, remoteVerdict?: Para
         wrapTextWithAnsi(trimIndent(text), Math.max(1, width - 2))
           .map((line) => theme.fg(color, "  ") + trimIndent(line));
       // From the outcome record itself: a focused pass beside a failed or unrun required check.
-      const partial = partialVerificationLine(outcome);
+      // Suppress when an applicable current remote pass already lifted the display badge to "✓ Done".
+      const partial = displayState === "DONE" ? undefined : partialVerificationLine(outcome);
       return [
         truncateToWidth(head, width, theme.fg("dim", "…")),
         ...(partial ? wrapIndented(theme.fg("warning", `  ${partial}`), "muted") : []),

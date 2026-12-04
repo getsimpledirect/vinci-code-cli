@@ -154,7 +154,7 @@ export type VerificationReservationDecision = {
   verifierFingerprint: string;
   fingerprintDiffers: boolean;
   upgradeAllowance: boolean;
-  refusal: "kept-passing" | "kept-failed-required" | "reserved-rerun" | undefined;
+  refusal: "kept-passing" | "kept-failed-required" | "kept-stale-required" | "reserved-rerun" | undefined;
 };
 
 /**
@@ -226,7 +226,7 @@ export function verificationReservationDecision({
     verificationState.variant === "normal" &&
     checkClass &&
     (verificationState.status === "passed" ||
-      verificationState.status === "stale") &&
+      (verificationState.status === "stale" && !verificationState.requiredCommand)) &&
     tool === "bash" &&
     vinciVerificationClassRank(checkClass) <= vinciVerificationClassRank(verificationState.checkClass) &&
     !contextualIdentityMatch
@@ -245,6 +245,19 @@ export function verificationReservationDecision({
     !contextualIdentityMatch
   ) {
     refusal = "kept-failed-required";
+  } else if (
+    // A stale required check after an edit (whether or not a narrower pass was memoized) still
+    // needs the required check rerun, so never advise writing a completion receipt.
+    mutationSucceeded &&
+    verificationState.variant === "normal" &&
+    checkClass &&
+    verificationState.status === "stale" &&
+    Boolean(verificationState.requiredCommand) &&
+    tool === "bash" &&
+    vinciVerificationClassRank(checkClass) <= vinciVerificationClassRank(verificationState.checkClass) &&
+    !contextualIdentityMatch
+  ) {
+    refusal = "kept-stale-required";
   } else if (
     mutationSucceeded &&
     verificationState.variant === "normal" &&
@@ -1385,6 +1398,14 @@ export default function (pi: ExtensionAPI) {
       return {
         block: true,
         reason: `The required check \`${requiredCommand}\` failed; a narrower check cannot replace it. Fix the failure or report it.`,
+      };
+    }
+
+    if (reservation.refusal === "kept-stale-required") {
+      const requiredCommand = vinciRequiredVerificationCommand(verificationState).trim();
+      return {
+        block: true,
+        reason: `The required check \`${requiredCommand}\` has not been rerun since the latest change; a narrower check cannot replace it. Rerun \`${requiredCommand}\` or report that it has not been run.`,
       };
     }
 

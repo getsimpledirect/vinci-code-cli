@@ -49,7 +49,9 @@ import {
   resetVinciMutationDigestObservation,
   resetVinciVerificationState,
   restoreVinciVerificationState,
+  restoreVinciVerificationStateWithMemo,
   scanVinciVerificationStateBranch,
+  snapshotVinciRequiredCheckMemo,
   vinciRequiredVerificationCommand,
   vinciVerificationCheckClass,
   vinciVerificationCommand,
@@ -2588,6 +2590,7 @@ export default function (pi: ExtensionAPI) {
     const command = String((event.input as { command?: unknown }).command ?? "").trim();
     const mutatingBashBefore = mutatingBashThisTurn;
     const stateBefore = getVinciVerificationState();
+    const memoBefore = snapshotVinciRequiredCheckMemo();
     const keepUndo = (recorded: boolean) => {
       let sessionId: string | undefined;
       try {
@@ -2606,7 +2609,7 @@ export default function (pi: ExtensionAPI) {
           if (recorded && !isDeepStrictEqual(parseVinciVerificationState(stateBefore), { ...stateBefore })) return false;
           mutatingBashThisTurn = mutatingBashBefore;
           if (!recorded) return true;
-          restoreVinciVerificationState(stateBefore);
+          restoreVinciVerificationStateWithMemo(stateBefore, memoBefore);
           persistVerificationState();
           return true;
         },

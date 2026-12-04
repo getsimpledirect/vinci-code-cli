@@ -4,11 +4,12 @@
 // the real verification state with scripted events; no model, no executed tools.
 // Uses only APIs that exist before the change, so the same file runs against the old code too.
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, resolve } from "node:path";
 import { test } from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { createJiti } from "jiti/static";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -17,6 +18,7 @@ const receipt = await loader.import(resolve(here, "../extensions/vinci-receipt.t
 const todo = await loader.import(resolve(here, "../extensions/vinci-todo.ts"), { default: false });
 const state = await loader.import(resolve(here, "../extensions/lib/verification-state.ts"), { default: false });
 const taskOutcome = await loader.import(resolve(here, "../extensions/lib/task-outcome.ts"), { default: false });
+const hardStop = await loader.import(resolve(here, "../extensions/lib/hard-stop.ts"), { default: false });
 
 const REQUIRED = "npm test";
 const FOCUSED = "npm test -- money.test.js";
@@ -165,15 +167,15 @@ function head(text) {
   return text.split("\n").slice(0, 3).join(" | ");
 }
 
-// The required check fails, the code changes, a narrower check passes: the locked-pass path.
+// The required check fails, optionally the code changes, and a narrower check passes: the locked-pass path.
 // Returns the plain-failure snapshot (before the narrower pass) and the locked snapshot (after it).
-function lockedPass(id) {
+function lockedPass(id, { editBeforePass = false } = {}) {
   state.resetVinciVerificationState();
   taskOutcome.setVinciTaskOutcome(undefined);
   state.recordVinciMutation();
   state.recordVinciVerification(REQUIRED, false, "1 test failed");
   const plainFailure = clone(state.getVinciVerificationState());
-  state.recordVinciMutation();
+  if (editBeforePass) state.recordVinciMutation();
   state.recordVinciVerification(FOCUSED, true, "3 tests passed");
   const locked = clone(state.getVinciVerificationState());
   assert.equal(locked.status, "failed", `${id}: precondition, the required check still fails`);
@@ -387,6 +389,7 @@ test("W3j: a narrower failure after a locked pass forgets the pass", async () =>
   const after = clone(state.getVinciVerificationState());
   assert.equal(after.status, "failed", "W3j: precondition, the required check still fails");
   assert.equal(after.requiredCommand, REQUIRED, `W3j: precondition, the required check is ${REQUIRED}`);
+  assert.equal(state.getVinciLockedPassCommand(), "", "W3j: raw memo cleared on narrower failure");
   assert.equal(passedFor(after), undefined, "W3j: no narrower pass survives a narrower failure");
   const shown = await f.receipt();
   assert.doesNotMatch(shown, PARTIAL, `W3j: no partial line after the narrower failure (got: ${head(shown)})`);
@@ -400,4 +403,309 @@ test("X1: the locked pass adds no key to the persisted verification state", asyn
   assert.deepEqual(Object.keys(parsed).sort(), Object.keys(locked).sort(), "X1: re-parse keeps the same keys");
   assert.deepEqual(Object.keys(locked).sort(), Object.keys(plainFailure).sort(), "X1: the locked pass adds no key");
   assert.ok(!JSON.stringify(persisted).includes("money.test.js"), "X1: the narrower check is not persisted");
+});
+
+test("F1-freshness: edit-then-pass says not run, errored exact rerun resets to failed, evidence gap stays failed", async () => {
+  // (a) Edit after required failure, then narrower pass -> status "failed" in store, yet required check was NOT run on edited tree.
+  const f1 = fixture("F1a");
+  lockedPass("F1a", { editBeforePass: true });
+  assert.equal(state.getVinciVerificationState().status, "failed", "F1a: store keeps failed lock");
+  assert.equal(state.getVinciRequiredCheckStatus(), "stale", "F1a: freshness says stale (not run on edited tree)");
+  const editThenPass = await f1.receipt();
+  assert.ok(
+    editThenPass.includes("Partially verified: required check `npm test` not run"),
+    `F1a: edit-then-pass receipt says not run (got: ${head(editThenPass)})`,
+  );
+  const builtEditThenPass = taskOutcome.getVinciTaskOutcome();
+  assert.equal(builtEditThenPass?.verificationStatus, "failed", "F1a: outcome keeps verificationStatus failed");
+  assert.equal(builtEditThenPass?.requiredCheck?.status, "stale", "F1a: requiredCheck records stale freshness");
+  assert.equal(taskOutcome.isVinciTaskOutcome(clone(builtEditThenPass)), true, "F1a: edit-then-pass outcome restores cleanly");
+
+  // (b) Exact rerun fails again on the edited tree -> clears prior pass and restores failed freshness on current revision.
+  const f2 = fixture("F1b");
+  lockedPass("F1b", { editBeforePass: true });
+  state.recordVinciVerification(REQUIRED, false, "still 1 test failed");
+  assert.equal(state.getVinciLockedPassCommand(), "", "F1b: exact rerun clears earlier narrower pass");
+  assert.equal(state.getVinciRequiredCheckStatus(), "failed", "F1b: exact rerun marks required check fresh on current revision");
+  assert.doesNotMatch(await f2.receipt(), PARTIAL, "F1b: no partial line immediately after errored exact rerun");
+  state.recordVinciVerification(FOCUSED, true, "3 tests passed");
+  const afterRerunPass = await f2.receipt();
+  assert.ok(
+    afterRerunPass.includes("Partially verified: required check `npm test` failed"),
+    `F1b: narrower pass after errored exact rerun says failed (got: ${head(afterRerunPass)})`,
+  );
+
+  // (c) Evidence gap without an edit turns status to stale while required check did run on current revision -> still "failed".
+  const f3 = fixture("F1c");
+  lockedPass("F1c", { editBeforePass: false });
+  state.recordVinciEvidenceGap("Inspection of git diff is still required.");
+  assert.equal(state.getVinciVerificationState().status, "stale", "F1c: evidence gap sets state status stale");
+  assert.equal(state.getVinciRequiredCheckStatus(), "failed", "F1c: freshness remains failed because no edit occurred");
+  const gapReceipt = await f3.receipt();
+  assert.ok(
+    gapReceipt.includes("Partially verified: required check `npm test` failed"),
+    `F1c: evidence gap without edit keeps failed wording (got: ${head(gapReceipt)})`,
+  );
+  const builtGap = taskOutcome.getVinciTaskOutcome();
+  assert.equal(builtGap?.verificationStatus, "stale", "F1c: outcome records stale verificationStatus");
+  assert.equal(builtGap?.requiredCheck?.status, "failed", "F1c: outcome keeps failed requiredCheck status");
+  assert.equal(taskOutcome.isVinciTaskOutcome(clone(builtGap)), true, "F1c: evidence-gap outcome restores cleanly");
+});
+
+test("F3-widget-timing: all-done plan widget shows partially verified during the turn before receipt", async () => {
+  const f = fixture("F3");
+  state.resetVinciVerificationState();
+  await f.emit("agent_start", { type: "agent_start" });
+  state.recordVinciMutation();
+  state.recordVinciVerification(REQUIRED, false, "1 test failed");
+  state.recordVinciVerification(FOCUSED, true, "3 tests passed");
+  assert.equal(taskOutcome.getVinciTaskOutcome(), undefined, "F3: precondition, task outcome cleared during turn");
+  const inTurnPlan = await f.plan(["Fix the rounding", "Run the focused test"]);
+  assert.ok(!inTurnPlan.includes("Plan complete"), `F3: during turn plan widget does not say Plan complete (got: ${inTurnPlan})`);
+  assert.ok(
+    inTurnPlan.includes("Plan steps done — partially verified"),
+    `F3: during turn plan widget says partially verified (got: ${inTurnPlan})`,
+  );
+  // Plain failure without narrower pass still shows Plan complete during the turn.
+  const fPlain = fixture("F3-plain");
+  state.resetVinciVerificationState();
+  await fPlain.emit("agent_start", { type: "agent_start" });
+  state.recordVinciMutation();
+  state.recordVinciVerification(REQUIRED, false, "1 test failed");
+  const plainPlan = await fPlain.plan(["Fix the rounding", "Run tests"]);
+  assert.ok(plainPlan.includes("✓ Plan complete"), `F3-plain: plain failure still renders Plan complete during turn (got: ${plainPlan})`);
+});
+
+test("F5-memo-binding: unrelated or historical snapshots do not gain live locked pass", async () => {
+  const { plainFailure, locked } = lockedPass("F5");
+  assert.equal(passedFor(locked), FOCUSED, "F5: matching live snapshot receives its narrower pass");
+  assert.equal(passedFor(plainFailure), undefined, "F5: pre-pass failure snapshot does not gain live pass");
+  const otherCommand = { ...locked, requiredCommand: "pytest -q", requiredCommandKey: "pytest -q", command: "pytest -q", commandKey: "pytest -q" };
+  const otherCwd = { ...locked, commandCwd: "/elsewhere/project" };
+  const otherRevision = { ...locked, mutationRevision: locked.mutationRevision + 1 };
+  const otherClass = { ...locked, checkClass: "build" };
+  for (const [label, candidate] of [
+    ["otherCommand", otherCommand],
+    ["otherCwd", otherCwd],
+    ["otherRevision", otherRevision],
+    ["otherClass", otherClass],
+  ]) {
+    assert.equal(passedFor(candidate), undefined, `F5: ${label} snapshot cannot gain live memo`);
+  }
+});
+
+test("F6-remote-precedence: applicable VERIFIED_PASS omits partial line and keeps Plan complete; staled/hardStop keeps partial", async () => {
+  const f = fixture("F6");
+  lockedPass("F6");
+  assert.equal(
+    state.recordRemoteAcceptanceVerdict({
+      status: "VERIFIED_PASS",
+      summary: "Remote acceptance verification passed.",
+      snapshotDigest: "sha256:partial-f6",
+      jobId: "job-f6",
+    }),
+    true,
+  );
+  const shown = await f.receipt();
+  assert.ok(shown.includes("✓ Done"), `F6: receipt renders Done (got: ${head(shown)})`);
+  assert.doesNotMatch(shown, PARTIAL, `F6: partial line is omitted under Done (got: ${head(shown)})`);
+  assert.equal(taskOutcome.getVinciTaskOutcome()?.requiredCheck, undefined, "F6: DONE outcome does not carry requiredCheck");
+  const plan = await f.plan(["Fix the rounding", "Run the focused test"]);
+  assert.ok(plan.includes("✓ Plan complete"), `F6: plan widget says Plan complete under remote VERIFIED_PASS (got: ${plan})`);
+
+  // Persisted BLOCKED outcome restored alongside a live current remote VERIFIED_PASS also suppresses partial line.
+  const fRestore = fixture("F6-restore");
+  lockedPass("F6-restore");
+  const blockedBuilt = taskOutcome.buildVinciTaskOutcome({
+    taskId: "task-partial-F6-restore",
+    messages,
+    changedFiles: ["src/auth.ts"],
+    verification: state.getVinciVerificationState(),
+  });
+  assert.ok(blockedBuilt.requiredCheck?.passed, "F6-restore: precondition, built outcome carries requiredCheck");
+  assert.equal(
+    state.recordRemoteAcceptanceVerdict({
+      status: "VERIFIED_PASS",
+      summary: "Remote acceptance passed after local run.",
+      snapshotDigest: "sha256:partial-f6-restore",
+      jobId: "job-f6-restore",
+    }),
+    true,
+  );
+  fRestore.branch.push({ type: "custom", customType: taskOutcome.VINCI_TASK_OUTCOME_ENTRY, data: blockedBuilt });
+  await fRestore.emit("session_start", { type: "session_start", reason: "resume" });
+  const restoredShown = fRestore.shownReceipt();
+  assert.ok(restoredShown.includes("✓ Done"), `F6-restore: restored receipt overridden to Done (got: ${head(restoredShown)})`);
+  assert.doesNotMatch(restoredShown, PARTIAL, `F6-restore: partial line suppressed under Done (got: ${head(restoredShown)})`);
+
+  // Staled VERIFIED_PASS leaves local failure authoritative and preserves the partial line.
+  const fStaled = fixture("F6-staled");
+  state.resetVinciVerificationState();
+  state.recordRemoteAcceptanceVerdict({
+    status: "VERIFIED_PASS",
+    summary: "Old remote pass.",
+    snapshotDigest: "sha256:partial-f6-staled",
+    jobId: "job-f6-staled",
+  });
+  state.recordVinciMutation();
+  state.recordVinciVerification(REQUIRED, false, "1 test failed");
+  state.recordVinciVerification(FOCUSED, true, "3 tests passed");
+  const staledShown = await fStaled.receipt();
+  assert.ok(staledShown.includes("Stopped — needs you"), `F6-staled: local failure stays authoritative (got: ${head(staledShown)})`);
+  assert.ok(staledShown.includes("Partially verified: required check `npm test` failed"), `F6-staled: partial line kept (got: ${head(staledShown)})`);
+
+  // Hard stop overrides remote VERIFIED_PASS -> BLOCKED keeps partial line.
+  const fHard = fixture("F6-hard");
+  lockedPass("F6-hard");
+  state.recordRemoteAcceptanceVerdict({
+    status: "VERIFIED_PASS",
+    summary: "Remote pass cannot clear hard stop.",
+    snapshotDigest: "sha256:partial-f6-hard",
+    jobId: "job-f6-hard",
+  });
+  hardStop.recordVinciHardStop("task-partial-F6-hard", "latch", "Stopped after repeated no-progress attempts.");
+  try {
+    const hardShown = await fHard.receipt();
+    assert.ok(hardShown.includes("Stopped — needs you"), `F6-hard: hardStop stays BLOCKED (got: ${head(hardShown)})`);
+    assert.ok(hardShown.includes("Partially verified: required check `npm test` failed"), `F6-hard: partial line kept on hardStop BLOCKED (got: ${head(hardShown)})`);
+    const hardPlan = await fHard.plan(["Fix", "Verify"]);
+    assert.ok(hardPlan.includes("Plan steps done — partially verified"), `F6-hard: plan keeps partial under hardStop (got: ${hardPlan})`);
+  } finally {
+    hardStop.clearVinciHardStop("task-partial-F6-hard");
+  }
+});
+
+test("F7-restore-validation: rejects blank/untrimmed/mismatched requiredCheck and accepts valid stale/missing-pass/historical", async () => {
+  state.resetVinciVerificationState();
+  state.recordVinciMutation();
+  state.recordVinciVerification(REQUIRED, false, "1 test failed");
+  const baseBlocked = clone(taskOutcome.buildVinciTaskOutcome({
+    taskId: "task-partial-F7",
+    messages,
+    changedFiles: ["src/auth.ts"],
+    verification: state.getVinciVerificationState(),
+  }));
+  delete baseBlocked.requiredCheck;
+  const baseStale = { ...baseBlocked, state: "DONE_UNVERIFIED", verificationStatus: "stale" };
+  const baseDone = { ...baseBlocked, state: "DONE" };
+  const basePassedStatus = { ...baseBlocked, verificationStatus: "passed" };
+  const baseNoneStatus = { ...baseBlocked, verificationStatus: "none" };
+
+  // Rejected cases
+  for (const [label, bad] of [
+    ["array", { ...baseBlocked, requiredCheck: [] }],
+    ["whitespaceCommand", { ...baseBlocked, requiredCheck: { command: "   ", status: "failed", passed: FOCUSED } }],
+    ["untrimmedCommand", { ...baseBlocked, requiredCheck: { command: ` ${REQUIRED}`, status: "failed", passed: FOCUSED } }],
+    ["blankPassed", { ...baseBlocked, requiredCheck: { command: REQUIRED, status: "failed", passed: "" } }],
+    ["whitespacePassed", { ...baseBlocked, requiredCheck: { command: REQUIRED, status: "failed", passed: "   " } }],
+    ["untrimmedPassed", { ...baseBlocked, requiredCheck: { command: REQUIRED, status: "failed", passed: `${FOCUSED} ` } }],
+    ["wrongTypePassed", { ...baseBlocked, requiredCheck: { command: REQUIRED, status: "failed", passed: 42 } }],
+    ["doneWithRequiredCheck", { ...baseDone, requiredCheck: { command: REQUIRED, status: "failed", passed: FOCUSED } }],
+    ["doneWithWhitespacePassed", { ...baseDone, requiredCheck: { command: REQUIRED, status: "failed", passed: " " } }],
+    ["passedVerificationStatus", { ...basePassedStatus, requiredCheck: { command: REQUIRED, status: "failed", passed: FOCUSED } }],
+    ["noneVerificationStatus", { ...baseNoneStatus, requiredCheck: { command: REQUIRED, status: "stale", passed: FOCUSED } }],
+  ]) {
+    assert.equal(taskOutcome.isVinciTaskOutcome(bad), false, `F7 reject: ${label}`);
+  }
+
+  // Accepted cases
+  const noPassedField = { ...baseBlocked, requiredCheck: { command: REQUIRED, status: "failed" } };
+  const validStale = { ...baseStale, requiredCheck: { command: REQUIRED, status: "stale", passed: FOCUSED } };
+  const validEditThenPass = { ...baseBlocked, requiredCheck: { command: REQUIRED, status: "stale", passed: FOCUSED } };
+  const validGapStale = { ...baseStale, requiredCheck: { command: REQUIRED, status: "failed", passed: FOCUSED } };
+  const historical = { ...baseDone, verificationStatus: "passed" };
+  for (const [label, good] of [
+    ["noPassedField", noPassedField],
+    ["validStale", validStale],
+    ["validEditThenPass", validEditThenPass],
+    ["validGapStale", validGapStale],
+    ["historical", historical],
+  ]) {
+    assert.equal(taskOutcome.isVinciTaskOutcome(good), true, `F7 accept: ${label}`);
+  }
+  assert.equal(taskOutcome.partialVerificationLine(noPassedField), undefined, "F7: missing passed renders no partial line");
+  assert.equal(
+    taskOutcome.partialVerificationLine(validStale),
+    "Partially verified: required check `npm test` not run",
+    "F7: valid stale renders not run",
+  );
+  assert.equal(
+    taskOutcome.partialVerificationLine(validGapStale),
+    "Partially verified: required check `npm test` failed",
+    "F7: valid evidence-gap stale renders failed",
+  );
+});
+
+test("F9-legacy-store: older store copies without memo symbols do not throw", async () => {
+  const stateUrl = pathToFileURL(resolve(here, "../extensions/lib/verification-state.ts")).href;
+  const outcomeUrl = pathToFileURL(resolve(here, "../extensions/lib/task-outcome.ts")).href;
+  const script = `
+    import assert from "node:assert/strict";
+    import { createJiti } from "jiti/static";
+    const loader = createJiti(import.meta.url, { moduleCache: false, tryNative: false, fsCache: false });
+    const contract = await loader.import(${JSON.stringify(pathToFileURL(resolve(here, "../extensions/lib/verification-contract.ts")).href)}, { default: false });
+    let current = contract.parseSharedVinciVerificationState({
+      schemaVersion: 1,
+      variant: "normal",
+      status: "none",
+      command: "",
+      summary: "",
+      requiredCommand: "",
+      requiredSummary: "",
+      mutationRevision: 0,
+      verifiedRevision: -1,
+      recoveryAttempts: 0,
+      behavioralEvidenceRequired: false,
+      behavioralEvidenceReason: "",
+      behavioralVerifiedRevision: -1,
+      diffInspectedRevision: -1,
+      checkWarrantedRevision: -1,
+      checkClass: "static",
+      commandKey: "",
+      requiredCommandKey: "",
+      commandKeyCanonical: true,
+      isReplayable: true,
+      behavioralAttemptCommand: "",
+      behavioralAttemptCommandKey: "",
+      behavioralAttemptCommandKeyCanonical: true,
+      behavioralAttemptCompleted: true,
+    });
+    const SET = Symbol.for("vinci.verification-state.set-internal");
+    const HYDRATE = Symbol.for("vinci.verification-state.hydrate");
+    const RESET = Symbol.for("vinci.verification-state.reset");
+    const initial = current;
+    Object.defineProperty(globalThis, "__vinciVerificationStateStore", {
+      value: Object.freeze({
+        getState: () => current,
+        setState: (s) => { const p = contract.parseSharedVinciVerificationState(s); if (!p) return false; current = p; return true; },
+        [SET](s) { current = s; },
+        [HYDRATE](s) { const p = contract.parseSharedVinciVerificationState(s); if (!p) return false; current = p; return true; },
+        [RESET]() { current = initial; },
+      }),
+      writable: false,
+      configurable: false,
+    });
+    const verification = await loader.import(${JSON.stringify(stateUrl)}, { default: false });
+    const taskOutcome = await loader.import(${JSON.stringify(outcomeUrl)}, { default: false });
+    verification.recordVinciMutation();
+    verification.recordVinciVerification("npm test", false, "1 failed");
+    verification.recordVinciMutation();
+    verification.recordVinciVerification("npm test -- money.test.js", true, "3 passed");
+    assert.equal(verification.getVinciLockedPassCommand(), "");
+    assert.equal(verification.getVinciRequiredCheckStatus(), "failed");
+    const out = taskOutcome.buildVinciTaskOutcome({
+      taskId: "legacy-store-task",
+      messages: [],
+      changedFiles: ["src/auth.ts"],
+      verification: verification.getVinciVerificationState(),
+    });
+    assert.equal(out.state, "BLOCKED");
+    assert.equal(out.requiredCheck?.passed, undefined);
+    verification.restoreVinciVerificationStateWithMemo(initial, { passed: "x", requiredCheckRevision: 1 });
+    assert.equal(verification.getVinciVerificationState().status, "none");
+  `;
+  execFileSync(process.execPath, ["--input-type=module", "-e", script], {
+    cwd: resolve(here, "../.."),
+    stdio: "pipe",
+  });
 });

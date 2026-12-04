@@ -104,9 +104,18 @@ The three fixes are the three flaws, in order. The shape is right; it leaks at e
   evidence and does not clear an unresolved local required operation. Completed read-only work
   remains `DONE`. The receipt and `/usage` label `WAITING` “Waiting for you” and `BLOCKED`
   “Stopped — needs you”; the editor shows `WAITING` or `BLOCKED`. Provider, check, and runtime stops
-  remain `BLOCKED`. When a focused check passed but a required check failed or was not rerun after
-  a change, the receipt adds a “Partially verified” line naming that check, and the plan widget does
-  not say “Plan complete”. The same non-context task record carries model-call,
+  remain `BLOCKED`. When a focused check passed while a required check remained unresolved, the
+  receipt adds a “Partially verified” line naming that check — reporting `failed` when the required
+  check ran and failed on the current tree, or `not run` when the code changed after it failed
+  (freshness is tracked separately from the verification status) — unless an applicable current
+  remote `VERIFIED_PASS` overrides the receipt to `Done` without a hard stop or unresolved required
+  operation. In the same partial-verification case, the plan widget shows “Plan steps done —
+  partially verified” instead of “Plan complete” both during the turn (from the live verification
+  state and its process-local memo) and after the receipt (from the persisted task outcome). A
+  compound preblock undo restores the process-local memo alongside the prior verification state,
+  while durable restore and hydrate clear it; loopbreak refuses narrower checks against both failed
+  and stale required checks without sending a completion control. The same non-context task record
+  carries model-call,
   token, cache, provider/model, and locally estimated cost telemetry for `/usage` and `/task-info`.
   A plain confirmation such as `yes` or `go ahead` carries unresolved required work into the next
   turn until an equivalent successful result clears it. A go-ahead with additional words, or `no`,
