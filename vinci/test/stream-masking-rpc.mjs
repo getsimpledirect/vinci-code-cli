@@ -3942,3 +3942,64 @@ for (const [issue, metadataOn, label] of [
 		assert.equal(out.events.find((event) => event.type === "message_end")?.message.stopReason, "toolUse", `${where}: message_end ends normally with toolUse`);
 	});
 }
+
+test("rpc #224: interrupted non-built-in tool call over-masks cut partial arguments in live events and transcript queries", async () => {
+	const shortPrefix = "ghp_1234567890";
+	const partialJson = `{"note":"${shortPrefix}`;
+	const startMsg = {
+		role: "assistant",
+		content: [{ type: "toolCall", id: "call-custom-1", name: "extension_tool", arguments: {}, partialJson: "" }],
+		stopReason: "toolUse",
+		timestamp: 1,
+	};
+	const cutMsg = {
+		role: "assistant",
+		content: [
+			{
+				type: "toolCall",
+				id: "call-custom-1",
+				name: "extension_tool",
+				arguments: { note: shortPrefix },
+				partialJson,
+			},
+		],
+		stopReason: "aborted",
+		timestamp: 1,
+	};
+	const entries = [{ type: "message", id: "e-cut", parentId: null, timestamp: "2026-01-01T00:00:00.000Z", message: cutMsg }];
+	const tree = [{ entry: entries[0], children: [] }];
+	let transcriptMessages;
+	let transcriptTree;
+	const out = await runRpc(
+		[
+			{ type: "message_start", message: startMsg },
+			{ type: "message_update", message: startMsg, assistantMessageEvent: { type: "toolcall_start", contentIndex: 0, partial: startMsg } },
+			{
+				type: "message_update",
+				message: cutMsg,
+				assistantMessageEvent: { type: "toolcall_delta", contentIndex: 0, delta: partialJson, partial: cutMsg },
+			},
+			{ type: "message_end", message: cutMsg },
+			{ type: "agent_end", messages: [cutMsg] },
+		],
+		{
+			state: {
+				messages: [cutMsg],
+				sessionManager: { getEntries: () => entries, getTree: () => tree, getLeafId: () => "e-cut" },
+			},
+			during: async ({ send }) => {
+				transcriptMessages = (await send({ type: "get_messages" })).response.data.messages;
+				transcriptTree = (await send({ type: "get_tree" })).response.data.tree;
+			},
+		},
+	);
+	assert.equal(out.exitCode, 0);
+	assert.ok(!out.stdout.includes(shortPrefix), "cut prefix must not leak anywhere on RPC stdout");
+	const endCall = out.events.find((e) => e.type === "message_end")?.message?.content?.[0];
+	assert.equal(endCall?.arguments?.note, PLACEHOLDER);
+	assert.equal(endCall?.partialJson, PLACEHOLDER);
+	assert.equal(transcriptMessages?.[0]?.content?.[0]?.arguments?.note, PLACEHOLDER);
+	assert.equal(transcriptMessages?.[0]?.content?.[0]?.partialJson, PLACEHOLDER);
+	assert.equal(transcriptTree?.[0]?.entry?.message?.content?.[0]?.arguments?.note, PLACEHOLDER);
+	assert.equal(transcriptTree?.[0]?.entry?.message?.content?.[0]?.partialJson, PLACEHOLDER);
+});
