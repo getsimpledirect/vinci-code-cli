@@ -1359,11 +1359,15 @@ export class SessionManager {
 	}
 
 	private _appendEntry(entry: SessionEntry): void {
+		this._appendEntryKeepingLeaf(entry);
+		this.leafId = entry.id;
+	}
+
+	private _appendEntryKeepingLeaf(entry: SessionEntry): void {
 		this.fileEntries.push(entry);
 		this.byId.set(entry.id, entry);
 		this.nextRecordLineNumber++;
 		this.recordLineNumbersById.set(entry.id, this.nextRecordLineNumber);
-		this.leafId = entry.id;
 		this._persist(entry);
 	}
 
@@ -1436,16 +1440,28 @@ export class SessionManager {
 	}
 
 	/** Append a custom entry (for extensions) as child of current leaf, then advance leaf. Returns entry id. */
-	appendCustomEntry(customType: string, data?: unknown): string {
+	appendCustomEntry(
+		customType: string,
+		data?: unknown,
+		options?: { parentId?: string | null; keepLeaf?: boolean },
+	): string {
+		const parentId = options?.parentId !== undefined ? options.parentId : this.leafId;
+		if (parentId !== null && !this.byId.has(parentId)) {
+			throw new Error(`Parent entry ${parentId} not found`);
+		}
 		const entry: CustomEntry = {
 			type: "custom",
 			customType,
 			data,
 			id: generateId(this.byId),
-			parentId: this.leafId,
+			parentId,
 			timestamp: new Date().toISOString(),
 		};
-		this._appendEntry(entry);
+		if (options?.keepLeaf) {
+			this._appendEntryKeepingLeaf(entry);
+		} else {
+			this._appendEntry(entry);
+		}
 		return entry.id;
 	}
 

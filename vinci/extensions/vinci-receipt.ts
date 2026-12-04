@@ -182,9 +182,9 @@ function messageKey(message: AgentMessage): string {
   return `user:${message.timestamp}`;
 }
 
-function taskMessages(ctx: ExtensionContext, current: readonly AgentMessage[] = []): AgentMessage[] {
+function taskMessages(ctx: ExtensionContext, current: readonly AgentMessage[] = [], fromId?: string): AgentMessage[] {
   const messages = ctx.sessionManager
-    .getBranch()
+    .getBranch(fromId)
     .filter((entry) => entry.type === "message")
     .map((entry) => entry.message);
   const keys = new Set(messages.map(messageKey));
@@ -419,8 +419,8 @@ function latestOutcomeIndex(branch: ReturnType<ExtensionContext["sessionManager"
   return -1;
 }
 
-function latestOutcome(ctx: ExtensionContext): VinciTaskOutcome | undefined {
-  const branch = ctx.sessionManager.getBranch();
+function latestOutcome(ctx: ExtensionContext, fromId?: string): VinciTaskOutcome | undefined {
+  const branch = ctx.sessionManager.getBranch(fromId);
   const index = latestOutcomeIndex(branch);
   if (index < 0) return undefined;
   const entry = branch[index];
@@ -582,7 +582,10 @@ export default function (pi: ExtensionAPI) {
   });
 
   function recordAgentEnd(
-    event: Pick<AgentEndEvent, "messages" | "willRetry" | "heldRunMessages" | "exhaustedRetryTries" | "retryCancelled">,
+    event: Pick<
+      AgentEndEvent,
+      "messages" | "willRetry" | "heldRunMessages" | "exhaustedRetryTries" | "retryCancelled" | "sourceLeafId"
+    >,
     ctx: ExtensionContext,
     deadlineMs?: number,
   ): void {
@@ -594,25 +597,45 @@ export default function (pi: ExtensionAPI) {
     // The retry is a new agent run: merge the earlier held runs of this request back in so a
     // failed operation before the connection error still decides the outcome.
     const runMessages = mergeRunMessages(event.heldRunMessages ?? [], event.messages);
-    const messages = taskMessages(ctx, runMessages);
-    const endedAt = Date.now();
-    const openDialogDurationMs = dialogStartedAt > 0 ? endedAt - dialogStartedAt : 0;
-    priorActiveDurationMs += agentStartedAt > 0
-      ? Math.max(0, endedAt - agentStartedAt - dialogDurationMs - openDialogDurationMs)
-      : 0;
-    agentStartedAt = 0;
-    // Finalize dialog tracking: any still-open dialog's elapsed time is already accounted for above, so
-    // close the interval. Its later finally() clamps the depth and sees dialogStartedAt === 0 (no
-    // double-count); the meter can't resume or go negative after the turn ends.
-    dialogStartedAt = 0;
+    const sourceLeafId = typeof event.sourceLeafId === "string" ? event.sourceLeafId : undefined;
+    const currentBranch = ctx.sessionManager.getBranch();
+    const navigatedAway =
+      sourceLeafId !== undefined &&
+      typeof ctx.sessionManager.getEntry === "function" &&
+      ctx.sessionManager.getEntry(sourceLeafId) !== undefined &&
+      !currentBranch.some((entry) => entry.id === sourceLeafId);
+    const messages = taskMessages(ctx, runMessages, navigatedAway ? sourceLeafId : undefined);
+    const branchPriorOutcome = navigatedAway ? latestOutcome(ctx, sourceLeafId) : undefined;
+    let activeDurationMs: number;
+    let effectivePriorOperations: readonly VinciRequiredOperation[];
+    let turnTreeBaseline: GitTreeSnapshot | undefined;
+    if (navigatedAway) {
+      activeDurationMs = branchPriorOutcome?.activeDurationMs ?? 0;
+      effectivePriorOperations = branchPriorOutcome?.requiredOperations ?? [];
+      turnTreeBaseline = undefined;
+    } else {
+      const endedAt = Date.now();
+      const openDialogDurationMs = dialogStartedAt > 0 ? endedAt - dialogStartedAt : 0;
+      priorActiveDurationMs += agentStartedAt > 0
+        ? Math.max(0, endedAt - agentStartedAt - dialogDurationMs - openDialogDurationMs)
+        : 0;
+      agentStartedAt = 0;
+      // Finalize dialog tracking: any still-open dialog's elapsed time is already accounted for above, so
+      // close the interval. Its later finally() clamps the depth and sees dialogStartedAt === 0 (no
+      // double-count); the meter can't resume or go negative after the turn ends.
+      dialogStartedAt = 0;
+      activeDurationMs = priorActiveDurationMs;
+      effectivePriorOperations = priorOperations;
+      turnTreeBaseline = treeBaseline;
+    }
     let outcome = buildVinciTaskOutcome({
       taskId: ctx.sessionManager.getSessionId(),
       messages: runMessages,
       usageMessages: messages,
-      changedFiles: changedFiles(runMessages, ctx.cwd, treeBaseline, deadlineMs),
+      changedFiles: changedFiles(runMessages, ctx.cwd, turnTreeBaseline, deadlineMs),
       verification: getVinciVerificationState(),
-      activeDurationMs: priorActiveDurationMs,
-      priorOperations,
+      activeDurationMs,
+      priorOperations: effectivePriorOperations,
       cwd: ctx.cwd,
       exhaustedRetryTries: event.exhaustedRetryTries,
       retryCancelled: event.retryCancelled,
@@ -692,6 +715,10 @@ export default function (pi: ExtensionAPI) {
           `Delegated background work is unresolved: ${clauses.join("; ")}.` +
           (sessionDeltaCorrected ? ` ${SESSION_DELTA_NOTE}` : ""),
       };
+    }
+    if (navigatedAway && sourceLeafId) {
+      pi.appendEntry(VINCI_TASK_OUTCOME_ENTRY, outcome, { parentId: sourceLeafId, keepLeaf: true });
+      return;
     }
     pi.appendEntry(VINCI_TASK_OUTCOME_ENTRY, outcome);
     setVinciTaskOutcome(outcome);

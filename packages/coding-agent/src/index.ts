@@ -70,6 +70,7 @@ export type {
 	AgentStartEvent,
 	AgentToolResult,
 	AgentToolUpdateCallback,
+	AppendEntryOptions,
 	AppKeybinding,
 	AutocompleteProviderFactory,
 	BashToolCallEvent,

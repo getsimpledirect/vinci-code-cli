@@ -1911,15 +1911,25 @@ const cases = {
         ]);
         await stalled.session.prompt("Complete a saved read-only request.");
         const targetId = stalled.session.sessionManager.getLeafId();
+        const priorOutcomes = stalled.outcomes();
         armed = true;
         stalledCompletion = stalled.session.prompt("Complete request A.");
         await assertWithin(deliveryStarted, 3_000, `${name} (bound): A did not reach terminal delivery`);
+        const oldLeafId = stalled.session.sessionManager.getLeafId();
         const startedAt = Date.now();
         const result = await assertWithin(stalled.session.navigateTree(targetId), 8_000, `${name} (bound): navigateTree wait is unbounded`);
         const elapsedMs = Date.now() - startedAt;
         assert.ok(elapsedMs >= 4_500, `${name} (bound): navigateTree waited the bound (${elapsedMs} ms)`);
         assert.equal(result.cancelled, false, `${name} (bound): result.cancelled`);
         assert.equal(stalled.session.sessionManager.getLeafId(), targetId, `${name} (bound): stalled leaf moved to targetId`);
+        openGate();
+        await assertWithin(stalledCompletion, 3_000, `${name} (bound): A did not finish after gate release`);
+        assert.equal(stalled.session.sessionManager.getLeafId(), targetId, `${name} (bound): late receipt kept active leaf at targetId`);
+        assert.deepEqual(stalled.outcomes(), priorOutcomes, `${name} (bound): destination branch excludes A's late outcome`);
+        const lateOutcomeEntry = stalled.session.sessionManager.getEntries()
+          .filter((entry) => entry.type === "custom" && entry.customType === "vinci-task-outcome")
+          .at(-1);
+        assert.equal(lateOutcomeEntry?.parentId, oldLeafId, `${name} (bound): late outcome stays parented to source leaf`);
       } finally {
         openGate();
         stalled.session.abortRetry();
@@ -2103,6 +2113,104 @@ const cases = {
       f2.session.abortRetry();
       await completion2?.catch(() => {});
       f2.close();
+    }
+  },
+  async B44(mode) {
+    const name = "B44 terminal delivery stalled past navigation bound binds late outcome to source branch (#192)";
+    let armed = false;
+    let startedNested = false;
+    let aSourceLeafId = null;
+    let markBFinished;
+    const bFinished = new Promise((resolve) => { markBFinished = resolve; });
+    let openOuterGate;
+    const outerGate = new Promise((resolve) => { openOuterGate = resolve; });
+    const f = await fixture(mode, {
+      baseDelayMs: 60_000,
+      async firstAgentEnd(event) {
+        if (!armed || event.willRetry || startedNested) return;
+        startedNested = true;
+        aSourceLeafId = f.session.sessionManager.getLeafId();
+        assert.equal(event.sourceLeafId, aSourceLeafId, `${name}: sourceLeafId must match A's leaf`);
+        let bInRetry = false;
+        const unsubB = f.session.subscribe((ev) => {
+          if (ev.type === "auto_retry_start") bInRetry = true;
+        });
+        const bPrompt = f.session.prompt("Complete nested request B.", { source: "interactive" });
+        try {
+          await assertWithin((async () => {
+            while (!bInRetry) await delay(5);
+          })(), 3_000, `${name}: nested B did not enter retry backoff`);
+        } finally {
+          unsubB();
+        }
+        f.session.abortRetry();
+        await assertWithin(bPrompt, 3_000, `${name}: nested B did not settle`);
+        markBFinished();
+        await outerGate;
+      },
+    });
+    let completion;
+    try {
+      f.faux.setResponses([
+        fauxAssistantMessage("Seed read-only task is complete."),
+        connectionError(),
+        connectionError(),
+      ]);
+      await f.session.prompt("Seed read-only branch.");
+      const targetId = f.session.sessionManager.getLeafId();
+      const priorOutcomes = f.outcomes();
+      assert.equal(priorOutcomes.length, 1, `${name}: seed outcome recorded`);
+
+      let aInRetry = false;
+      const unsubA = f.session.subscribe((ev) => {
+        if (ev.type === "auto_retry_start") aInRetry = true;
+      });
+      armed = true;
+      completion = f.session.prompt("Complete request A.");
+      try {
+        await assertWithin((async () => {
+          while (!aInRetry) await delay(5);
+        })(), 3_000, `${name}: request A did not enter retry backoff`);
+      } finally {
+        unsubA();
+      }
+      f.session.abortRetry();
+      await assertWithin(bFinished, 4_000, `${name}: nested B did not finish inside A's handler`);
+
+      const badgesBeforeNav = f.badges.length;
+      const startedNavAt = Date.now();
+      const navResult = await assertWithin(
+        f.session.navigateTree(targetId),
+        8_000,
+        `${name}: navigateTree did not return within bounded wait`,
+      );
+      const navElapsedMs = Date.now() - startedNavAt;
+      assert.ok(navElapsedMs >= 4_500, `${name}: navigateTree waited ~5s bound (${navElapsedMs} ms)`);
+      assert.equal(navResult.cancelled, false, `${name}: navigateTree must not be cancelled`);
+      assert.equal(f.session.sessionManager.getLeafId(), targetId, `${name}: leaf moved to destination branch`);
+
+      openOuterGate();
+      await assertWithin(completion, 3_000, `${name}: request A completion did not settle after gate release`);
+
+      assert.equal(f.session.sessionManager.getLeafId(), targetId, `${name}: late outcome must not move active leaf off destination branch`);
+      assert.deepEqual(f.outcomes(), priorOutcomes, `${name}: destination branch must contain only its own prior DONE outcome`);
+      assert.equal(f.badges.length, badgesBeforeNav, `${name}: late off-branch outcome must not update active receipt widget`);
+
+      const outcomeEntries = f.session.sessionManager
+        .getEntries()
+        .filter((entry) => entry.type === "custom" && entry.customType === "vinci-task-outcome");
+      assert.equal(outcomeEntries.length, 3, `${name}: seed, B, and A outcomes must all exist in session tree`);
+      const lateA = outcomeEntries.at(-1);
+      assert.equal(lateA?.data?.state, "BLOCKED", `${name}: A's late outcome is BLOCKED`);
+      assert.equal(lateA?.parentId, aSourceLeafId, `${name}: A's late outcome must attach directly to A's source leaf`);
+      const bBranchIds = new Set(f.session.sessionManager.getBranch(lateA.parentId).map((e) => e.id));
+      assert.ok(bBranchIds.has(aSourceLeafId), `${name}: late outcome sits on A's branch`);
+      assert.deepEqual(f.extensionErrors, [], `${name}: zero extension errors`);
+    } finally {
+      openOuterGate();
+      f.session.abortRetry();
+      await completion?.catch(() => {});
+      f.close();
     }
   },
 };

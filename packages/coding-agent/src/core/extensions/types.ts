@@ -748,6 +748,9 @@ export interface AgentEndEvent {
 	 *  "extension-turn" means an extension triggered a new turn while idle during the retry wait.
 	 *  Absent in every other case. */
 	retryCancelled?: "new-input" | "compaction" | "extension-turn";
+	/** [vinci] Leaf id of the session branch when this run ended, so a stalled terminal handler
+	 *  that finishes after tree navigation can persist its entry on the run's own branch (#192). */
+	sourceLeafId?: string | null;
 }
 
 /** [vinci] Fired synchronously during an emergency dead-terminal exit when a retryable run's
@@ -1337,7 +1340,7 @@ export interface ExtensionAPI {
 	): void;
 
 	/** Append a custom entry to the session for state persistence (not sent to LLM). */
-	appendEntry<T = unknown>(customType: string, data?: T): void;
+	appendEntry<T = unknown>(customType: string, data?: T, options?: AppendEntryOptions): void;
 
 	// =========================================================================
 	// Session Metadata
@@ -1569,7 +1572,14 @@ export type SendUserMessageHandler = (
 	options?: { deliverAs?: "steer" | "followUp" },
 ) => void;
 
-export type AppendEntryHandler = <T = unknown>(customType: string, data?: T) => void;
+export interface AppendEntryOptions {
+	/** Explicit parent entry id instead of appending onto the active leaf. */
+	parentId?: string | null;
+	/** Preserve the session's active leaf instead of advancing it onto the appended entry (#192). */
+	keepLeaf?: boolean;
+}
+
+export type AppendEntryHandler = <T = unknown>(customType: string, data?: T, options?: AppendEntryOptions) => void;
 
 export type SetSessionNameHandler = (name: string) => void;
 
