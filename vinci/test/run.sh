@@ -139,6 +139,38 @@ terminate_process_group() {
   done
 }
 
+# Single-process watchdog timer (avoids bash 3.2 wait+trap signal races and orphaned sleep processes
+# on macOS, while keeping stdin/stdout/stderr detached so piped callers never hang).
+start_watchdog_timer() {
+  local timeout_seconds="$1"
+  local timeout_marker="$2"
+  local pgid="$3"
+  perl -MTime::HiRes=time -e '
+    use strict;
+    use warnings;
+    my ($secs, $marker, $pgid) = @ARGV;
+    exit 0 unless defined $secs && $secs =~ /^\d+(?:\.\d+)?$/;
+    my $end = time + $secs;
+    while ((my $rem = $end - time) > 0) {
+      select(undef, undef, undef, $rem);
+    }
+    if (open(my $fh, ">", $marker)) {
+      close($fh);
+    }
+    kill("TERM", -$pgid);
+    for (1..20) {
+      last unless kill(0, -$pgid);
+      select(undef, undef, undef, 0.1);
+    }
+    for (1..50) {
+      last unless kill(0, -$pgid);
+      kill("KILL", -$pgid);
+      select(undef, undef, undef, 0.1);
+    }
+  ' "${timeout_seconds}" "${timeout_marker}" "${pgid}" </dev/null >/dev/null 2>&1 &
+  timer_pid=$!
+}
+
 # Bounded run of ONE test group as its own process group, stdio inherited so its output still streams
 # live. Returns the group's exit status, or 124 if the ceiling was hit. Same supervision shape as
 # run_cli_supervised below, minus the output file: a group writes to the harness's own stdout (an
@@ -169,12 +201,7 @@ supervise_group() (
 
   perl -MPOSIX=setsid -e 'setsid() or die "setsid failed: $!"; exec @ARGV' "$@" &
   command_pid=$!
-  (
-    sleep "${timeout_seconds}"
-    : >"${timeout_marker}"
-    terminate_process_group "${command_pid}"
-  ) &
-  timer_pid=$!
+  start_watchdog_timer "${timeout_seconds}" "${timeout_marker}" "${command_pid}"
 
   local status
   if wait "${command_pid}"; then
@@ -207,6 +234,21 @@ supervise_group() (
 # people to ignore a red result. Raise VINCI_TEST_GROUP_TIMEOUT for a genuinely slow machine.
 GROUP_TIMEOUT_SECONDS="${VINCI_TEST_GROUP_TIMEOUT:-300}"
 
+check_source_identity() {
+  local label="$1"
+  if [ "${VINCI_TEST_LIST_GROUPS:-0}" = "1" ]; then
+    return 0
+  fi
+  if [ -z "${SOURCE_IDENTITY:-}" ] || [ ! -f "${SOURCE_IDENTITY}" ]; then
+    echo "run.sh: SOURCE_IDENTITY is unset or missing after \"${label}\"; prepare_workspace must initialize it before running tests." >&2
+    exit 1
+  fi
+  if ! node "${ROOT}/vinci/scripts/build-source-identity.mjs" check "${ROOT}" "${SOURCE_IDENTITY}"; then
+    echo "run.sh: group \"${label}\" changed runtime/build source bytes; isolate its writes from the source tree and rebuild before retrying." >&2
+    exit 1
+  fi
+}
+
 run_group() {
   local label="$1"
   shift
@@ -214,10 +256,7 @@ run_group() {
   local started="${SECONDS}"
   supervise_group "${GROUP_TIMEOUT_SECONDS}" "$@"
   local status=$?
-  if [ -n "${SOURCE_IDENTITY:-}" ] && ! node "${ROOT}/vinci/scripts/build-source-identity.mjs" check "${ROOT}" "${SOURCE_IDENTITY}"; then
-    echo "run.sh: group \"${label}\" changed runtime/build source bytes; isolate its writes from the source tree and rebuild before retrying." >&2
-    exit 1
-  fi
+  check_source_identity "${label}"
   local elapsed=$((SECONDS - started))
   if [ "${status}" -eq 124 ]; then
     echo "  ✗ ${label}: TIMED OUT after ${elapsed}s (ceiling ${GROUP_TIMEOUT_SECONDS}s) — process group killed"
@@ -264,12 +303,7 @@ run_cli_supervised() (
   # terminates the whole group so no descendant can retain an output pipe and hang this harness.
   perl -MPOSIX=setsid -e 'setsid() or die "setsid failed: $!"; exec @ARGV' "$@" >"${output_file}" 2>&1 &
   command_pid=$!
-  (
-    sleep "${timeout_seconds}"
-    : >"${timeout_marker}"
-    terminate_process_group "${command_pid}"
-  ) &
-  timer_pid=$!
+  start_watchdog_timer "${timeout_seconds}" "${timeout_marker}" "${command_pid}"
 
   # The timer terminates the whole group on timeout, so this wait returns for any KILLABLE wedge (the
   # real #12 failure mode — an idle-in-run-loop hang). A SIGKILL-immune process (kernel D-state: stuck
@@ -975,7 +1009,10 @@ if [ -z "${packaged_tgz}" ]; then
     # Non-owning shards still need an archive as setup for their packaged tests.
     # Only the owning shard records packaged-tarball as a passing test group.
     if [ -n "${VINCI_TEST_SHARD:-}" ] && [ ! -f "${packaged_tgz}" ]; then
-      if ! supervise_group "${GROUP_TIMEOUT_SECONDS}" "${packaged_command[@]}"; then
+      packaged_setup_status=0
+      supervise_group "${GROUP_TIMEOUT_SECONDS}" "${packaged_command[@]}" || packaged_setup_status=$?
+      check_source_identity "packaged-setup"
+      if [ "${packaged_setup_status}" -ne 0 ]; then
         echo "  ✗ packaged setup for shard \"${VINCI_TEST_SHARD}\" failed; rebuild the unsigned payload and retry."
         fails=$((fails + 1))
       fi
@@ -1054,7 +1091,10 @@ if command -v script >/dev/null 2>&1; then
   # supervise_group, not run_group: this branch already owns its own pass/fail reporting below, so a
   # timeout must come back as a plain non-zero status (124) instead of being counted twice. The PTY
   # recorder drives a real CLI through script(1) and is exactly the kind of group that can wedge.
-  if supervise_group "${GROUP_TIMEOUT_SECONDS}" node "${ROOT}/vinci/test/ec2/capture-terminal.mjs" --output "${visual_dir}" --columns 80 --rows 24 >"${visual_dir}/capture.log" 2>&1; then
+  visual_status=0
+  supervise_group "${GROUP_TIMEOUT_SECONDS}" node "${ROOT}/vinci/test/ec2/capture-terminal.mjs" --output "${visual_dir}" --columns 80 --rows 24 >"${visual_dir}/capture.log" 2>&1 || visual_status=$?
+  check_source_identity "native-pty"
+  if [ "${visual_status}" -eq 0 ]; then
     startup="$(sed -n '1,80p' "${visual_dir}/80x24-startup.txt" 2>/dev/null)"
     continuing="$(sed -n '1,80p' "${visual_dir}/80x24-continuing.txt" 2>/dev/null)"
     complete="$(sed -n '1,80p' "${visual_dir}/80x24-complete.txt" 2>/dev/null)"
@@ -1099,6 +1139,7 @@ else
   # 1. Load + respond: exercises all extensions/patches + the provider/auth path.
   out="$(run_cli_supervised 90 bash "${VINCI}" -p "Reply with exactly this token and nothing else: SMOKE-OK")"
   smoke_status=$?
+  check_source_identity "smoke-respond"
   if [ "${smoke_status}" -eq 0 ] && echo "${out}" | grep -q "SMOKE-OK"; then echo "  ✓ loads + agent responds"; else echo "  ✗ load/respond failed (exit ${smoke_status}):"; echo "${out}" | tail -5 | sed 's/^/      /'; fails=$((fails + 1)); fi
 
   # 2. Tool use end-to-end: force a real tool call and assert BOTH that a tool executed AND the answer
@@ -1110,6 +1151,7 @@ else
   for _ in 1 2 3; do
     out="$(run_cli_supervised 90 bash "${VINCI}" --mode json -p "Run the ls tool on the directory . now. Then, based on the tool result, reply with only YES or NO: does README.md exist in this project?")"
     smoke_status=$?
+    check_source_identity "smoke-tool-use"
     if [ "${smoke_status}" -eq 0 ] && echo "${out}" | grep -q '"type":"tool_execution_end"' && echo "${out}" | grep -qi '"text":"yes'; then toolok=1; break; fi
   done
   if [ "${toolok}" -eq 1 ]; then echo "  ✓ tools fire end-to-end (tool executed + correct answer)"; else echo "  ✗ tool-use failed 3× (last exit ${smoke_status}):"; echo "${out}" | tail -5 | sed 's/^/      /'; fails=$((fails + 1)); fi
