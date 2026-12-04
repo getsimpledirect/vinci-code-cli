@@ -1,6 +1,6 @@
 // Offline retry/outcome reproduction through the real session and receipt extension.
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -31,7 +31,7 @@ async function assertWithin(promise, timeoutMs, message) {
   }
 }
 
-async function fixture(mode, { maxRetries = 2, baseDelayMs = 1, enabled = true, tools = false, verificationEnabled = false, captureExtensionErrors = false, terminalDelivery, configureExtension, firstAgentEnd, compaction } = {}) {
+async function fixture(mode, { maxRetries = 2, baseDelayMs = 1, enabled = true, tools = false, verificationEnabled = false, captureExtensionErrors = false, persistSession = false, terminalDelivery, configureExtension, firstAgentEnd, compaction } = {}) {
   const cwd = mkdtempSync(join(owned, `${mode}-`));
   const agentDir = join(cwd, "profile");
   mkdirSync(agentDir);
@@ -79,7 +79,8 @@ async function fixture(mode, { maxRetries = 2, baseDelayMs = 1, enabled = true, 
       diagnostics: [],
     };
   };
-  const initial = await createRuntime({ sessionManager: SessionManager.inMemory(cwd) });
+  const sessionManager = persistSession ? SessionManager.create(cwd, join(cwd, "sessions")) : SessionManager.inMemory(cwd);
+  const initial = await createRuntime({ sessionManager });
   const { session } = initial;
   const runtime = new AgentSessionRuntime(session, initial.services, createRuntime);
   const events = [];
@@ -2035,6 +2036,73 @@ const cases = {
       f.session.abortRetry();
       await completion?.catch(() => {});
       f.close();
+    }
+  },
+  async B43(mode) {
+    const readDiskOutcomes = (sessionFile) => readFileSync(sessionFile, "utf8")
+      .trim()
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => JSON.parse(line))
+      .filter((entry) => entry.type === "custom" && entry.customType === "vinci-task-outcome")
+      .map((entry) => entry.data);
+
+    const f1 = await fixture(mode, { baseDelayMs: 60_000, persistSession: true });
+    let completion1;
+    try {
+      f1.faux.setResponses([connectionError()]);
+      let inRetry1 = false;
+      const unsub1 = f1.session.subscribe((event) => {
+        if (event.type === "auto_retry_start") inRetry1 = true;
+      });
+      completion1 = f1.session.prompt("Complete task.");
+      await assertWithin((async () => {
+        while (!inRetry1) await delay(5);
+      })(), 5_000, `${mode}: did not enter retry backoff`);
+      unsub1();
+      assert.equal(f1.outcomes().length, 0, `${mode}: no outcome recorded while held in backoff`);
+      const badgesBefore = f1.badges.length;
+
+      assert.equal(f1.session.flushHeldRetryOutcomeSync(), true, `${mode}: emergency flush must report held outcome flushed`);
+      assert.equal(f1.session.flushHeldRetryOutcomeSync(), false, `${mode}: second flush must be a no-op`);
+      assert.equal(f1.badges.length, badgesBefore, `${mode}: emergency flush must not invoke ui.setWidget`);
+
+      const sessionFile1 = f1.session.sessionManager.getSessionFile();
+      assert.ok(sessionFile1, `${mode}: disk session file expected`);
+      const diskOutcomes1 = readDiskOutcomes(sessionFile1);
+      assert.equal(diskOutcomes1.length, 1, `${mode}: expected exactly one persisted vinci-task-outcome on disk`);
+      assert.equal(diskOutcomes1[0].state, "BLOCKED", `${mode}: persisted emergency outcome state must be BLOCKED`);
+      assert.match(diskOutcomes1[0].reason, /Connection error\./, `${mode}: persisted reason must carry held error`);
+      assert.deepEqual(f1.extensionErrors, [], `${mode}: emergency flush must produce zero extension errors`);
+    } finally {
+      f1.session.abortRetry();
+      await completion1?.catch(() => {});
+      f1.close();
+    }
+
+    const f2 = await fixture(mode, { baseDelayMs: 60_000, persistSession: true });
+    let completion2;
+    try {
+      f2.faux.setResponses([connectionError()]);
+      let inRetry2 = false;
+      const unsub2 = f2.session.subscribe((event) => {
+        if (event.type === "auto_retry_start") inRetry2 = true;
+      });
+      completion2 = f2.session.prompt("Complete task under expired deadline.");
+      await assertWithin((async () => {
+        while (!inRetry2) await delay(5);
+      })(), 5_000, `${mode}: second fixture did not enter retry backoff`);
+      unsub2();
+
+      assert.equal(f2.session.flushHeldRetryOutcomeSync(0), true, `${mode}: expired-budget emergency flush must still persist receipt`);
+      const diskOutcomes2 = readDiskOutcomes(f2.session.sessionManager.getSessionFile());
+      assert.equal(diskOutcomes2.length, 1, `${mode}: expected persisted vinci-task-outcome under zero budget`);
+      assert.equal(diskOutcomes2[0].state, "BLOCKED");
+      assert.match(diskOutcomes2[0].reason, /Connection error\./);
+    } finally {
+      f2.session.abortRetry();
+      await completion2?.catch(() => {});
+      f2.close();
     }
   },
 };

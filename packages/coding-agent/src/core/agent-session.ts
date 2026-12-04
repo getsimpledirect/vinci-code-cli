@@ -342,6 +342,7 @@ export class AgentSession {
 	/** Every terminal agent_end delivery still running (retried or direct); disposal, teardown,
 	 *  compaction, and tree navigation wait for all of them, bounded. */
 	private _activeHeldDeliveries = new Set<Promise<void>>();
+	private _suppressEventEmit = false;
 
 	// Bash execution state
 	private readonly _bashAbortControllers = new Set<AbortController>();
@@ -544,6 +545,7 @@ export class AgentSession {
 
 	/** Emit an event to all listeners */
 	private _emit(event: AgentSessionEvent): void {
+		if (this._suppressEventEmit) return;
 		for (const l of this._eventListeners) {
 			l(event);
 		}
@@ -3325,6 +3327,32 @@ export class AgentSession {
 		this.abortRetry();
 		this._retryAttempt = 0;
 		await this._releaseHeldAgentEnd([], retryCancelled);
+	}
+
+	/** Synchronously flush opt-in emergency held-retry outcome handlers before a dead-terminal exit (#179). */
+	flushHeldRetryOutcomeSync(budgetMs = 500): boolean {
+		const held = this._heldRetryAgentEndMessages;
+		if (!held || held.length === 0) return false;
+		this._heldRetryAgentEndMessages = undefined;
+		this._heldRetryGeneration = undefined;
+		try {
+			this._retryAbortController?.abort();
+		} catch {}
+		const boundedMs = Number.isFinite(budgetMs) ? Math.max(0, budgetMs) : 500;
+		const deadlineMs = Date.now() + boundedMs;
+		const previousSuppress = this._suppressEventEmit;
+		this._suppressEventEmit = true;
+		try {
+			this._extensionRunner.emitEmergencyHeldRetryFlushSync({
+				type: "agent_end_emergency_flush",
+				messages: held,
+				willRetry: false,
+				deadlineMs,
+			});
+		} finally {
+			this._suppressEventEmit = previousSuppress;
+		}
+		return true;
 	}
 
 	/** Cancel backoff and allow bounded terminal delivery before reload, teardown, compaction, or tree navigation. */

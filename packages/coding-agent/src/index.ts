@@ -65,6 +65,7 @@ export {
 export { createEventBus, type EventBus, type EventBusController } from "./core/event-bus.ts";
 // Extension system
 export type {
+	AgentEndEmergencyFlushEvent,
 	AgentEndEvent,
 	AgentStartEvent,
 	AgentToolResult,

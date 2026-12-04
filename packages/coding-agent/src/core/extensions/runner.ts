@@ -12,6 +12,7 @@ import type { ModelRegistry } from "../model-registry.ts";
 import type { SessionManager } from "../session-manager.ts";
 import type { BuildSystemPromptOptions } from "../system-prompt.ts";
 import type {
+	AgentEndEmergencyFlushEvent,
 	BeforeAgentStartEvent,
 	BeforeAgentStartEventResult,
 	BeforeProviderHeadersEvent,
@@ -149,6 +150,7 @@ type RunnerEmitEvent = Exclude<
 	| BeforeProviderRequestEvent
 	| BeforeProviderHeadersEvent
 	| BeforeAgentStartEvent
+	| AgentEndEmergencyFlushEvent
 	| MessageEndEvent
 	| ResourcesDiscoverEvent
 	| InputEvent
@@ -817,6 +819,61 @@ export class ExtensionRunner {
 			event.type === "session_before_compact" ||
 			event.type === "session_before_tree"
 		);
+	}
+
+	private createEmergencyNoUiContext(): ExtensionContext {
+		const context = Object.defineProperties(
+			{},
+			Object.getOwnPropertyDescriptors(this.createContext()),
+		) as ExtensionContext;
+		Object.defineProperties(context, {
+			ui: {
+				get: () => {
+					this.assertActive();
+					return noOpUIContext;
+				},
+				enumerable: true,
+				configurable: true,
+			},
+			hasUI: {
+				get: () => {
+					this.assertActive();
+					return false;
+				},
+				enumerable: true,
+				configurable: true,
+			},
+			shutdown: { value: () => {}, enumerable: true, configurable: true },
+			abort: { value: () => {}, enumerable: true, configurable: true },
+			compact: { value: () => {}, enumerable: true, configurable: true },
+		});
+		return context;
+	}
+
+	/** Synchronously flush opt-in emergency held-retry handlers with no UI or terminal output (#179). */
+	emitEmergencyHeldRetryFlushSync(event: AgentEndEmergencyFlushEvent): void {
+		if (this.staleMessage || this.stopEmitOnStale) return;
+		const ctx = this.createEmergencyNoUiContext();
+		let invoked = 0;
+
+		for (const ext of this.extensions) {
+			const handlers = ext.handlers.get("agent_end_emergency_flush");
+			if (!handlers || handlers.length === 0) continue;
+
+			for (const handler of handlers) {
+				if (this.staleMessage || this.stopEmitOnStale) return;
+				if (invoked > 0 && Date.now() >= event.deadlineMs) return;
+				invoked++;
+				try {
+					const result = handler(event, ctx) as unknown;
+					if (result && typeof (result as Promise<unknown>).catch === "function") {
+						(result as Promise<unknown>).catch(() => {});
+					}
+				} catch {
+					// Best-effort during dead-terminal exit: never emitError into a dead TUI.
+				}
+			}
+		}
 	}
 
 	async emit<TEvent extends RunnerEmitEvent>(event: TEvent): Promise<RunnerEmitResult<TEvent>> {

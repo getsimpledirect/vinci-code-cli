@@ -21,6 +21,7 @@ export type {
 export { ExtensionRunner } from "./runner.ts";
 export type {
 	AfterProviderResponseEvent,
+	AgentEndEmergencyFlushEvent,
 	AgentEndEvent,
 	AgentStartEvent,
 	// Re-exports

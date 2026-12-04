@@ -3826,6 +3826,7 @@ export class InteractiveMode {
 	 * repaint the final frame while the process is exiting.
 	 */
 	private isShuttingDown = false;
+	private inEmergencyTerminalExit = false;
 
 	private async shutdown(options?: { fromSignal?: boolean }): Promise<void> {
 		if (this.isShuttingDown) return;
@@ -3869,10 +3870,19 @@ export class InteractiveMode {
 	}
 
 	private emergencyTerminalExit(): never {
+		if (this.inEmergencyTerminalExit) {
+			process.exit(129);
+		}
+		this.inEmergencyTerminalExit = true;
 		this.isShuttingDown = true;
 		if (this.ui.mode === "fullscreen") this.ui.markTerminalDead();
 		this.unregisterSignalHandlers();
 		killTrackedDetachedChildren();
+		try {
+			this.session.flushHeldRetryOutcomeSync();
+		} catch {
+			// Best-effort during emergency exit: never block or crash exit(129).
+		}
 		// The terminal is gone. Do not run normal shutdown because TUI and
 		// extension cleanup can write restore sequences and re-trigger EIO.
 		process.exit(129);
