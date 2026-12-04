@@ -1568,6 +1568,159 @@ test("rpc command census: every command in the rpc-mode switch has a masking ver
 	}
 });
 
+// Every streamed session/agent event type and direct JSON/RPC emit type, with its masking verdict (#210).
+// Any new AgentEvent / AgentSessionEvent / mode emit type fails the census below until classified here.
+const STREAM_EVENT_CENSUS = {
+	agent_start: "no model text",
+	agent_end: "masked by streamMask/output(): assistant and tool messages held/cut/masked",
+	turn_start: "no model text",
+	turn_end: "masked by streamMask/output(): assistant message and tool results masked",
+	message_start: "masked by streamMask/output(): assistant stream held/masked; user/toolResult masked",
+	message_update: "masked by streamMask/output(): text, thinking, and tool-call deltas held until block end",
+	message_end: "masked by streamMask/output(): final assistant/tool message normalized and masked",
+	tool_execution_start: "masked by streamMask/output(): tool args masked by stream/json masker",
+	tool_execution_update: "masked by streamMask/output(): partialResult held until end or released as placeholder",
+	tool_hooks_start: "masked by streamMask/output(): tool metadata masked by output()",
+	tool_execution_end: "masked by streamMask/output(): tool result normalized and masked",
+	queue_update: "masked by streamMask/output(): queued steering/followUp strings masked when masking is on",
+	compaction_start: "no model text",
+	entry_appended: "masked by streamMask/output(): appended session entry masked when masking is on",
+	session_info_changed: "masked by streamMask/output(): session name masked when masking is on",
+	thinking_level_changed: "no model text",
+	compaction_end: "masked by streamMask/output(): compaction summary and errorMessage masked",
+	auto_retry_start: "masked by streamMask/output(): errorMessage masked when masking is on",
+	auto_retry_end: "masked by streamMask/output(): finalError masked when masking is on",
+	extension_error: "masked by output(): extension error message masked when masking is on",
+	extension_ui_request: "masked by output(): UI request text/options/status/widgets masked when masking is on",
+	session: "masked by writeJsonEvent(): JSON mode session header masked when masking is on",
+};
+
+const RPC_EXTENSION_UI_CENSUS = {
+	select: "masked by output(): title and options",
+	confirm: "masked by output(): title and message",
+	input: "masked by output(): title and placeholder",
+	editor: "masked by output(): title and prefill",
+	notify: "masked by output(): extension notification message",
+	setStatus: "masked by output(): statusText (rendered with plain theme in RPC mode)",
+	setWidget: "masked by output(): widgetLines",
+	setTitle: "masked by output(): terminal title",
+	set_editor_text: "masked by output(): editor text",
+};
+
+test("stream event census: every AgentEvent, AgentSessionEvent, and JSON/RPC stream event has a masking verdict", () => {
+	const agentTypesSource = readFileSync(resolve(packages, "agent/src/types.ts"), "utf8");
+	const agentEventStart = agentTypesSource.indexOf("export type AgentEvent =");
+	const nextExportAfterAgent = agentTypesSource.indexOf("\nexport ", agentEventStart + 1);
+	const agentEventEnd = nextExportAfterAgent >= 0 ? nextExportAfterAgent : agentTypesSource.length;
+	assert.ok(agentEventStart >= 0 && agentEventEnd > agentEventStart, "fixture sanity: AgentEvent union found");
+	const agentEventBody = agentTypesSource.slice(agentEventStart, agentEventEnd);
+
+	const sessionSource = readFileSync(resolve(packages, "coding-agent/src/core/agent-session.ts"), "utf8");
+	const sessionEventStart = sessionSource.indexOf("export type AgentSessionEvent =");
+	const sessionEventEnd = sessionSource.indexOf("export type AgentSessionEventListener", sessionEventStart);
+	assert.ok(sessionEventStart >= 0 && sessionEventEnd > sessionEventStart, "fixture sanity: AgentSessionEvent union found");
+	const sessionEventBody = sessionSource.slice(sessionEventStart, sessionEventEnd);
+
+	const rpcSource = readFileSync(resolve(packages, "coding-agent/src/modes/rpc/rpc-mode.ts"), "utf8");
+	const printSource = readFileSync(resolve(packages, "coding-agent/src/modes/print-mode.ts"), "utf8");
+
+	const unionTypes = [...agentEventBody.matchAll(/\btype:\s*["']([^"']+)["']/g), ...sessionEventBody.matchAll(/\btype:\s*["']([^"']+)["']/g)].map((m) => m[1]);
+	// Include direct out-of-band stream types emitted by rpc-mode.ts / print-mode.ts.
+	const found = [...new Set([...unionTypes, "extension_error", "extension_ui_request", "session"])];
+	assert.ok(found.length > 0, "fixture sanity: stream event types discovered");
+	assert.deepEqual(
+		found.filter((eventType) => !Object.hasOwn(STREAM_EVENT_CENSUS, eventType)),
+		[],
+		"every streamed event type has a census verdict",
+	);
+	assert.deepEqual(
+		Object.keys(STREAM_EVENT_CENSUS).filter((eventType) => !found.includes(eventType)),
+		[],
+		"every stream census row names an active event type",
+	);
+	for (const [eventType, verdict] of Object.entries(STREAM_EVENT_CENSUS)) {
+		assert.match(
+			verdict,
+			/^(?:masked by (?:streamMask\/output\(\)|output\(\)|writeJsonEvent\(\))|unmasked by design|no model text)(?:: .+)?$/,
+			`${eventType}: valid verdict`,
+		);
+	}
+
+	// Verify rpc-mode and json-mode output paths actually enforce masking for every subscribed/emitted record.
+	assert.match(
+		rpcSource,
+		/const output = \([^)]*\) => \{\s*writeRawStdout\(serializeJsonLine\(vinciMaskEnabled\(\) \? vinciMaskStreamJson\(obj\) : obj\)\);/,
+		"rpc-mode output() routes every RPC record through vinciMaskStreamJson when masking is on",
+	);
+	assert.match(
+		rpcSource,
+		/for \(const out of streamMask\.process\(event\)\) output\(vinciMaskViewEvent\(out\)\);/,
+		"rpc-mode outputEvent() holds and masks AgentSessionEvent via VinciStreamMask and vinciMaskViewEvent",
+	);
+	assert.match(
+		rpcSource,
+		/session\.subscribe\(\(event\) => \{\s*outputEvent\(event\);/,
+		"rpc-mode subscribes session events through outputEvent()",
+	);
+	assert.match(
+		rpcSource,
+		/output\(\{\s*type:\s*"extension_error"/,
+		"rpc-mode routes extension_error through output()",
+	);
+	assert.match(
+		printSource,
+		/const writeJsonEvent = \(event: object\): void => \{\s*writeRawStdout\(`\$\{JSON\.stringify\(vinciMaskStreamJson\(event\)\)\}\\n`\);/,
+		"print-mode writeJsonEvent() masks JSON events through vinciMaskStreamJson",
+	);
+	assert.match(
+		printSource,
+		/if \(vinciMaskEnabled\(\)\) \{\s*for \(const out of streamMask\.process\(event\)\) writeJsonEvent\(out\);/,
+		"print-mode json subscriber routes events through streamMask.process and writeJsonEvent",
+	);
+	assert.match(
+		printSource,
+		/if \(vinciMaskEnabled\(\)\) \{\s*writeJsonEvent\(header\);/,
+		"print-mode json header routes through writeJsonEvent when masking is on",
+	);
+});
+
+test("rpc extension UI census: every extension_ui_request method has a masking verdict", () => {
+	const rpcTypesSource = readFileSync(resolve(packages, "coding-agent/src/modes/rpc/rpc-types.ts"), "utf8");
+	const uiStart = rpcTypesSource.indexOf("export type RpcExtensionUIRequest =");
+	const uiEnd = rpcTypesSource.indexOf("export type RpcExtensionUIResponse =", uiStart);
+	assert.ok(uiStart >= 0 && uiEnd > uiStart, "fixture sanity: RpcExtensionUIRequest union found");
+	const uiBody = rpcTypesSource.slice(uiStart, uiEnd);
+
+	const rpcSource = readFileSync(resolve(packages, "coding-agent/src/modes/rpc/rpc-mode.ts"), "utf8");
+	const uiCtxStart = rpcSource.indexOf("const createExtensionUIContext =");
+	const uiCtxEnd = rpcSource.indexOf("runtimeHost.setRebindSession", uiCtxStart);
+	assert.ok(uiCtxStart >= 0 && uiCtxEnd > uiCtxStart, "fixture sanity: createExtensionUIContext found");
+	const uiCtxBody = rpcSource.slice(uiCtxStart, uiCtxEnd);
+
+	const declaredMethods = [...uiBody.matchAll(/\bmethod:\s*["']([^"']+)["']/g)].map((m) => m[1]);
+	const emittedMethods = [...uiCtxBody.matchAll(/\bmethod:\s*["']([^"']+)["']/g)].map((m) => m[1]);
+	const found = [...new Set([...declaredMethods, ...emittedMethods])];
+	assert.ok(found.length > 0, "fixture sanity: extension UI methods discovered");
+	assert.deepEqual(
+		found.filter((method) => !Object.hasOwn(RPC_EXTENSION_UI_CENSUS, method)),
+		[],
+		"every extension_ui_request method has a census verdict",
+	);
+	assert.deepEqual(
+		Object.keys(RPC_EXTENSION_UI_CENSUS).filter((method) => !found.includes(method)),
+		[],
+		"every extension UI census row names an active method",
+	);
+	for (const [method, verdict] of Object.entries(RPC_EXTENSION_UI_CENSUS)) {
+		assert.match(verdict, /^masked by output\(\): .+/, `${method}: routed through masked output()`);
+	}
+	assert.match(
+		rpcSource,
+		/output\(\{\s*type:\s*"extension_ui_request",\s*id,\s*\.\.\.request\s*\}\s*as RpcExtensionUIRequest\)/,
+		"createDialogPromise routes dialog extension UI requests through output()",
+	);
+});
+
 // Events that name no call (an out-of-range content index, no usable id): every tool call of that message is
 // held and shown as interrupted in its final events; so is a built-in call the stream could not follow.
 for (const [label, { events, secret }] of Object.entries(fallbackCases())) {
