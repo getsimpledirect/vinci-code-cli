@@ -6,7 +6,7 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { createHarnessWithExtensions, type Harness } from "./test-harness.ts";
 
-type Delivery = "plain" | "followUp";
+type Delivery = "plain" | "followUp" | "steer";
 
 async function runWithTerminalFollowUp(
 	responses: NonNullable<Parameters<typeof createHarnessWithExtensions>[0]>["responses"],
@@ -25,7 +25,7 @@ async function runWithTerminalFollowUp(
 					try {
 						await harness.session.prompt(
 							"follow-up",
-							delivery === "followUp" ? { streamingBehavior: "followUp" } : undefined,
+							delivery === "plain" ? undefined : { streamingBehavior: delivery },
 						);
 						outcomes.push("queued");
 					} catch (error) {
@@ -75,5 +75,33 @@ describe("follow-up request from a terminal agent_end handler (#171)", () => {
 		expect(
 			harness.session.messages.some((m) => m.role === "user" && JSON.stringify(m.content).includes("follow-up")),
 		).toBe(true);
+	});
+
+	it("a steer prompt runs once the run ends (#182)", async () => {
+		const run = await runWithTerminalFollowUp(["done", "follow-up done"], "steer");
+		harness = run.harness;
+		expect(run.outcomes).toEqual(["queued"]);
+		expect(harness.faux.callCount).toBe(2);
+		expect(
+			harness.session.messages.some((m) => m.role === "user" && JSON.stringify(m.content).includes("follow-up")),
+		).toBe(true);
+		expect(harness.session.pendingMessageCount).toBe(0);
+		expect(harness.session.agent.hasQueuedMessages()).toBe(false);
+	});
+
+	it("a steer prompt runs after retries are exhausted (#182)", async () => {
+		const run = await runWithTerminalFollowUp(
+			[{ error: "Connection error." }, { error: "Connection error." }, "follow-up done"],
+			"steer",
+			{ enabled: true, maxRetries: 1, baseDelayMs: 1 },
+		);
+		harness = run.harness;
+		expect(run.outcomes).toEqual(["queued"]);
+		expect(harness.faux.callCount).toBe(3);
+		expect(
+			harness.session.messages.some((m) => m.role === "user" && JSON.stringify(m.content).includes("follow-up")),
+		).toBe(true);
+		expect(harness.session.pendingMessageCount).toBe(0);
+		expect(harness.session.agent.hasQueuedMessages()).toBe(false);
 	});
 });
