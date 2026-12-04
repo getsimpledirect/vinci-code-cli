@@ -338,9 +338,133 @@ test("heading", () => {
   const actual = build([assistant("## Status: blocked by sandbox")]);
   assert.equal(actual.state, "BLOCKED", "A top-level Markdown status heading must be recognized.");
   assert.match(actual.reason, /blocked:? by sandbox/i);
-  for (const text of ["> ## Status: blocked by sandbox", "`## Status: blocked by sandbox`", "    ## Status: blocked by sandbox", "```text\n## Status: blocked by sandbox\n```", "```text\n## Status: blocked by sandbox", "````text\n## Status: blocked by sandbox\n```", "~~~text\n## Status: blocked by sandbox\n~~"]) {
+  const plainStatus = build([assistant("Status: blocked by sandbox, before tests could run")]);
+  assert.equal(plainStatus.state, "BLOCKED", "A top-level plain Status: blocked line must be recognized.");
+  assert.equal(plainStatus.reason, "Blocked: by sandbox, before tests could run");
+  for (const text of [
+    "> ## Status: blocked by sandbox",
+    "> Status: blocked by sandbox",
+    "`## Status: blocked by sandbox`",
+    "`Status: blocked by sandbox`",
+    "    ## Status: blocked by sandbox",
+    "    Status: blocked by sandbox",
+    "```text\n## Status: blocked by sandbox\n```",
+    "```text\nStatus: blocked by sandbox\n```",
+    "```text\n## Status: blocked by sandbox",
+    "````text\n## Status: blocked by sandbox\n```",
+    "~~~text\n## Status: blocked by sandbox\n~~",
+  ]) {
     assert.equal(build([assistant(`${text}\n\nThe explanation is complete.`)]).state, "DONE", "Quoted and code status examples must remain examples.");
   }
+});
+test("bwrap-startup-sandbox-denial", async () => {
+  const bwrapFailures = [
+    "bwrap: loopback: Failed to create NETLINK_ROUTE socket: Operation not permitted\n\nCommand exited with code 1",
+    "bwrap: Creating new namespace failed: Operation not permitted\n\nCommand exited with code 1",
+    "bwrap: Can't create network socket: Permission denied\n\nCommand exited with code 1",
+    "bwrap: No permissions to create new namespace, likely because the kernel does not allow non-privileged user namespaces.\n\nCommand exited with code 1",
+    "bubblewrap: setting up network namespace: Operation not permitted\n\nCommand exited with code 1",
+  ];
+  const args = { command: "pytest" };
+  for (const diagnostic of bwrapFailures) {
+    reset();
+    const unflagged = [
+      call("bash-bwrap", "bash", args),
+      result("bash-bwrap", "bash", { isError: true, content: [{ type: "text", text: diagnostic }] }),
+      complete(),
+    ];
+    assertRequiredFailure(build(unflagged), "bash", diagnostic.split("\n")[0], args.command);
+
+    reset();
+    const flagged = [
+      call("bash-bwrap-flagged", "bash", args),
+      result("bash-bwrap-flagged", "bash", {
+        isError: true,
+        content: [{ type: "text", text: diagnostic }],
+        details: { sandboxDenied: true, sandboxDenialReason: "startup" },
+      }),
+      complete(),
+    ];
+    assertRequiredFailure(build(flagged), "bash", diagnostic.split("\n")[0], args.command);
+  }
+  reset();
+  const spoofedTextOnly = [
+    call("bash-ordinary-exit", "bash", args),
+    result("bash-ordinary-exit", "bash", {
+      isError: true,
+      content: [{ type: "text", text: bwrapFailures[0] }],
+      details: { sandboxDenied: false },
+    }),
+    complete(),
+  ];
+  assert.equal(build(spoofedTextOnly).state, "DONE", "Explicit details.sandboxDenied=false must stay authoritative over printed text.");
+
+  // Full end-to-end persistence, /usage, editor, headless exit code, resume, and later retry recovery.
+  const taskId = "bwrap-startup-e2e";
+  reset(taskId);
+  const host = registered(receipt.default);
+  const state = contextFor(host, taskId);
+  const shellHost = registered(shell.default);
+  await emit(host, "session_start", { reason: "startup" }, state.context);
+  await emit(shellHost, "session_start", {}, state.context);
+  await emit(host, "before_agent_start", { prompt: "Implement intervals.py and run pytest." }, state.context);
+  await emit(host, "agent_start", {}, state.context);
+  await emit(shellHost, "agent_start", {}, state.context);
+  const blockedMessages = [
+    call("bash-fail", "bash", args),
+    result("bash-fail", "bash", {
+      isError: true,
+      content: [{ type: "text", text: bwrapFailures[0] }],
+      details: { sandboxDenied: true, sandboxDenialReason: "startup" },
+    }),
+    assistant("Status: blocked by sandbox, before tests could run."),
+  ];
+  blockedMessages.forEach((message) => host.branch.push({ type: "message", message }));
+  await emit(host, "agent_end", { messages: blockedMessages }, state.context);
+  await emit(shellHost, "agent_end", { messages: blockedMessages }, state.context);
+  assert.equal(outcome.getVinciTaskOutcome().state, "BLOCKED");
+  assert.equal(state.exitHint, 3);
+  assert.equal(printMode.printModeExitCode({ mode: "text", lastMessage: blockedMessages.at(-1), submitted: ["Implement intervals.py and run pytest."], headlessExitHint: state.exitHint }).exitCode, 3);
+  assert.match(state.renderReceipt(), /Stopped — needs you/);
+  assert.match(state.renderEditor(), /Blocked/);
+  await host.commands.get("usage").handler("", state.context);
+  assert.match(state.notifications.at(-1).text, /State: Stopped — needs you/);
+  await emit(shellHost, "session_shutdown", {}, state.context);
+
+  // Resume preserves BLOCKED in editor, /usage, Vero, and receipt.
+  outcome.setVinciTaskOutcome(undefined);
+  uiState.resetVinciUiState();
+  const resumedHost = registered(receipt.default);
+  resumedHost.branch.push(...JSON.parse(JSON.stringify(host.branch)));
+  const resumed = contextFor(resumedHost, taskId);
+  await emit(resumedHost, "session_start", { reason: "resume" }, resumed.context);
+  const resumedShell = registered(shell.default);
+  await emit(resumedShell, "session_start", {}, resumed.context);
+  assert.equal(outcome.getVinciTaskOutcome().state, "BLOCKED");
+  assert.equal(vero.getVeroPresentation().label, "Blocked");
+  assert.match(resumed.renderEditor(), /Blocked/);
+  assert.match(resumed.renderReceipt(), /Stopped — needs you/);
+  await resumedHost.commands.get("usage").handler("", resumed.context);
+  assert.match(resumed.notifications.at(-1).text, /State: Stopped — needs you/);
+
+  // A subsequent successful retry clears the persisted blocker to DONE.
+  await emit(resumedHost, "before_agent_start", { prompt: "Retry pytest now." }, resumed.context);
+  await emit(resumedHost, "agent_start", {}, resumed.context);
+  await emit(resumedShell, "agent_start", {}, resumed.context);
+  const recoveredMessages = [
+    call("bash-retry", "bash", args),
+    result("bash-retry", "bash", { details: { execution: { exitCode: 0, originalCommand: true, cwd } } }),
+    complete(),
+  ];
+  recoveredMessages.forEach((message) => resumedHost.branch.push({ type: "message", message }));
+  await emit(resumedHost, "agent_end", { messages: recoveredMessages }, resumed.context);
+  await emit(resumedShell, "agent_end", { messages: recoveredMessages }, resumed.context);
+  assert.equal(outcome.getVinciTaskOutcome().state, "DONE");
+  assert.equal(vero.getVeroPresentation().label, "Done");
+  assert.match(resumed.renderEditor(), /Done/);
+  await resumedHost.commands.get("usage").handler("", resumed.context);
+  assert.match(resumed.notifications.at(-1).text, /State: Done/);
+  await emit(resumedShell, "session_shutdown", {}, resumed.context);
 });
 test("cancellation", () => {
   reset();
