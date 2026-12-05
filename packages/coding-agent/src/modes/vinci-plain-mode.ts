@@ -19,6 +19,7 @@ import type { AgentSession } from "../core/agent-session.ts";
 import type { AgentSessionRuntime } from "../core/agent-session-runtime.ts";
 import { noOpUIContext } from "../core/extensions/runner.ts";
 import { FooterDataProvider } from "../core/footer-data-provider.ts";
+import { vinciStripControlText } from "../utils/ansi.ts";
 import { openBrowser } from "../utils/open-browser.ts";
 import { isSupportedSignInUrl } from "./interactive/components/login-dialog.ts";
 import {
@@ -33,6 +34,55 @@ type PlainModeOptions = {
 	initialImages?: ImageContent[];
 	messages: string[];
 };
+
+const PLAIN_BUILTIN_COMMANDS: ReadonlyArray<{ name: string; description: string }> = [
+	{ name: "login", description: "Sign in or connect a provider" },
+	{ name: "logout", description: "Sign out of a provider" },
+	{ name: "model", description: "Switch active model" },
+	{ name: "other", description: "Toggle other providers" },
+	{ name: "new", description: "Start a new session" },
+	{ name: "reload", description: "Reload extensions and settings" },
+	{ name: "compact", description: "Compact session context" },
+	{ name: "commands", description: "List available slash commands" },
+	{ name: "help", description: "List available slash commands" },
+	{ name: "quit", description: "Exit Vinci" },
+];
+
+function sanitizeCommandField(text: string): string {
+	return vinciStripControlText(text)
+		.replace(/[\r\n\t]/g, " ")
+		.trim();
+}
+
+export function formatPlainSlashCommands(session: AgentSession): string[] {
+	const commands = new Map<string, string>();
+	const add = (rawName: string, rawDescription?: string) => {
+		const name = sanitizeCommandField(rawName).replace(/^\/+/, "");
+		if (!name) return;
+		const description = rawDescription ? sanitizeCommandField(rawDescription) : "";
+		const existing = commands.get(name);
+		if (existing === undefined || (!existing && description)) {
+			commands.set(name, description);
+		}
+	};
+
+	for (const entry of PLAIN_BUILTIN_COMMANDS) {
+		add(entry.name, entry.description);
+	}
+	for (const command of session.extensionRunner?.getRegisteredCommands() ?? []) {
+		add(command.invocationName, command.description);
+	}
+	for (const template of session.promptTemplates ?? []) {
+		add(template.name, template.description);
+	}
+	for (const skill of session.resourceLoader?.getSkills?.().skills ?? []) {
+		add(`skill:${skill.name}`, skill.description);
+	}
+
+	return [...commands.entries()]
+		.sort(([a], [b]) => a.localeCompare(b))
+		.map(([name, description]) => `  /${name}${description ? ` - ${description}` : ""}`);
+}
 
 async function chooseProvider(
 	session: AgentSession,
@@ -182,8 +232,12 @@ export async function runVinciPlainMode(runtime: AgentSessionRuntime, options: P
 					),
 				input: (title, _placeholder, opts) => withPrompt("input", () => lines.ask(`${title} `, opts)),
 				editor: (title, prefill) => withPrompt("input", async () => (await lines.ask(`${title} `)) || prefill),
-				notify: (message) => lines.write(message),
+				notify: (message) => lines.write(vinciStripControlText(message)),
 				setStatus: () => {},
+				custom: async () => {
+					lines.write("This panel is not available in plain output.");
+					return undefined as never;
+				},
 			},
 			commandContextActions: {
 				waitForIdle: () => session.agent.waitForIdle(),
@@ -329,8 +383,8 @@ export async function runVinciPlainMode(runtime: AgentSessionRuntime, options: P
 				writeHeader();
 			} else if (input === "/compact") {
 				await current.compact();
-			} else if (input === "/help") {
-				lines.write("/login, /logout, /model, /other, /new, /reload, /compact, /undo, /quit");
+			} else if (input === "/commands" || input === "/help") {
+				lines.write(["Available slash commands:", ...formatPlainSlashCommands(current)].join("\n"));
 			} else await prompt(input);
 		}
 	} finally {

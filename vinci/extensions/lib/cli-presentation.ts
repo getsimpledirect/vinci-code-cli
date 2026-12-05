@@ -1,6 +1,29 @@
+import { stripVTControlCharacters } from "node:util";
+
+const CONTROL_STRING_RE =
+  /(?:\x1b\]|\x9d)[\s\S]*?(?:\x1b\\|\x07|\x9c|$)|(?:\x1b[PX^_]|[\x90\x98\x9e\x9f])[\s\S]*?(?:\x1b\\|\x9c|$)/g;
+const CSI_RE = /(?:\x1b\[|\x9b)[\x30-\x3f]*[\x20-\x2f]*(?:[\x40-\x7e]|$)/g;
+const LONE_CONTROL_RE = /[\x00-\x08\x0b-\x1f\x7f-\x9f]/g;
+const CONTROL_FAST_RE = /[\x00-\x08\x0b-\x1f\x7f-\x9f]/;
+
 /** Presentation settings shared by startup and the Vinci extensions. */
 export function vinciPlainPresentation(): boolean {
   return process.env.TERM === "dumb" || process.env.VINCI_PLAIN === "1" || process.env.VINCI_SCREEN_READER === "1";
+}
+
+/** Remove terminal control strings, CSI/OSC sequences, ESC, and C0/C1 control bytes while preserving newlines/tabs. */
+export function sanitizePlainText(text: string): string {
+  if (!CONTROL_FAST_RE.test(text)) return text;
+  const noNul = text.replace(/\x00/g, "");
+  return stripVTControlCharacters(noNul.replace(CONTROL_STRING_RE, "").replace(CSI_RE, "")).replace(
+    LONE_CONTROL_RE,
+    "",
+  );
+}
+
+/** Single-line plain-text sanitization for list labels, options, and command metadata. */
+export function sanitizePlainInline(text: string): string {
+  return sanitizePlainText(text).replace(/[\r\n\t]/g, " ").trim();
 }
 
 export function vinciNoColor(): boolean {
