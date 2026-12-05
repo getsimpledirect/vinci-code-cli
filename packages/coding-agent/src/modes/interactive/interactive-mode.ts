@@ -424,6 +424,12 @@ export interface InteractiveModeOptions {
 }
 
 export class InteractiveMode {
+	private static restoreEditorComponent(self: InteractiveMode, editor: Component = self.editor as Component): void {
+		self.editorContainer.clear();
+		if (!self.plainMode && editor) {
+			self.editorContainer.addChild(editor);
+		}
+	}
 	private runtimeHost: AgentSessionRuntime;
 	private ui: TUI;
 	private loadedResourcesContainer: Container;
@@ -2527,19 +2533,12 @@ export class InteractiveMode {
 		});
 	}
 
-	private restoreEditorComponent(editor: Component = this.editor as Component): void {
-		this.editorContainer.clear();
-		if (!this.plainMode) {
-			this.editorContainer.addChild(editor);
-		}
-	}
-
 	/**
 	 * Hide the extension selector.
 	 */
 	private hideExtensionSelector(): void {
 		this.extensionSelector?.dispose();
-		this.restoreEditorComponent();
+		InteractiveMode.restoreEditorComponent(this);
 		this.extensionSelector = undefined;
 		this.ui.setFocus(this.editor);
 		this.ui.requestRender();
@@ -2634,7 +2633,7 @@ export class InteractiveMode {
 	 */
 	private hideExtensionInput(): void {
 		this.extensionInput?.dispose();
-		this.restoreEditorComponent();
+		InteractiveMode.restoreEditorComponent(this);
 		this.extensionInput = undefined;
 		this.ui.setFocus(this.editor);
 		this.ui.requestRender();
@@ -2673,7 +2672,7 @@ export class InteractiveMode {
 	 * Hide the extension editor.
 	 */
 	private hideExtensionEditor(): void {
-		this.restoreEditorComponent();
+		InteractiveMode.restoreEditorComponent(this);
 		this.extensionEditor = undefined;
 		this.ui.setFocus(this.editor);
 		this.ui.requestRender();
@@ -2789,7 +2788,7 @@ export class InteractiveMode {
 		}
 
 		const restoreEditor = () => {
-			this.restoreEditorComponent();
+			InteractiveMode.restoreEditorComponent(this);
 			this.editor.setText(savedText);
 			this.ui.setFocus(this.editor);
 			this.ui.requestRender();
@@ -4586,7 +4585,7 @@ export class InteractiveMode {
 	 */
 	private showSelector(create: (done: () => void) => { component: Component; focus: Component }): void {
 		const done = () => {
-			this.restoreEditorComponent();
+			InteractiveMode.restoreEditorComponent(this);
 			this.ui.setFocus(this.editor);
 		};
 		const { component, focus } = create(done);
@@ -5581,7 +5580,7 @@ export class InteractiveMode {
 
 	private showBedrockSetupDialog(providerId: string, providerName: string): void {
 		const restoreEditor = () => {
-			this.restoreEditorComponent();
+			InteractiveMode.restoreEditorComponent(this);
 			this.ui.setFocus(this.editor);
 			this.ui.requestRender();
 		};
@@ -5625,7 +5624,7 @@ export class InteractiveMode {
 		this.ui.requestRender();
 
 		const restoreEditor = () => {
-			this.restoreEditorComponent();
+			InteractiveMode.restoreEditorComponent(this);
 			this.ui.setFocus(this.editor);
 			this.ui.requestRender();
 		};
@@ -5718,7 +5717,7 @@ export class InteractiveMode {
 
 		// Restore editor helper
 		const restoreEditor = () => {
-			this.restoreEditorComponent();
+			InteractiveMode.restoreEditorComponent(this);
 			this.ui.setFocus(this.editor);
 			this.ui.requestRender();
 		};
@@ -5824,7 +5823,7 @@ export class InteractiveMode {
 		await new Promise((resolve) => process.nextTick(resolve));
 
 		const dismissReloadBox = (editor: Component) => {
-			this.restoreEditorComponent(editor);
+			InteractiveMode.restoreEditorComponent(this, editor);
 			this.ui.setFocus(editor);
 			this.ui.requestRender();
 		};
@@ -6020,7 +6019,7 @@ export class InteractiveMode {
 
 		const restoreEditor = () => {
 			loader.dispose();
-			this.restoreEditorComponent();
+			InteractiveMode.restoreEditorComponent(this);
 			this.ui.setFocus(this.editor);
 			try {
 				fs.unlinkSync(tmpFile);
