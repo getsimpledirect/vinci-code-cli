@@ -1545,18 +1545,25 @@ export class AgentSession {
 
 		const cappedPrompt = this._vinciPrompt;
 		const actionLimitStop = this._vinciActionLimitStop;
+		// Once a continue is queued, also recognize a repeat request with an appended instruction.
+		const continueText = cappedPrompt?.followUp ? (text.split(/\s+and\s+/i, 1)[0] ?? text) : text;
 		if (
 			this._extensionMode === "tui" &&
 			this.isStreaming &&
 			cappedPrompt &&
 			options?.streamingBehavior &&
 			(options.source ?? "interactive") === "interactive" &&
-			actionLimitStop?.continuePattern.test(text)
+			actionLimitStop?.continuePattern.test(continueText)
 		) {
 			// The agent's follow-up queue is drained inside the current run. Hold this input
 			// until the run settles so the idle input hook can grant a fresh budget.
 			const signal = this.agent.signal;
-			if (!cappedPrompt.followUp && signal && !signal.aborted) {
+			if (cappedPrompt.followUp) {
+				this._extensionUIContext?.notify(
+					"A continue is already queued. Resend any additional instructions after the next turn starts.",
+					"warning",
+				);
+			} else if (signal && !signal.aborted) {
 				cappedPrompt.followUp = {
 					text,
 					options: { expandPromptTemplates, images: options.images },

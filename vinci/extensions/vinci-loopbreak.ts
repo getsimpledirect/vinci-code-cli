@@ -1066,7 +1066,6 @@ export default function (pi: ExtensionAPI) {
     reason: string,
     humanReason: string,
     toolResult = "Vinci stopped a repeated action before it could run again.",
-    actionStop?: ActionLimitStop,
   ): { block: true; reason: string } {
     if (ctx.hasUI && hardBlocks === 0) ctx.ui.notify(note, "warning");
     requestVinciAutomationStop(humanReason);
@@ -1078,12 +1077,13 @@ export default function (pi: ExtensionAPI) {
     if (TURNSTOP && hardBlocks >= 4 && !stopScheduled) {
       stopScheduled = true;
       // The delayed abort must not interrupt a queued continue that has already started.
-      const stopCappedRun = actionLimitStop !== undefined && canTypeFreshTurnContinue(ctx);
+      const cappedStop = actionLimitStop;
+      const stopCappedRun = cappedStop !== undefined && canTypeFreshTurnContinue(ctx);
       const signal = stopCappedRun ? ctx.signal : undefined;
       setTimeout(() => {
         try {
           if (stopCappedRun && (ctx.signal !== signal || signal?.aborted)) return;
-          if (actionStop && signal) actionStop.turnstopSignal = signal;
+          if (cappedStop && signal) cappedStop.turnstopSignal = signal;
           ctx.abort();
         } catch {
           /* best-effort — the block already capped this call */
@@ -1398,7 +1398,6 @@ export default function (pi: ExtensionAPI) {
         `${STOP_AND_REPORT}\n\n(Action ${actionCalls} this turn — over the limit. Write your answer as plain text now; further non-navigation calls will also be blocked.)`,
         actionLimitStopReason(ctx),
         actionLimitStopReason(ctx),
-        actionLimitStop,
       );
       return { ...blocked, vinciActionLimitStop: actionLimitStop };
     }

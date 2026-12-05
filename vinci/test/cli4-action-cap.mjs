@@ -136,7 +136,7 @@ async function withDeferredTurnstop(run) {
   };
   try {
     return await run(() => {
-      assert.equal(timers.length, 1, "the fourth cap refusal scheduled one deferred turnstop");
+      assert.equal(timers.length, 1, "the fourth firm block scheduled one deferred turnstop");
       timers.shift()();
     });
   } finally {
@@ -415,6 +415,60 @@ try {
     assert.deepEqual(warnings.filter((warning) => warning.includes("25 actions")), [
       "Vinci reached the limit of 25 actions for this turn — telling it to stop and answer. Press Escape if you want to step in.",
     ], "the action-cap warning names the default interrupt key");
+  });
+
+  await check("P3-1 a non-ceiling fourth hard block preserves exactly one fresh continue", async () => {
+    const result = await withDeferredTurnstop((fire) => interactive({
+      inputs: ["continue"], first: exhaust(), after: [fauxAssistantMessage("Continuing once.")],
+      onClosing: async ({ session }) => {
+        assert.equal(session.vinciActionLimit, 25, "the action cap supplied the first firm block");
+        assert.deepEqual(session.getFollowUpMessages(), ["continue"], "continue is queued before the repeat blocks");
+        const { extensionRunner: runner } = session;
+        const createContext = runner.createContext.bind(runner);
+        // Exercise the real read-only shell hook with escalation disabled and no shell execution.
+        runner.createContext = () => Object.defineProperty(createContext(), "model", { value: undefined });
+        const blocks = [];
+        for (let i = 1; i <= 7; i++) {
+          const result = await runner.emitToolCall({
+            type: "tool_call", toolName: "bash", toolCallId: `status-${i}`, input: { command: "git status" },
+          });
+          blocks.push(result?.reason);
+        }
+        assert.deepEqual(blocks, [undefined, undefined,
+          "Vinci paused a repeated action to try another approach.",
+          "Vinci paused a repeated action and reconsidered it.",
+          ...Array(3).fill("Vinci stopped a repeated action before it could run again."),
+        ], "three firm fixation blocks follow the first action-cap block");
+        const signal = session.agent.signal;
+        fire();
+        assert.equal(signal.aborted, true, "the repeat block's timer aborts the original run");
+      },
+    }));
+    assert.deepEqual(result.timeline.slice(2), ["agent_end", "agent_start", "continue", "agent_end"],
+      "the mixed-block turnstop preserves one fresh continue");
+  });
+
+  await check("P3-2 a second continue-like input while one is queued emits a warning", async () => {
+    const results = [];
+    for (const input of ["continue and fix X", "keep going"]) {
+      results.push(await interactive({
+        inputs: ["continue", input], first: exhaust(),
+        after: [fauxAssistantMessage("Continuing once."), fauxAssistantMessage("Unexpected extra response.")],
+      }));
+    }
+    const notice = "A continue is already queued. Resend any additional instructions after the next turn starts.";
+    assert.deepEqual(results.map(({ warnings }) => warnings.filter((warning) => warning.includes("already queued"))),
+      [[notice], [notice]], "the terminal warns about both the amended continue and the plain alias");
+    const freshTurn = ["agent_end", "agent_start", "continue", "agent_end"];
+    assert.deepEqual(results.map(({ timeline }) => timeline.slice(2)), [freshTurn, freshTurn],
+      "both submissions keep the original continue as the single fresh turn");
+  });
+
+  await check("Lookup-cap warning names Escape as the interrupt key", async () => {
+    const { warnings } = await interactive({ inputs: [], first: exhaust({ lookups: 121, writes: 25 }) });
+    assert.deepEqual(warnings.filter((warning) => warning.includes("120 read-only lookups")), [
+      "Vinci reached the limit of 120 read-only lookups for this turn — telling it to stop and answer. Press Escape if you want to step in.",
+    ], "the lookup-cap warning names the default interrupt key");
   });
 } finally {
   rmSync(scratch, { recursive: true, force: true });
