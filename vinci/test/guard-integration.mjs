@@ -2614,15 +2614,94 @@ try {
   check("`echo >& tee out.txt` keeps its previous classification", guard.isShellFileWrite("echo >& tee out.txt"));
   check("168: an escaped `\\&` before `>` is a write", guard.isShellFileWrite("echo x \\&> out.txt"));
   check("168: three backslashes then `&>` is a write", guard.isShellFileWrite("echo x \\\\\\&> out.txt"));
-  // Quotes are not parsed either: an operator inside quotes counts as a write, exactly as main's `>`
-  // does (main also refuses `echo '>out.txt'`). Quote-aware detection for every operator is tracked
-  // separately.
-  for (const [quoted, mainAnalogue] of [
+  // #217: Quote-aware detection allows literal redirect operators inside quotes (for both `>` and `&>`/`&>>`/`>|`).
+  for (const [quoted, legacyAnalogue] of [
     ["echo '&>out.txt'", "echo '>out.txt'"],
     ['echo "a&>>b"', 'echo "a>>b"'],
     ["printf '%s\\n' '>|out.txt'", "printf '%s\\n' '>out.txt'"],
   ]) {
-    check(`a quoted operator is classified like main's quoted \`>\`: ${JSON.stringify(quoted)}`, guard.isShellFileWrite(quoted) && guard.isShellFileWrite(mainAnalogue));
+    for (const command of [quoted, legacyAnalogue]) {
+      const selectionCount = selections.length;
+      const result = await toolCall("bash", { command });
+      check(
+        `#217 quoted operator is not a shell file write and runs unprompted: ${JSON.stringify(command)}`,
+        guard.isShellFileWrite(command) === false && result === undefined && selections.length === selectionCount,
+      );
+    }
+  }
+  // #217: Quoted redirects and exit-only nested shell flags (--version/--help, plus fish -v/-h) write nothing,
+  // while real writes, command substitutions, unterminated quotes, and execution-preserving flags fail closed.
+  for (const command of [
+    "exec echo 'x > out.txt'",
+    "bash -c 'echo \"x > out.txt\"'",
+    "bash -c \"echo 'x > out.txt'\"",
+    "bash -c 'exec echo \"x > out.txt\"'",
+    'FOO=1 echo "x > out.txt"',
+    "echo $'a\\'b > out.txt'",
+    "echo \"don't > out.txt\"",
+    "echo 'say \"hi > out.txt\"'",
+    "echo x \\> out.txt",
+    "bash --version -c 'echo x > out.txt'",
+    "bash --help -c 'echo x > out.txt'",
+    "bash -c --version 'echo x > out.txt'",
+    "sh --version -c 'echo x > out.txt'",
+    "zsh --version -c 'echo x > out.txt'",
+    "zsh --help -c 'echo x > out.txt'",
+    "ksh --version -c 'echo x > out.txt'",
+    "fish --version -c 'echo x > out.txt'",
+    "fish --help -c 'echo x > out.txt'",
+    "fish -v -c 'echo x > out.txt'",
+    "fish -h -c 'echo x > out.txt'",
+    "fish --ver -c 'echo x > out.txt'",
+    "fish --hel -C 'echo x > out.txt'",
+  ]) {
+    const selectionCount = selections.length;
+    const result = await toolCall("bash", { command });
+    check(
+      `#217 non-writing quoted or exit-only form is allowed: ${JSON.stringify(command)}`,
+      guard.isShellFileWrite(command) === false && result === undefined && selections.length === selectionCount,
+    );
+  }
+  {
+    const command = 'env FOO=1 echo "x > out.txt"';
+    const result = await toolCall("bash", { command });
+    check(
+      `#217 env wrapper with quoted redirect is not routed as a shell file write: ${JSON.stringify(command)}`,
+      guard.isShellFileWrite(command) === false && (!result?.block || !/shell-based file write/i.test(result.reason)),
+    );
+  }
+  for (const command of [
+    "exec echo 'x > out.txt' > actual.txt",
+    "bash -c 'echo \"x > out.txt\" > actual.txt'",
+    "bash -c 'echo \"$(echo x > out.txt)\"'",
+    "echo 'a\\' > out.txt",
+    "echo $'a\\'' > out.txt",
+    'echo "a\\\\" > out.txt',
+    'echo "unterminated > out.txt',
+    "echo 'unterminated > out.txt",
+    "echo $'unterminated > out.txt",
+    "echo x \\\\> out.txt",
+    "bash -v -c 'echo x > out.txt'",
+    "zsh -v -c 'echo x > out.txt'",
+    "bash -h -c 'echo x > out.txt'",
+    "bash -c 'echo x > out.txt' --version",
+    "bash --rcfile --version -c 'echo x > out.txt'",
+    "bash -o --version -c 'echo x > out.txt'",
+    "fish -d -v -c 'echo x > out.txt'",
+    "fish -dv -c 'echo x > out.txt'",
+    "fish --debug --version -c 'echo x > out.txt'",
+    "fish -c 'echo x > out.txt' -- --version",
+    "bash --version -c 'echo ok' && echo x > out.txt",
+  ]) {
+    const selectionCount = selections.length;
+    const result = await toolCall("bash", { command });
+    check(
+      `#217 real write or fail-closed control takes the shell-write block: ${JSON.stringify(command)}`,
+      guard.isShellFileWrite(command) === true &&
+        result?.block === true &&
+        /shell-based file write/i.test(result.reason) &&
+        selections.length === selectionCount,
+    );
   }
   // Comments are not parsed (a look-alike `#` could hide a write), so an operator in comment text
   // counts as a write, as `>` already does on main.
