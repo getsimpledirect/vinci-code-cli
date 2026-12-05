@@ -29,7 +29,7 @@ import { type ExtensionAPI, type ExtensionContext, vinciMaskSecrets } from "@ear
 import { matchesKey, truncateToWidth } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { canonicalVinciClass } from "./lib/vinci-class.ts";
-import { vinciPlainPresentation } from "./lib/cli-presentation.ts";
+import { sanitizePlainInline, sanitizePlainText, vinciPlainPresentation } from "./lib/cli-presentation.ts";
 import { getVinciConfirmationGates } from "./lib/control.ts";
 import {
   type AskOption,
@@ -890,13 +890,20 @@ export default function (pi: ExtensionAPI) {
     if (vinciPlainPresentation() && typeof ctx.ui.input === "function" && typeof ctx.ui.notify === "function") {
       const optionLines = options.map(
         (option, index) =>
-          `  ${index + 1}. ${option.label}${option.recommended ? " (Recommended)" : ""}${option.description ? ` - ${option.description}` : ""}`,
+          `  ${index + 1}. ${sanitizePlainInline(option.label)}${option.recommended ? " (Recommended)" : ""}${option.description ? ` - ${sanitizePlainInline(option.description)}` : ""}`,
       );
-      ctx.ui.notify([question, ...optionLines].join("\n"), "info");
+      ctx.ui.notify([sanitizePlainText(question), ...optionLines].join("\n"), "info");
       while (true) {
-        const answer = await ctx.ui.input(
-          "Enter comma-separated numbers (e.g. 1, 3), 'none', or press Enter to cancel:",
-        );
+        let answer: string | undefined;
+        try {
+          answer = await ctx.ui.input(
+            "Enter comma-separated numbers (e.g. 1, 3), 'none', or press Enter to cancel:",
+            "",
+            promptOptions(ctx),
+          );
+        } catch {
+          return undefined;
+        }
         const parsed = parsePlainChecklistSelection(answer, options.length);
         if (parsed === "cancel") return undefined;
         if (parsed === "invalid") {

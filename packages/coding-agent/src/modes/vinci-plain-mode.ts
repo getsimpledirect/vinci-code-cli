@@ -1,5 +1,4 @@
 import { basename } from "node:path";
-import { stripVTControlCharacters } from "node:util";
 import type { ImageContent, OAuthProviderId } from "@earendil-works/pi-ai/compat";
 import {
 	getVinciLook,
@@ -20,6 +19,7 @@ import type { AgentSession } from "../core/agent-session.ts";
 import type { AgentSessionRuntime } from "../core/agent-session-runtime.ts";
 import { noOpUIContext } from "../core/extensions/runner.ts";
 import { FooterDataProvider } from "../core/footer-data-provider.ts";
+import { vinciStripControlText } from "../utils/ansi.ts";
 import { openBrowser } from "../utils/open-browser.ts";
 import { isSupportedSignInUrl } from "./interactive/components/login-dialog.ts";
 import {
@@ -49,7 +49,7 @@ const PLAIN_BUILTIN_COMMANDS: ReadonlyArray<{ name: string; description: string 
 ];
 
 function sanitizeCommandField(text: string): string {
-	return stripVTControlCharacters(text)
+	return vinciStripControlText(text)
 		.replace(/[\r\n\t]/g, " ")
 		.trim();
 }
@@ -232,7 +232,7 @@ export async function runVinciPlainMode(runtime: AgentSessionRuntime, options: P
 					),
 				input: (title, _placeholder, opts) => withPrompt("input", () => lines.ask(`${title} `, opts)),
 				editor: (title, prefill) => withPrompt("input", async () => (await lines.ask(`${title} `)) || prefill),
-				notify: (message) => lines.write(message),
+				notify: (message) => lines.write(vinciStripControlText(message)),
 				setStatus: () => {},
 				custom: async () => {
 					lines.write("This panel is not available in plain output.");

@@ -5,15 +5,16 @@ import { fauxAssistantMessage } from "@earendil-works/pi-ai/compat";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { parsePlainChecklistSelection } from "../../../vinci/extensions/lib/ask-checklist.ts";
 import registerCouncil from "../../../vinci/extensions/vinci-council.ts";
-import registerCrew from "../../../vinci/extensions/vinci-crew.ts";
+import registerCrew, { runPlainHelperViewer } from "../../../vinci/extensions/vinci-crew.ts";
 import registerOrchestrate from "../../../vinci/extensions/vinci-orchestrate.ts";
 import registerOutcome from "../../../vinci/extensions/vinci-outcome.ts";
 import registerReview from "../../../vinci/extensions/vinci-review.ts";
 import registerScope from "../../../vinci/extensions/vinci-scope.ts";
 import { VinciLines } from "../src/cli/vinci-lines.ts";
+import type { AgentSession } from "../src/core/agent-session.ts";
 import { AgentSessionRuntime } from "../src/core/agent-session-runtime.ts";
 import type { ExtensionAPI, ExtensionContext, ToolDefinition } from "../src/core/extensions/types.ts";
-import { runVinciPlainMode } from "../src/modes/vinci-plain-mode.ts";
+import { formatPlainSlashCommands, runVinciPlainMode } from "../src/modes/vinci-plain-mode.ts";
 import { createHarness as createSuiteHarness, type Harness as SuiteHarness } from "./suite/harness.ts";
 import { createHarnessWithExtensions, type Harness } from "./test-harness.ts";
 
@@ -79,6 +80,7 @@ describe("Vinci plain / screen-reader panels and /commands (#205)", () => {
 			if (next === "/commands") {
 				const ui = (harness.session.extensionRunner as unknown as { uiContext?: ExtensionContext["ui"] }).uiContext;
 				expect(ui).toBeDefined();
+				ui!.notify("Safe \x1b]0;title\x07\x1b[31mtext\x1b[0m\x1b!", "info");
 				const customResult = await ui!.custom(async () => ({ render: () => [], invalidate: () => {} }) as never);
 				expect(customResult).toBeUndefined();
 			}
@@ -89,6 +91,8 @@ describe("Vinci plain / screen-reader panels and /commands (#205)", () => {
 
 		const transcript = output.join("\n");
 		expect(transcript).not.toContain("\x1b");
+		expect(transcript).not.toContain("\x07");
+		expect(transcript).toContain("Safe text!");
 		expect(transcript).toContain("This panel is not available in plain output.");
 		const commandBlocks = output.filter((line) => line.startsWith("Available slash commands:"));
 		expect(commandBlocks).toHaveLength(2);
@@ -99,6 +103,33 @@ describe("Vinci plain / screen-reader panels and /commands (#205)", () => {
 		expect(commandBlocks[0]).toContain("  /quit - ");
 	});
 
+	it("sanitizes control sequences, deduplicates names, and includes prompt/skill entries in formatPlainSlashCommands", () => {
+		const fakeSession = {
+			extensionRunner: {
+				getRegisteredCommands: () => [
+					{ invocationName: "help", description: "Should not overwrite built-in" },
+					{ invocationName: "/custom", description: "" },
+					{ invocationName: "custom", description: "\x1b[31mFilled\x1b[0m\tline\n\x1b]0;bad\x07desc\x1b" },
+				],
+			},
+			promptTemplates: [{ name: "deploy\n\x1b[32mfast", description: "Ship \x1b[33msafely\x1b[0m\r\nnow\x1b" }],
+			resourceLoader: {
+				getSkills: () => ({
+					skills: [{ name: "lint\x1b[35mfix\x07", description: "Check\t\x1b[36mcode\x1b[0m" }],
+				}),
+			},
+		} as unknown as AgentSession;
+
+		const formatted = formatPlainSlashCommands(fakeSession);
+		const joined = formatted.join("\n");
+		expect(joined).not.toContain("\x1b");
+		expect(joined).not.toContain("\x07");
+		expect(formatted).toContain("  /help - List available slash commands");
+		expect(formatted.filter((line) => line.startsWith("  /custom - "))).toEqual(["  /custom - Filled line desc"]);
+		expect(formatted).toContain("  /deploy fast - Ship safely now");
+		expect(formatted).toContain("  /skill:lintfix - Check code");
+	});
+
 	it("parses plain multi-select checklist inputs cleanly", () => {
 		expect(parsePlainChecklistSelection("1, 3", 3)).toEqual([0, 2]);
 		expect(parsePlainChecklistSelection(" 2  1 2 ", 3)).toEqual([1, 0]);
@@ -107,6 +138,8 @@ describe("Vinci plain / screen-reader panels and /commands (#205)", () => {
 		expect(parsePlainChecklistSelection("", 3)).toBe("cancel");
 		expect(parsePlainChecklistSelection("   ", 3)).toBe("cancel");
 		expect(parsePlainChecklistSelection(undefined, 3)).toBe("cancel");
+		expect(parsePlainChecklistSelection(",", 3)).toBe("invalid");
+		expect(parsePlainChecklistSelection(",,,", 3)).toBe("invalid");
 		expect(parsePlainChecklistSelection("0", 3)).toBe("invalid");
 		expect(parsePlainChecklistSelection("4", 3)).toBe("invalid");
 		expect(parsePlainChecklistSelection("abc", 3)).toBe("invalid");
@@ -124,15 +157,20 @@ describe("Vinci plain / screen-reader panels and /commands (#205)", () => {
 		expect(askUser).toBeDefined();
 
 		const notifications: string[] = [];
+		const inputCalls: Array<{ title: string; opts?: { timeout?: number } }> = [];
 		const answerQueue: Array<string | undefined> = ["1, 3", "none", "9", "2", ""];
 		const customMock = vi.fn(async () => undefined);
+		const inputImpl = vi.fn(async (title: string, _placeholder?: string, opts?: { timeout?: number }) => {
+			inputCalls.push({ title, opts });
+			return answerQueue.shift();
+		});
 		const ctx = {
 			hasUI: true,
 			mode: "tui",
 			cwd: "/tmp/scope-plain",
 			ui: {
 				notify: (msg: string) => notifications.push(msg),
-				input: async () => answerQueue.shift(),
+				input: inputImpl,
 				custom: () => {
 					if (process.env.VINCI_SCREEN_READER === "1") {
 						throw new Error("ui.custom must not be called under plain presentation");
@@ -145,20 +183,22 @@ describe("Vinci plain / screen-reader panels and /commands (#205)", () => {
 		} as unknown as ExtensionContext;
 
 		const params = {
-			question: "Which parts should I include?",
+			question: "Which parts should I include? \x1b]0;hi\x07\x1b[31m!\x1b[0m",
 			multiple: true,
 			options: [
-				{ label: "Auth", description: "Add OAuth", recommended: true },
+				{ label: "\x1b[32mAuth\x1b[0m", description: "Add \x1b[33mOAuth\x1b[0m\x1b", recommended: true },
 				{ label: "Billing" },
 				{ label: "Audit", description: "Log actions" },
 			],
 		};
 
 		const r1 = await askUser!.execute("id1", params, undefined, undefined, ctx);
-		expect(r1.content[0]).toEqual({ type: "text", text: "The user chose: Auth, Audit" });
-		expect(notifications[0]).toContain("Which parts should I include?");
+		expect(r1.content[0]).toEqual({ type: "text", text: "The user chose: \x1b[32mAuth\x1b[0m, Audit" });
+		expect(notifications[0]).toContain("Which parts should I include? !");
 		expect(notifications[0]).toContain("  1. Auth (Recommended) - Add OAuth");
 		expect(notifications[0]).toContain("  3. Audit - Log actions");
+		expect(notifications[0]).not.toContain("\x1b");
+		expect(notifications[0]).not.toContain("\x07");
 
 		const r2 = await askUser!.execute("id2", params, undefined, undefined, ctx);
 		expect(r2.content[0]).toEqual({
@@ -173,10 +213,44 @@ describe("Vinci plain / screen-reader panels and /commands (#205)", () => {
 		const r4 = await askUser!.execute("id4", params, undefined, undefined, ctx);
 		expect((r4.content[0] as { text: string }).text).toContain("cancelled without choosing");
 
-		// Even outside plain mode, a cancelled ui.custom (undefined) must never approve/tick options
+		// RPC mode passes timeout promptOptions and handles rejected input safely
+		const rpcCtx = {
+			...ctx,
+			mode: "rpc",
+			ui: {
+				...ctx.ui,
+				input: async (title: string, _placeholder?: string, opts?: { timeout?: number }) => {
+					inputCalls.push({ title, opts });
+					throw new Error("timed out");
+				},
+			},
+		} as unknown as ExtensionContext;
+		const rRpc = await askUser!.execute("id-rpc", params, undefined, undefined, rpcCtx);
+		expect(inputCalls.at(-1)?.opts?.timeout).toBeTypeOf("number");
+		expect((rRpc.content[0] as { text: string }).text).toContain("cancelled without choosing");
+
+		// TERM=dumb with minimal ui (no ui.input) falls back cleanly to ui.custom and fails closed on cancel
 		vi.stubEnv("VINCI_SCREEN_READER", "");
-		const rRichCancel = await askUser!.execute("id5", params, undefined, undefined, ctx);
+		vi.stubEnv("TERM", "dumb");
+		const minimalCtx = {
+			hasUI: true,
+			mode: "tui",
+			cwd: "/tmp/scope-plain",
+			ui: {
+				notify: (msg: string) => notifications.push(msg),
+				custom: customMock,
+				select: async () => undefined,
+				theme: { fg: (_c: string, t: string) => t, bold: (t: string) => t },
+			},
+		} as unknown as ExtensionContext;
+		const rMinimalCancel = await askUser!.execute("id-min", params, undefined, undefined, minimalCtx);
 		expect(customMock).toHaveBeenCalledTimes(1);
+		expect((rMinimalCancel.content[0] as { text: string }).text).toContain("cancelled without choosing");
+
+		// Outside plain mode, cancelled ui.custom also never approves/ticks options
+		vi.stubEnv("TERM", "xterm-256color");
+		const rRichCancel = await askUser!.execute("id5", params, undefined, undefined, ctx);
+		expect(customMock).toHaveBeenCalledTimes(2);
 		expect((rRichCancel.content[0] as { text: string }).text).toContain("cancelled without choosing");
 		expect(notifications.join("\n")).not.toContain("\x1b");
 	});
@@ -190,16 +264,16 @@ describe("Vinci plain / screen-reader panels and /commands (#205)", () => {
 			fauxAssistantMessage("Skeptic view"),
 			fauxAssistantMessage("Realist view"),
 			fauxAssistantMessage("Strategist view"),
-			fauxAssistantMessage("Recommended path: keep it simple."),
+			fauxAssistantMessage("Recommended path: \x1b[32mkeep it simple.\x1b[0m\x1b]0;bad\x07"),
 			// /check
-			fauxAssistantMessage("What changed: updated value.\n\nTo check it worked: run tests."),
+			fauxAssistantMessage("What changed: \x1b[31mupdated value.\x1b[0m\n\nTo check it worked: run tests."),
 			// /review
-			fauxAssistantMessage("PASS\nNo blocking issues found."),
+			fauxAssistantMessage("PASS\nNo blocking \x1b[36missues\x1b[0m found."),
 			// /orchestrate (decompose -> 1 work -> 1 grade -> synthesize)
-			fauxAssistantMessage('["Check value.mjs"]'),
+			fauxAssistantMessage('["Check \x1b[33mvalue.mjs\x1b[0m"]'),
 			fauxAssistantMessage("Value looks consistent."),
 			fauxAssistantMessage("PASS"),
-			fauxAssistantMessage("All parts verified cleanly."),
+			fauxAssistantMessage("All parts \x1b[32mverified\x1b[0m cleanly."),
 		]);
 
 		const git = (...args: string[]) =>
@@ -253,17 +327,19 @@ describe("Vinci plain / screen-reader panels and /commands (#205)", () => {
 			await commands.get("council")!("Should we cache?", makeCtx(false));
 			await commands.get("check")!("", makeCtx(false));
 			await commands.get("review")!("", makeCtx(false));
-			await commands.get("orchestrate")!("Inspect change", makeCtx(false));
+			await commands.get("orchestrate")!("Inspect \x1b[33mchange\x1b[0m", makeCtx(false));
 
 			const plainTranscript = notifications.join("\n");
 			expect(plainTranscript).not.toContain("\x1b");
+			expect(plainTranscript).not.toContain("\x07");
 			expect(plainTranscript).toContain("Vinci Council\n");
 			expect(plainTranscript).toContain("Recommended path: keep it simple.");
 			expect(plainTranscript).toContain("Did it work?\nWhat changed: updated value.");
 			expect(plainTranscript).toContain("Vinci Review\nPASS");
+			expect(plainTranscript).toContain("No blocking issues found.");
 			expect(plainTranscript).toContain("Vinci orchestrated this\nAll parts verified cleanly.");
 			expect(plainTranscript).toContain("How I broke it down:");
-			expect(plainTranscript).toContain("  1. [pass] ");
+			expect(plainTranscript).toContain("  1. [pass] Inspect change");
 
 			// Verify cancelled custom panel under rich mode never proceeds or approves
 			vi.stubEnv("VINCI_SCREEN_READER", "");
@@ -346,5 +422,96 @@ describe("Vinci plain / screen-reader panels and /commands (#205)", () => {
 		expect(text).toContain("Agent: helper-1");
 		expect(text).toContain("Task: Inspect tests");
 		expect(text).toContain("  Ran unit suite cleanly");
+	});
+
+	it("supports interactive plain crew viewer actions, duplicate agent switching, and missing ui.input", async () => {
+		const liveFirst = {
+			id: 1,
+			name: "worker",
+			task: "Run tests",
+			status: "working",
+			streaming: true,
+			client: {},
+			startedAt: 1000,
+			transcript: ["First line"],
+		};
+		const liveDuplicate = {
+			id: 2,
+			name: "worker",
+			task: "Check build",
+			status: "working",
+			streaming: false,
+			startedAt: 2000,
+			transcript: ["Second line"],
+		};
+		const notifications: string[] = [];
+		const selectCalls: Array<{ title: string; options: string[] }> = [];
+		const selectAnswers: Array<string | undefined> = [
+			"Message this agent",
+			"Refresh transcript",
+			"Switch agent",
+			undefined, // cancel switch -> should NOT reprint transcript
+			"Switch agent",
+			"worker (working) (2)",
+			"Close",
+		];
+		const inputAnswers: Array<string | undefined> = ["Focus on unit specs"];
+		const sent: string[] = [];
+		const ctx = {
+			mode: "tui",
+			hasUI: true,
+			cwd: "/tmp/crew-plain",
+			ui: {
+				notify: (msg: string) => notifications.push(msg),
+				select: async (title: string, options: string[]) => {
+					selectCalls.push({ title, options });
+					return selectAnswers.shift();
+				},
+				input: async () => inputAnswers.shift(),
+			},
+		} as unknown as ExtensionContext;
+
+		await runPlainHelperViewer(
+			ctx,
+			liveFirst as never,
+			() => [liveFirst as never, liveDuplicate as never],
+			async (_helper, message) => {
+				sent.push(message);
+				return "Delivered to worker";
+			},
+		);
+
+		expect(sent).toEqual(["Focus on unit specs"]);
+		expect(selectCalls[0]?.options).toEqual(["Message this agent", "Refresh transcript", "Switch agent", "Close"]);
+		expect(selectCalls[3]?.options).toEqual(["worker (working)", "worker (working) (2)"]);
+		expect(notifications).toHaveLength(5);
+		expect(notifications[0]).toMatch(/^Agent: worker \(working\).*\nTask: Run tests\n {2}First line$/);
+		expect(notifications[1]).toBe("Delivered to worker");
+		expect(notifications[2]).toMatch(/^Agent: worker \(working\).*\nTask: Run tests\n {2}First line$/);
+		expect(notifications[3]).toMatch(/^Agent: worker \(working\).*\nTask: Run tests\n {2}First line$/);
+		// No duplicate transcript reprint after cancelling Switch agent
+		expect(notifications[4]).toMatch(/^Agent: worker \(working\).*\nTask: Check build\n {2}Second line$/);
+
+		// Minimal harness without ctx.ui.input must omit "Message this agent" and never throw
+		const noInputSelectCalls: string[][] = [];
+		const noInputCtx = {
+			mode: "tui",
+			hasUI: true,
+			cwd: "/tmp/crew-plain",
+			ui: {
+				notify: () => {},
+				select: async (_title: string, options: string[]) => {
+					noInputSelectCalls.push(options);
+					return "Close";
+				},
+			},
+		} as unknown as ExtensionContext;
+		await runPlainHelperViewer(
+			noInputCtx,
+			liveFirst as never,
+			() => [liveFirst as never],
+			async () => "",
+		);
+		expect(noInputSelectCalls[0]).toEqual(["Refresh transcript", "Close"]);
 	});
 });

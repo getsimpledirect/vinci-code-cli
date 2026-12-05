@@ -16,7 +16,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { BorderedLoader, DynamicBorder, getMarkdownTheme } from "@earendil-works/pi-coding-agent";
 import { Container, Markdown, matchesKey, Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
-import { vinciPlainPresentation } from "./lib/cli-presentation.ts";
+import { sanitizePlainText, vinciPlainPresentation } from "./lib/cli-presentation.ts";
 // Shared grader core (untracked-aware diff + skeptical-of-unverified-claims prompt). See
 // lib/grader.ts and vinci/docs/verification.md.
 import { captureReviewRequest, type CompleteOpts, gatherDiff, gatherReviewEvidence, gatherTask, runReview } from "./lib/grader.ts";
@@ -99,7 +99,7 @@ export default function (pi: ExtensionAPI) {
           () => "The review couldn't finish that one — mind trying again in a moment?",
         );
         if (!critique) return void ctx.ui.notify("Review cancelled", "info");
-        return void ctx.ui.notify(`Vinci Review\n${critique}`, "info");
+        return void ctx.ui.notify(`Vinci Review\n${sanitizePlainText(critique)}`, "info");
       }
 
       const critique = await ctx.ui.custom<string | null>((tui, theme, _kb, done) => {

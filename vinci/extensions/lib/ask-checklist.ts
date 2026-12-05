@@ -88,7 +88,7 @@ export function parsePlainChecklistSelection(
   if (!trimmed) return "cancel";
   if (/^none$/i.test(trimmed)) return [];
   const tokens = trimmed.split(/[\s,]+/).filter(Boolean);
-  if (tokens.length === 0) return "cancel";
+  if (tokens.length === 0) return "invalid";
   const seen = new Set<number>();
   const indices: number[] = [];
   for (const token of tokens) {

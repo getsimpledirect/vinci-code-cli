@@ -20,7 +20,7 @@ type CtxModel = NonNullable<ExtensionContext["model"]>;
 import { BorderedLoader, DynamicBorder, getMarkdownTheme } from "@earendil-works/pi-coding-agent";
 import { Container, Markdown, matchesKey, Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
-import { vinciPlainPresentation } from "./lib/cli-presentation.ts";
+import { sanitizePlainText, vinciPlainPresentation } from "./lib/cli-presentation.ts";
 import { canonicalVinciClass } from "./lib/vinci-class.ts";
 import {
   installVinciUsageAccumulator,
@@ -239,10 +239,10 @@ export default function (pi: ExtensionAPI) {
           question,
           registry,
           taskId,
-          (message, level) => ctx.ui.notify(message, level),
+          (message, level) => ctx.ui.notify(sanitizePlainText(message), level),
         ).catch(() => "The council couldn't finish that one — mind trying again in a moment?");
         if (!synthesis) return void ctx.ui.notify("Council cancelled", "info");
-        return void ctx.ui.notify(`Vinci Council\n${synthesis}`, "info");
+        return void ctx.ui.notify(`Vinci Council\n${sanitizePlainText(synthesis)}`, "info");
       }
 
       const synthesis = await ctx.ui.custom<string | null>((tui, theme, _kb, done) => {

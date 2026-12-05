@@ -29,7 +29,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { Container, Markdown, matchesKey, Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
-import { vinciPlainPresentation } from "./lib/cli-presentation.ts";
+import { sanitizePlainInline, sanitizePlainText, vinciPlainPresentation } from "./lib/cli-presentation.ts";
 import { canonicalVinciClass } from "./lib/vinci-class.ts";
 import {
   installVinciUsageAccumulator,
@@ -463,7 +463,7 @@ export default function (pi: ExtensionAPI) {
           cwd,
           registry,
           taskId,
-          (msg) => ctx.ui.notify(`Taking charge - ${msg}`, "info"),
+          (msg) => ctx.ui.notify(`Taking charge - ${sanitizePlainText(msg)}`, "info"),
         ).catch(() => ({ synthesis: "The orchestrator couldn't finish that one — mind trying again in a moment?", parts: [] as OrchestratedPart[] }));
         if (!result?.synthesis) return void ctx.ui.notify("Orchestration cancelled", "info");
         const markPlain = (v: Verdict) => (v === "pass" ? "pass" : v === "needs-work" ? "needs-work" : "pending");
@@ -472,11 +472,15 @@ export default function (pi: ExtensionAPI) {
               "",
               "How I broke it down:",
               ...result.parts.map(
-                (p, index) => `  ${index + 1}. [${markPlain(p.verdict)}] ${p.task}${p.tier ? ` (${p.tier})` : ""}`,
+                (p, index) =>
+                  `  ${index + 1}. [${markPlain(p.verdict)}] ${sanitizePlainInline(p.task)}${p.tier ? ` (${sanitizePlainInline(p.tier)})` : ""}`,
               ),
             ]
           : [];
-        return void ctx.ui.notify(["Vinci orchestrated this", result.synthesis, ...breakdown].join("\n"), "info");
+        return void ctx.ui.notify(
+          ["Vinci orchestrated this", sanitizePlainText(result.synthesis), ...breakdown].join("\n"),
+          "info",
+        );
       }
 
       const result = await ctx.ui.custom<Orchestration | null>((tui, theme, _kb, done) => {
