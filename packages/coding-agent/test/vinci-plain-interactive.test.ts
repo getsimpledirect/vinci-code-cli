@@ -1,12 +1,14 @@
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { setCapabilities } from "@earendil-works/pi-tui";
+import { setCapabilities, TUI } from "@earendil-works/pi-tui";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { VirtualTerminal } from "../../tui/test/virtual-terminal.ts";
 import { VinciLines } from "../src/cli/vinci-lines.ts";
 import { AgentSessionRuntime } from "../src/core/agent-session-runtime.ts";
 import { AssistantMessageComponent } from "../src/modes/interactive/components/assistant-message.ts";
 import { BranchSummaryMessageComponent } from "../src/modes/interactive/components/branch-summary-message.ts";
 import { CompactionSummaryMessageComponent } from "../src/modes/interactive/components/compaction-summary-message.ts";
+import { ContentOverlayComponent } from "../src/modes/interactive/components/content-overlay.ts";
 import { CustomMessageComponent } from "../src/modes/interactive/components/custom-message.ts";
 import { SkillInvocationMessageComponent } from "../src/modes/interactive/components/skill-invocation-message.ts";
 import { UserMessageComponent } from "../src/modes/interactive/components/user-message.ts";
@@ -29,6 +31,7 @@ describe("Vinci plain / screen-reader interactive components (#194)", () => {
 	afterEach(() => {
 		vi.restoreAllMocks();
 		vi.unstubAllEnvs();
+		initTheme("dark", false);
 		for (const harness of cleanups.splice(0)) {
 			harness.cleanup();
 		}
@@ -95,6 +98,16 @@ describe("Vinci plain / screen-reader interactive components (#194)", () => {
 		expect(combined).not.toContain("\x1b");
 		expect(combined).not.toContain("\x07");
 		expect(combined).not.toContain("133;");
+	});
+
+	it("ContentOverlayComponent emits no mouse-tracking CSI escapes in appendOnly TUI", () => {
+		initTheme("dark", false, "none");
+		const terminal = new VirtualTerminal(80, 24);
+		const writeSpy = vi.spyOn(terminal, "write");
+		const tui = new TUI(terminal, false, { appendOnly: true });
+		const overlay = new ContentOverlayComponent(tui, "Help", "Plain help body", getMarkdownTheme(), () => {});
+		overlay.dispose();
+		expect(writeSpy).not.toHaveBeenCalled();
 	});
 
 	it("InteractiveThemeController skips OSC 11 / DSR 996n / 2031h queries and keeps none color mode in plain mode", async () => {

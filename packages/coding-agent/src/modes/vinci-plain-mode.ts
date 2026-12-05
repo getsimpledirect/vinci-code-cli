@@ -144,7 +144,7 @@ async function signIn(
 				onAuth: ({ url, instructions }) => {
 					showUrl(url);
 					openBrowser(url);
-					if (instructions) lines.write(instructions);
+					if (instructions) lines.write(vinciStripControlText(instructions));
 					if (usesCallback) {
 						manualCode = ask("Paste redirect URL, or finish sign-in in your browser:");
 						void manualCode.catch(() => {});
@@ -152,17 +152,17 @@ async function signIn(
 				},
 				onDeviceCode: ({ verificationUri, userCode }) => {
 					showUrl(verificationUri);
-					lines.write(`Enter code: ${userCode}`);
+					lines.write(`Enter code: ${vinciStripControlText(userCode)}`);
 				},
-				onProgress: (message) => lines.write(message),
+				onProgress: (message) => lines.write(vinciStripControlText(message)),
 				onPrompt: async ({ message }) => {
-					const answer = await lines.ask(`${message} `, { signal, secret: true });
+					const answer = await lines.ask(`${vinciStripControlText(message)} `, { signal, secret: true });
 					if (answer === undefined) throw new Error("Login cancelled");
 					return answer;
 				},
 				onSelect: async ({ message, options }) => {
-					lines.write(message);
-					return (await lines.select(options, (option) => option.label, signal))?.id;
+					lines.write(vinciStripControlText(message));
+					return (await lines.select(options, (option) => vinciStripControlText(option.label), signal))?.id;
 				},
 				onManualCodeInput: () => manualCode ?? ask("Paste redirect URL:"),
 			});
@@ -183,7 +183,7 @@ async function signIn(
 		);
 	} catch (error) {
 		const reason = signal.aborted ? "Sign-in cancelled" : error instanceof Error ? error.message : String(error);
-		lines.write(`${reason}. Run /login to start again.`);
+		lines.write(`${vinciStripControlText(reason)}. Run /login to start again.`);
 	} finally {
 		controller.abort();
 		restoreInterrupt();

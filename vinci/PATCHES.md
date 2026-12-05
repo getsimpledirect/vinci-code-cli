@@ -62,9 +62,9 @@ only patch core when there's no hook.)
 | `coding-agent/src/core/tools/edit-diff.ts` | On failed atomic edits, report per-entry matches and bounded current-file evidence | 24 |
 | `coding-agent/src/core/tools/write.ts` | Mask secret-looking values in a write preview | 13 |
 | `coding-agent/src/core/tools/vinci-result-budget.ts` | Tighter per-result truncation budget for a 9B (env-tunable) | 21 |
-| `coding-agent/src/core/tools/read.ts`, `grep.ts`, `find.ts` | Apply the Vinci result budget; steer `read` to grep over offset-paging | 21 |
+| `coding-agent/src/core/tools/read.ts`, `grep.ts`, `find.ts` | Apply the Vinci result budget; steer `read` to grep over offset-paging; omit raw SGR bold escapes on `[skill]` labels when `theme.getColorMode() === "none"` (#194) | 21 |
 | `coding-agent/src/index.ts` | Export `vinciMaskEnabled`/`vinciMaskSecrets` for the render extension; export `copyToClipboardWithRoute` for the vinci-copy picker's route-aware status; export `BashExecutionError`, `vinciSandboxPlan`, `VinciSandboxDenialReason`, and `VinciSandboxInvocation` (#149) | 13 |
-| `coding-agent/src/main.ts` | Auto-resume the recent session on interactive relaunch (TTY-gated; opens the validated session); gate the fullscreen startup clipboard environment override | 6,14 |
+| `coding-agent/src/main.ts` | Auto-resume the recent session on interactive relaunch (TTY-gated; opens the validated session); gate the fullscreen startup clipboard environment override; pass `"none"` color mode to `initTheme` in plain presentation (#194) | 6,14 |
 | `coding-agent/src/migrations.ts` | Omit chalk SGR styling on deprecation warnings under `VINCI_CODE=1` + plain/screen-reader presentation (#194) | — |
 | `coding-agent/src/modes/interactive/components/assistant-message.ts` | Friendly errors + display-mask prose/thinking incrementally via `VinciIncrementalMasker` (#211); omit OSC 133 zone marks in plain/screen-reader presentation (#194) | 12,13 |
 | `coding-agent/src/modes/interactive/components/branch-summary-message.ts`, `compaction-summary-message.ts`, `custom-message.ts`, `skill-invocation-message.ts`, `tree-selector.ts` | Omit raw SGR bold/reset literals when `theme.getColorMode() === "none"` (#194) | — |
@@ -89,7 +89,8 @@ only patch core when there's no hook.)
 | `coding-agent/src/modes/interactive/components/countdown-timer.ts` | `ElapsedTimer` for live compaction progress | — |
 | `coding-agent/src/modes/interactive/components/extension-selector.ts` | Report the rows/width left after widgets and footer so approval context stays reviewable in small terminals; optional clamped `initialIndex` (#208) | — |
 | `coding-agent/src/modes/interactive/components/trust-selector.ts` | Open undecided `/trust` selectors under `VINCI_CODE=1` on a non-saving option (#208) | — |
-| `coding-agent/src/modes/interactive/components/login-dialog.ts`, `oauth-selector.ts` | Vero sign-in copy under `VINCI_CODE=1` | 9 |
+| `coding-agent/src/modes/interactive/components/content-overlay.ts` | Omit mouse-tracking CSI escapes when `tui.appendOnly` is true (#194) | — |
+| `coding-agent/src/modes/interactive/components/login-dialog.ts`, `oauth-selector.ts` | Vero sign-in copy under `VINCI_CODE=1`; omit OSC 8 hyperlinks when `tui.appendOnly` is true (#194) | 9 |
 | `coding-agent/src/utils/tools-manager.ts` | Strict offline download refusal, optional online bootstrap (`VINCI_TOOL_BOOTSTRAP`), pinned tool assets (`VINCI_TOOL_PIN_*`), sandboxed child env | 9 |
 | `coding-agent/src/utils/ansi.ts` | `vinciStripControlText`: the one control-string normaliser (DCS, APC and PM strings, then `stripVTControlCharacters`) shared by the assistant error view and the streamed-output masker | 13 |
 | `tui/src/components/markdown.ts` | Render fenced code as shaded, indented lines with no ``` delimiters under `VINCI_CODE=1` | — |

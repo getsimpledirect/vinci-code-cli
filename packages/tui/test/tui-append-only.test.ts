@@ -85,6 +85,31 @@ test("appendOnly TUI emits zero ESC/BEL bytes, no cursor control, and does not r
 		await terminal.waitForRender();
 		assert.equal(chunks.slice(beforeResizeCount).join(""), "", "resize must not repaint in append-only mode");
 
+		// Simultaneous resize + newly added line must emit the new line without repainting old lines.
+		const beforeSimulResizeCount = chunks.length;
+		logLines.push("Line added during resize");
+		terminal.resize(50, 12);
+		await terminal.waitForRender();
+		const simulOutput = chunks.slice(beforeSimulResizeCount).join("");
+		assert.ok(simulOutput.includes("Line added during resize"));
+		assert.equal(simulOutput.includes("Booted plain session"), false);
+
+		// Forced requestRender(true) must not repaint history in append-only mode.
+		const beforeForceCount = chunks.length;
+		tui.requestRender(true);
+		await terminal.waitForRender();
+		assert.equal(chunks.slice(beforeForceCount).join(""), "", "requestRender(true) must not repaint history");
+
+		// Non-[mGKHJ] CSI, BEL, DCS, and lone ESC must be stripped by append-only applyLineResets.
+		const beforeControlCount = chunks.length;
+		logLines.push("Clean \x1b[1A\x1bP1$q\x1b\\\x07text\x1b");
+		tui.requestRender();
+		await terminal.waitForRender();
+		const controlOutput = chunks.slice(beforeControlCount).join("");
+		assert.ok(controlOutput.includes("Clean text"));
+		assert.equal(controlOutput.includes("\x1b"), false);
+		assert.equal(controlOutput.includes("\x07"), false);
+
 		const overlay = tui.showOverlay({ render: () => ["Overlay line"], invalidate() {} }, { width: 20 });
 		await terminal.waitForRender();
 		overlay.hide();

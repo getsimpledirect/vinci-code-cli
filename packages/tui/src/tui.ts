@@ -6,6 +6,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { performance } from "node:perf_hooks";
+import { stripVTControlCharacters } from "node:util";
 import { isKeyRelease, matchesKey } from "./keys.ts";
 import type { Terminal } from "./terminal.ts";
 import {
@@ -16,14 +17,11 @@ import {
 	type TerminalColorScheme,
 } from "./terminal-colors.ts";
 import { deleteKittyImage, getCapabilities, isImageLine, setCellDimensions } from "./terminal-image.ts";
-import {
-	extractSegments,
-	normalizeTerminalOutput,
-	sliceByColumn,
-	sliceWithWidth,
-	stripTerminalSequences,
-	visibleWidth,
-} from "./utils.ts";
+import { extractSegments, normalizeTerminalOutput, sliceByColumn, sliceWithWidth, visibleWidth } from "./utils.ts";
+
+const APPEND_CONTROL_STRING_RE =
+	/(?:\x1b\]|\x9d)[\s\S]*?(?:\x1b\\|\x07|\x9c|$)|(?:\x1b[PX^_]|[\x90\x98\x9e\x9f])[\s\S]*?(?:\x1b\\|\x07|\x9c|$)/g;
+const APPEND_CSI_RE = /(?:\x1b\[|\x9b)[\x30-\x3f]*[\x20-\x2f]*(?:[\x40-\x7e]|$)/g;
 
 const KITTY_SEQUENCE_PREFIX = "\x1b_G";
 
@@ -788,7 +786,10 @@ export class TUI extends Container {
 
 	requestRender(force = false): void {
 		if (force) {
-			this.resetRenderState();
+			// [vinci] Never discard previousLines in append-only mode, or forced renders would repaint history.
+			if (!this.appendOnly) {
+				this.resetRenderState();
+			}
 			if (this.renderTimer) {
 				clearTimeout(this.renderTimer);
 				this.renderTimer = undefined;
@@ -1179,7 +1180,11 @@ export class TUI extends Container {
 	protected applyLineResets(lines: string[]): string[] {
 		if (this.appendOnly) {
 			for (let i = 0; i < lines.length; i++) {
-				lines[i] = stripTerminalSequences(normalizeTerminalOutput(lines[i] ?? ""));
+				const normalized = normalizeTerminalOutput(lines[i] ?? "");
+				const stripped = stripVTControlCharacters(
+					normalized.replace(APPEND_CONTROL_STRING_RE, "").replace(APPEND_CSI_RE, ""),
+				);
+				lines[i] = stripped.replace(/[\x1b\x07]/g, "");
 			}
 			return lines;
 		}
@@ -1679,38 +1684,46 @@ export class TUI extends Container {
 		const widthChanged = this.previousWidth !== 0 && this.previousWidth !== width;
 		const heightChanged = this.previousHeight !== 0 && this.previousHeight !== height;
 
-		let newLines = this.render(width);
-		if (this.overlayStack.length > 0) {
-			newLines = this.compositeOverlays(newLines, width, height);
-		}
-		this.extractCursorPosition(newLines, height);
-		newLines = this.applyLineResets(newLines);
+		const renderPreparedLines = (targetWidth: number, targetHeight: number): string[] => {
+			let lines = this.render(targetWidth);
+			if (this.overlayStack.length > 0) {
+				lines = this.compositeOverlays(lines, targetWidth, targetHeight);
+			}
+			this.extractCursorPosition(lines, targetHeight);
+			return this.applyLineResets(lines);
+		};
 
+		const emitDiff = (baseline: readonly string[], candidate: readonly string[]): void => {
+			let prefix = 0;
+			const maxPrefix = Math.min(baseline.length, candidate.length);
+			while (prefix < maxPrefix && baseline[prefix] === candidate[prefix]) {
+				prefix++;
+			}
+			if (prefix < candidate.length) {
+				const toWrite: string[] = [];
+				for (let i = prefix; i < candidate.length; i++) {
+					if (i >= baseline.length || candidate[i] !== baseline[i]) {
+						toWrite.push(candidate[i]!);
+					}
+				}
+				if (toWrite.length > 0) {
+					this.terminal.write(`${toWrite.join("\r\n")}\r\n`);
+				}
+			}
+		};
+
+		const newLines = renderPreparedLines(width, height);
 		if (this.previousLines.length > 0 && (widthChanged || heightChanged)) {
+			// Compare at previous dimensions so a resize alone emits zero bytes, while any new lines added in the same pass still emit.
+			const atPreviousDimensions = renderPreparedLines(this.previousWidth, this.previousHeight);
+			emitDiff(this.previousLines, atPreviousDimensions);
 			this.previousLines = newLines;
 			this.previousWidth = width;
 			this.previousHeight = height;
 			return;
 		}
 
-		let prefix = 0;
-		const maxPrefix = Math.min(this.previousLines.length, newLines.length);
-		while (prefix < maxPrefix && this.previousLines[prefix] === newLines[prefix]) {
-			prefix++;
-		}
-
-		if (prefix < newLines.length) {
-			const toWrite: string[] = [];
-			for (let i = prefix; i < newLines.length; i++) {
-				if (i >= this.previousLines.length || newLines[i] !== this.previousLines[i]) {
-					toWrite.push(newLines[i]!);
-				}
-			}
-			if (toWrite.length > 0) {
-				this.terminal.write(`${toWrite.join("\r\n")}\r\n`);
-			}
-		}
-
+		emitDiff(this.previousLines, newLines);
 		this.previousLines = newLines;
 		this.previousWidth = width;
 		this.previousHeight = height;

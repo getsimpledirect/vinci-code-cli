@@ -52,7 +52,8 @@ export class ContentOverlayComponent extends Container implements Focusable {
 		this.renderWidth = tui.terminal.columns;
 		this.markdown = new Markdown(body, 1, 0, markdownTheme);
 		this.onClose = onClose;
-		if (tui.mode === "regular") tui.terminal.write("\x1b[?1000h\x1b[?1006h");
+		// [vinci] Never emit mouse-tracking escapes in append-only/plain mode (#194).
+		if (tui.mode === "regular" && !tui.appendOnly) tui.terminal.write("\x1b[?1000h\x1b[?1006h");
 
 		const closeKey = keyDisplayText("tui.select.cancel");
 		const upKey = keyDisplayText("tui.select.up");
@@ -82,7 +83,7 @@ export class ContentOverlayComponent extends Container implements Focusable {
 	}
 
 	dispose(): void {
-		if (this.tui.mode === "regular") this.tui.terminal.write("\x1b[?1000l\x1b[?1006l");
+		if (this.tui.mode === "regular" && !this.tui.appendOnly) this.tui.terminal.write("\x1b[?1000l\x1b[?1006l");
 	}
 
 	private getVisibleBodyHeight(): number {
