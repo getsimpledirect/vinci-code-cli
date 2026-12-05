@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createFauxCore, fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai/compat";
@@ -7,7 +8,7 @@ import { createJiti } from "jiti/static";
 import { Type } from "typebox";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
-const scratch = mkdtempSync(join(root, "../out/tmp/cli4-"));
+const scratch = mkdtempSync(join(tmpdir(), "cli4-"));
 process.env.VINCI_CODE = "1";
 process.env.VINCI_NO_VERIFY = "1";
 process.env.GIT_CEILING_DIRECTORIES = scratch;
