@@ -1441,9 +1441,62 @@ try {
       symlinkSync(`${realProject}/startup-b32/b0`, join(fakeHome, ".gitconfig"));
       symlinkSync(join(fakeHome, ".gitconfig"), join(realProject, "startup-b33"));
       assert.equal(realpathSync.native(join(fakeHome, ".gitconfig")), join(realProject, "startup-b32-target"), "precondition: the OS resolves a 32-link chain");
-      // macOS stops at 32 links; Linux allows 40, where the walk's 32-link bound is the documented limit (#176).
+      // macOS stops at 32 links; Linux allows 40 (#176).
       if (process.platform === "darwin") assert.throws(() => realpathSync.native(join(realProject, "startup-b33")), { code: "ELOOP" }, "precondition: macOS refuses a 33-link chain");
-      assert.ok(toolDefinitions.vinciSensitiveNoWrite(physicalProject).includes(join(realProject, "startup-b32-target")), "a 32-link protected chain (the OS limit) is protected at its destination");
+      assert.ok(toolDefinitions.vinciSensitiveNoWrite(physicalProject).includes(join(realProject, "startup-b32-target")), "a 32-link protected chain (the OS limit on macOS) is protected at its destination");
+      // A 40-link chain (Linux's OS limit) protects every intermediate link and its final destination on all platforms (#176).
+      mkdirSync(join(realProject, "startup-b40"));
+      writeFileSync(join(realProject, "startup-b40-target"), "target");
+      for (let index = 0; index < 39; index++) {
+        symlinkSync(index === 38 ? `${realProject}/startup-b40-target` : `${realProject}/startup-b40/b${index + 1}`, join(realProject, "startup-b40", `b${index}`));
+      }
+      symlinkSync(`${realProject}/startup-b40/b0`, join(fakeHome, ".zshrc"));
+      symlinkSync(join(fakeHome, ".zshrc"), join(realProject, "startup-b41"));
+      if (process.platform === "linux") {
+        assert.equal(realpathSync.native(join(fakeHome, ".zshrc")), join(realProject, "startup-b40-target"), "precondition: Linux resolves a 40-link chain");
+        assert.throws(() => realpathSync.native(join(realProject, "startup-b41")), { code: "ELOOP" }, "precondition: Linux refuses a 41-link chain");
+      }
+      const writes40 = toolDefinitions.vinciSensitiveNoWrite(physicalProject);
+      assert.ok(writes40.includes(join(realProject, "startup-b40-target")), "a 40-link protected chain (Linux OS limit) protects its destination");
+      for (let index = 0; index < 39; index++) {
+        assert.ok(writes40.includes(join(realProject, "startup-b40", `b${index}`)), `a 40-link protected chain protects intermediate link b${index}`);
+      }
+      // Chains past the 40-link bound and symlink cycles fail closed without throwing, protecting every visited link and its ancestors.
+      {
+        const sandboxCore = await loader.import(resolve(here, "../../packages/coding-agent/dist/core/vinci-sandbox.js"), { default: false });
+        const boundHome = join(physicalRoot, "home-bound");
+        mkdirSync(boundHome);
+        const physicalBoundHome = realpathSync.native(boundHome);
+        mkdirSync(join(realProject, "startup-over40"));
+        writeFileSync(join(realProject, "startup-over40-target"), "target");
+        for (let index = 0; index < 40; index++) {
+          symlinkSync(index === 39 ? `${realProject}/startup-over40-target` : `${realProject}/startup-over40/c${index + 1}`, join(realProject, "startup-over40", `c${index}`));
+        }
+        symlinkSync(`${realProject}/startup-over40/c0`, join(physicalBoundHome, ".gitconfig"));
+        mkdirSync(join(realProject, "startup-cycle"));
+        symlinkSync(`${realProject}/startup-cycle/b`, join(realProject, "startup-cycle", "a"));
+        symlinkSync(`${realProject}/startup-cycle/a`, join(realProject, "startup-cycle", "b"));
+        symlinkSync(`${realProject}/startup-cycle/a`, join(physicalBoundHome, ".zshrc"));
+        process.env.HOME = physicalBoundHome;
+        try {
+          assert.throws(() => realpathSync.native(join(physicalBoundHome, ".gitconfig")), { code: "ELOOP" }, "precondition: the OS refuses a 41-link chain");
+          assert.throws(() => realpathSync.native(join(physicalBoundHome, ".zshrc")), { code: "ELOOP" }, "precondition: the OS refuses a symlink cycle");
+          const overWrites = toolDefinitions.vinciSensitiveNoWrite(physicalProject);
+          const overAncestors = sandboxCore.vinciProtectedAncestorPaths(physicalProject);
+          assert.ok(overWrites.includes(join(physicalBoundHome, ".gitconfig")), "over-bound chain protects the protected entry itself");
+          for (let index = 0; index < 40; index++) {
+            assert.ok(overWrites.includes(join(realProject, "startup-over40", `c${index}`)), `over-bound chain protects visited link c${index}`);
+          }
+          assert.ok(!overWrites.includes(join(realProject, "startup-over40-target")), "over-bound walk stops at the 41st link without following further");
+          assert.ok(overAncestors.includes(join(realProject, "startup-over40")), "over-bound chain protects ancestor directory of visited links");
+          assert.ok(overWrites.includes(join(physicalBoundHome, ".zshrc")), "symlink cycle protects the protected entry itself");
+          assert.ok(overWrites.includes(join(realProject, "startup-cycle", "a")), "symlink cycle protects visited link a");
+          assert.ok(overWrites.includes(join(realProject, "startup-cycle", "b")), "symlink cycle protects visited link b");
+          assert.ok(overAncestors.includes(join(realProject, "startup-cycle")), "symlink cycle protects ancestor directory of visited links");
+        } finally {
+          process.env.HOME = fakeHome;
+        }
+      }
       // An unreadable component is protected itself (fail closed).
       mkdirSync(join(realProject, "startup-locked", "inner"), { recursive: true });
       symlinkSync(`${realProject}/startup-locked/inner/rc`, join(fakeHome, ".bash_login"));

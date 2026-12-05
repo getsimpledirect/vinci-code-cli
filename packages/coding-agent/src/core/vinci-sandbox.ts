@@ -166,6 +166,8 @@ function protectedWritePaths(path: string): string[] {
 	return protectedWalk(path).paths;
 }
 
+const MAX_PROTECTED_SYMLINK_HOPS = 40;
+
 /** The walk behind protectedWritePaths: its protected paths, and every link it visited (in order), replaceable or not. */
 function protectedWalk(path: string): { paths: string[]; links: string[] } {
 	const out = new Set<string>();
@@ -179,8 +181,8 @@ function protectedWalk(path: string): { paths: string[]; links: string[] } {
 	while (pending.length > 0) {
 		const part = pending.shift()!;
 		if (part === ".") continue;
-		// 33 links of at most PATH_MAX each stay far below this; past it, refuse rather than protect less.
-		if (++steps > 65536)
+		// 41 links of at most PATH_MAX each stay below this; past it, refuse rather than protect less.
+		if (++steps > 131072)
 			throw new Error(`Vinci cannot resolve the protected path ${path}. Shorten its link chain to re-enable bash.`);
 		if (part === "..") {
 			// `current` holds no links, so its parent is the physical parent.
@@ -201,8 +203,8 @@ function protectedWalk(path: string): { paths: string[]; links: string[] } {
 			// Every visited link feeds the ancestor pass, even one this user cannot replace: its parent may be locked
 			// while a directory above it can still be renamed aside.
 			chainLinks.push(next);
-			// The OS refuses to resolve more than 32 links (ELOOP), so a longer chain cannot be written through.
-			if (++links > 32) return { paths: [...out], links: chainLinks };
+			// The OS refuses to resolve more than 32 (macOS) or 40 (Linux) links (ELOOP), so a chain past 40 cannot be written through.
+			if (++links > MAX_PROTECTED_SYMLINK_HOPS) return { paths: [...out], links: chainLinks };
 			const destination = readlinkSync(next);
 			pending = [...destination.split(sep).filter((piece) => piece !== ""), ...pending];
 			if (isAbsolute(destination)) current = sep;
