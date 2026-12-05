@@ -29,12 +29,14 @@ import { type ExtensionAPI, type ExtensionContext, vinciMaskSecrets } from "@ear
 import { matchesKey, truncateToWidth } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { canonicalVinciClass } from "./lib/vinci-class.ts";
+import { vinciPlainPresentation } from "./lib/cli-presentation.ts";
 import { getVinciConfirmationGates } from "./lib/control.ts";
 import {
   type AskOption,
   chosenLabels,
   createChecklistState,
   moveCursor,
+  parsePlainChecklistSelection,
   renderAskChecklist,
   toggleCurrent,
 } from "./lib/ask-checklist.ts";
@@ -884,8 +886,30 @@ export default function (pi: ExtensionAPI) {
     ctx: ExtensionContext,
     question: string,
     options: AskOption[],
-  ): Promise<string[] | undefined> =>
-    ctx.ui.custom<string[] | undefined>((tui, theme, _kb, done) => {
+  ): Promise<string[] | undefined> => {
+    if (vinciPlainPresentation() && typeof ctx.ui.input === "function" && typeof ctx.ui.notify === "function") {
+      const optionLines = options.map(
+        (option, index) =>
+          `  ${index + 1}. ${option.label}${option.recommended ? " (Recommended)" : ""}${option.description ? ` - ${option.description}` : ""}`,
+      );
+      ctx.ui.notify([question, ...optionLines].join("\n"), "info");
+      while (true) {
+        const answer = await ctx.ui.input(
+          "Enter comma-separated numbers (e.g. 1, 3), 'none', or press Enter to cancel:",
+        );
+        const parsed = parsePlainChecklistSelection(answer, options.length);
+        if (parsed === "cancel") return undefined;
+        if (parsed === "invalid") {
+          ctx.ui.notify(
+            "Enter displayed choice numbers separated by commas, 'none', or press Enter to cancel.",
+            "info",
+          );
+          continue;
+        }
+        return parsed.map((index) => options[index].label);
+      }
+    }
+    return ctx.ui.custom<string[] | undefined>((tui, theme, _kb, done) => {
       const state = createChecklistState(options);
       return {
         render: (width: number) =>
@@ -904,6 +928,7 @@ export default function (pi: ExtensionAPI) {
         },
       };
     });
+  };
 
   // ask_user — the orchestrator's own pause-and-ask, so it doesn't have to guess.
   pi.registerTool({

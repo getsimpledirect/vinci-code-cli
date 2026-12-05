@@ -18,6 +18,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { BorderedLoader, DynamicBorder, getMarkdownTheme } from "@earendil-works/pi-coding-agent";
 import { classifyCompletionResult, complete, type UserMessage } from "@earendil-works/pi-ai/compat";
 import { Container, Markdown, matchesKey, Text } from "@earendil-works/pi-tui";
+import { vinciPlainPresentation } from "./lib/cli-presentation.ts";
 import { gatherDiff, gatherTask } from "./lib/grader.ts";
 import {
   installVinciUsageAccumulator,
@@ -81,6 +82,15 @@ export default function (pi: ExtensionAPI) {
       const opts: CompleteOpts = { apiKey: auth.apiKey, headers: auth.headers, env: auth.env };
       const task = gatherTask(ctx);
       const taskId = ctx.sessionManager.getSessionId();
+
+      if (vinciPlainPresentation()) {
+        ctx.ui.notify("Checking what changed...", "info");
+        const card = await explainForUser(model, { ...opts }, task, diff, taskId).catch(
+          () => "Couldn't put that together just now — mind trying /check again in a moment?",
+        );
+        if (!card) return void ctx.ui.notify("Check cancelled", "info");
+        return void ctx.ui.notify(`Did it work?\n${card}`, "info");
+      }
 
       const card = await ctx.ui.custom<string | null>((tui, theme, _kb, done) => {
         const loader = new BorderedLoader(tui, theme, "Checking what changed…");

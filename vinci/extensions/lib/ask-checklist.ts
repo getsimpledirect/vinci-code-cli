@@ -79,3 +79,27 @@ export function renderAskChecklist(
   lines.push(theme.fg("dim", "  space to tick · ↑↓ to move · enter when done · esc to cancel"));
   return lines;
 }
+
+export function parsePlainChecklistSelection(
+  input: string | undefined,
+  optionCount: number,
+): number[] | "cancel" | "invalid" {
+  const trimmed = input?.trim() ?? "";
+  if (!trimmed) return "cancel";
+  if (/^none$/i.test(trimmed)) return [];
+  const tokens = trimmed.split(/[\s,]+/).filter(Boolean);
+  if (tokens.length === 0) return "cancel";
+  const seen = new Set<number>();
+  const indices: number[] = [];
+  for (const token of tokens) {
+    if (!/^\d+$/.test(token)) return "invalid";
+    const oneBased = Number(token);
+    if (!Number.isSafeInteger(oneBased) || oneBased < 1 || oneBased > optionCount) return "invalid";
+    const zeroBased = oneBased - 1;
+    if (!seen.has(zeroBased)) {
+      seen.add(zeroBased);
+      indices.push(zeroBased);
+    }
+  }
+  return indices;
+}

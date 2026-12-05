@@ -1183,7 +1183,15 @@ function lastAssistantText(messages: TranscriptMessage[]): string {
 
 function captureHelperHandoff(h: Helper, messages: TranscriptMessage[] | undefined, assistantText?: string): void {
   const captured = messages ?? (h.observedAssistant ? [h.observedAssistant] : undefined);
-  const last = captured?.findLast((message) => message.role === "assistant") ?? h.observedAssistant;
+  let last = h.observedAssistant;
+  if (captured) {
+    for (let index = captured.length - 1; index >= 0; index--) {
+      if (captured[index].role === "assistant") {
+        last = captured[index];
+        break;
+      }
+    }
+  }
   if (last?.stopReason === "aborted") h.cancelledAt ??= Date.now();
   if (last?.stopReason === "error") h.error = sanitizeViewerText(last.errorMessage || "The child model turn failed.");
   const handoff = parseHandoffAttestation(assistantText ?? lastAssistantText(captured ?? []));
@@ -1489,6 +1497,50 @@ async function openHelper(ctx: ExtensionContext, h: Helper): Promise<void> {
   let viewerRepaint: (() => void) | undefined;
   let viewerClose: (() => void) | undefined;
   try {
+    if (vinciPlainPresentation() && typeof ctx.ui.notify === "function" && typeof ctx.ui.select === "function") {
+      while (true) {
+        const live = activeHelper.status === "working" && activeHelper.streaming === true && !!activeHelper.client;
+        const plainLines = viewerTranscriptLines(activeHelper).map((line) =>
+          stripAnsiSequences(splitTranscriptLine(line).text),
+        );
+        const safeName = sanitizeLine(activeHelper.name);
+        const safeStatus = sanitizeViewerText(statusLabel(activeHelper));
+        const safeMetrics = sanitizeViewerText(agentMetrics(activeHelper));
+        const safeTask = sanitizeLine(activeHelper.task);
+        ctx.ui.notify(
+          [
+            `Agent: ${safeName} (${safeStatus})${safeMetrics ? ` ${safeMetrics}` : ""}`,
+            `Task: ${safeTask}`,
+            ...plainLines.map((line) => `  ${line}`),
+          ].join("\n"),
+          "info",
+        );
+        const choices: string[] = [];
+        if (live) choices.push("Message this agent", "Refresh transcript");
+        if (activeHelpers().length > 1) choices.push("Switch agent");
+        choices.push("Close");
+        if (choices.length === 1) return;
+        const action = await ctx.ui.select(`Agent: ${safeName}`, choices);
+        if (!action || action === "Close") return;
+        if (action === "Message this agent") {
+          const msg = (await ctx.ui.input("Message this agent:"))?.trim();
+          if (msg) {
+            const result = await messageRunningAgent(activeHelper, msg);
+            ctx.ui.notify(sanitizeLine(result), result === MESSAGE_REJECTED ? "warning" : "info");
+          }
+        } else if (action === "Switch agent") {
+          const active = activeHelpers();
+          const picked = await ctx.ui.select(
+            "Switch agent",
+            active.map((item) => `${sanitizeLine(item.name)} (${sanitizeViewerText(statusLabel(item))})`),
+          );
+          const idx = picked
+            ? active.findIndex((item) => `${sanitizeLine(item.name)} (${sanitizeViewerText(statusLabel(item))})` === picked)
+            : -1;
+          if (idx >= 0) activeHelper = active[idx];
+        }
+      }
+    }
     await ctx.ui.custom((tui, theme, _kb, done) => {
       let off = 0;
       let follow = true; // stick to the newest lines while live
