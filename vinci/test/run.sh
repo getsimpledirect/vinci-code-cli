@@ -1065,6 +1065,7 @@ run_group ui-fullscreen-journeys node "${VITEST_CLI}" \
   --exclude '**/node_modules/**' --exclude '**/dist/**' --exclude '**/.claude/**' \
   "vinci/test/ui/fullscreen-journeys.test.mjs"
 run_group ui-regular-bytes node "${VITEST_CLI}" --root "${ROOT}" --run --exclude '**/node_modules/**' --exclude '**/dist/**' --exclude '**/.claude/**' --pool=forks --maxWorkers=1 --no-file-parallelism --configLoader native --no-cache "vinci/test/ui/regular-bytes.test.mjs"
+run_group ui-plain-bytes node "${VITEST_CLI}" --root "${ROOT}" --run --exclude '**/node_modules/**' --exclude '**/dist/**' --exclude '**/.claude/**' --pool=forks --maxWorkers=1 --no-file-parallelism --configLoader native --no-cache "vinci/test/ui/plain-bytes.test.mjs"
 
 run_group ui-fixture-lifecycle node "${VITEST_CLI}" \
   --root "${ROOT}" --run \

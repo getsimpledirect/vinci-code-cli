@@ -628,6 +628,15 @@ export function loadThemeFromPath(themePath: string, mode?: ColorMode): Theme {
 function loadTheme(name: string, mode?: ColorMode): Theme {
 	const registeredTheme = registeredThemes.get(name);
 	if (registeredTheme) {
+		// [vinci] Allow forcing "none" color mode for registered themes in plain/screen-reader mode.
+		if (mode && registeredTheme.getColorMode() !== mode) {
+			if (registeredTheme.sourcePath) {
+				return loadThemeFromPath(registeredTheme.sourcePath, mode);
+			}
+			if (mode === "none") {
+				return getPlainTheme();
+			}
+		}
 		return registeredTheme;
 	}
 	const themeJson = loadThemeJson(name);
@@ -840,26 +849,30 @@ export function setRegisteredThemes(themes: Theme[]): void {
 	}
 }
 
-export function initTheme(themeName?: string, enableWatcher: boolean = false): void {
+export function initTheme(themeName?: string, enableWatcher: boolean = false, mode?: ColorMode): void {
 	const name = themeName ?? getDefaultTheme();
 	currentThemeName = name;
 	try {
-		setGlobalTheme(loadTheme(name));
+		setGlobalTheme(loadTheme(name, mode));
 		if (enableWatcher) {
 			startThemeWatcher();
 		}
 	} catch (_error) {
 		// Theme is invalid - fall back to dark theme silently
 		currentThemeName = "dark";
-		setGlobalTheme(loadTheme("dark"));
+		setGlobalTheme(loadTheme("dark", mode));
 		// Don't start watcher for fallback theme
 	}
 }
 
-export function setTheme(name: string, enableWatcher: boolean = false): { success: boolean; error?: string } {
+export function setTheme(
+	name: string,
+	enableWatcher: boolean = false,
+	mode?: ColorMode,
+): { success: boolean; error?: string } {
 	currentThemeName = name;
 	try {
-		setGlobalTheme(loadTheme(name));
+		setGlobalTheme(loadTheme(name, mode));
 		if (enableWatcher) {
 			startThemeWatcher();
 		}
@@ -870,7 +883,7 @@ export function setTheme(name: string, enableWatcher: boolean = false): { succes
 	} catch (error) {
 		// Theme is invalid - fall back to dark theme
 		currentThemeName = "dark";
-		setGlobalTheme(loadTheme("dark"));
+		setGlobalTheme(loadTheme("dark", mode));
 		// Don't start watcher for fallback theme
 		return {
 			success: false,

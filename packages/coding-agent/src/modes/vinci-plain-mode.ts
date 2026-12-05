@@ -223,15 +223,24 @@ export async function runVinciPlainMode(runtime: AgentSessionRuntime, options: P
 				...noOpUIContext,
 				select: (title, entries, opts) =>
 					withPrompt(opts?.vinciReviewContext ? "approval" : "input", () => {
-						lines.write(title);
-						return lines.select(entries, (entry) => entry, opts?.signal);
+						lines.write(vinciStripControlText(title));
+						return lines.select(entries, (entry) => vinciStripControlText(entry), opts?.signal);
 					}),
 				confirm: (title, message, opts) =>
 					withPrompt("approval", async () =>
-						/^(?:y|yes)$/i.test((await lines.ask(`${title}\n${message} [y/N] `, opts))?.trim() ?? ""),
+						/^(?:y|yes)$/i.test(
+							(
+								await lines.ask(
+									`${vinciStripControlText(title)}\n${vinciStripControlText(message)} [y/N] `,
+									opts,
+								)
+							)?.trim() ?? "",
+						),
 					),
-				input: (title, _placeholder, opts) => withPrompt("input", () => lines.ask(`${title} `, opts)),
-				editor: (title, prefill) => withPrompt("input", async () => (await lines.ask(`${title} `)) || prefill),
+				input: (title, _placeholder, opts) =>
+					withPrompt("input", () => lines.ask(`${vinciStripControlText(title)} `, opts)),
+				editor: (title, prefill) =>
+					withPrompt("input", async () => (await lines.ask(`${vinciStripControlText(title)} `)) || prefill),
 				notify: (message) => lines.write(vinciStripControlText(message)),
 				setStatus: () => {},
 				custom: async () => {
@@ -248,7 +257,7 @@ export async function runVinciPlainMode(runtime: AgentSessionRuntime, options: P
 				reload: () => session.reload(),
 			},
 			shutdownHandler: () => lines.close(),
-			onError: (error) => lines.write(`Error - ${error.error}`),
+			onError: (error) => lines.write(`Error - ${vinciStripControlText(error.error)}`),
 		});
 		unsubscribeSession = session.subscribe((event) => {
 			if (
@@ -259,7 +268,7 @@ export async function runVinciPlainMode(runtime: AgentSessionRuntime, options: P
 				const answer = event.message.content
 					.flatMap((part) => (part.type === "text" ? [part.text] : []))
 					.join("\n");
-				if (answer) lines.write(answer);
+				if (answer) lines.write(vinciStripControlText(answer));
 			}
 			showState();
 		});
@@ -296,7 +305,7 @@ export async function runVinciPlainMode(runtime: AgentSessionRuntime, options: P
 		try {
 			await runtime.session.prompt(text, { images });
 		} catch (error) {
-			lines.write(`Error - ${error instanceof Error ? error.message : error}`);
+			lines.write(`Error - ${vinciStripControlText(error instanceof Error ? error.message : String(error))}`);
 		}
 		showState();
 	};

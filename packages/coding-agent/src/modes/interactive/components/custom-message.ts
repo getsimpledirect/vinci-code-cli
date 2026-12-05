@@ -75,7 +75,12 @@ export class CustomMessageComponent extends Container {
 		this.box.clear();
 
 		// Default rendering: label + content
-		const label = theme.fg("customMessageLabel", `\x1b[1m[${this.message.customType}]\x1b[22m`);
+		// [vinci] Avoid raw SGR bold escapes when theme color mode is none (#194).
+		const rawLabel = `[${this.message.customType}]`;
+		const label = theme.fg(
+			"customMessageLabel",
+			theme.getColorMode() === "none" ? rawLabel : `\x1b[1m${rawLabel}\x1b[22m`,
+		);
 		this.box.addChild(new Text(label, 0, 0));
 		this.box.addChild(new Spacer(1));
 
