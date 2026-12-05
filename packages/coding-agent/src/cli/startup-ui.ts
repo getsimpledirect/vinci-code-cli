@@ -1,5 +1,6 @@
 import { ProcessTerminal, setKeybindings, TUI } from "@earendil-works/pi-tui";
 import { existsSync } from "fs";
+import { vinciPlainPresentation } from "../../../../vinci/extensions/lib/cli-presentation.ts";
 import { APP_NAME, CONFIG_DIR_NAME, ENV_AGENT_DIR, getAgentDir, getSettingsPath, PACKAGE_NAME } from "../config.ts";
 import { areExperimentalFeaturesEnabled } from "../core/experimental.ts";
 import { KeybindingsManager } from "../core/keybindings.ts";
@@ -22,6 +23,12 @@ import {
 	setTheme,
 	type Theme,
 } from "../modes/interactive/theme/theme.ts";
+import { VinciLines } from "./vinci-lines.ts";
+
+// [vinci] Keep startup screens append-only under VINCI_CODE=1 + plain/screen-reader output (#204).
+export function isVinciPlainStartup(): boolean {
+	return process.env.VINCI_CODE === "1" && vinciPlainPresentation();
+}
 
 const OFFICIAL_PACKAGE_NAME = "@earendil-works/pi-coding-agent";
 const OFFICIAL_APP_NAME = "pi";
@@ -139,6 +146,17 @@ export async function showStartupSelector<T>(
 	/** [vinci] Optional initial highlight index so saving selectors can default to a non-saving option. */
 	opts?: { initialIndex?: number },
 ): Promise<T | undefined> {
+	// [vinci] Append-only startup selector for plain/screen-reader mode (#204).
+	if (isVinciPlainStartup()) {
+		const lines = new VinciLines();
+		try {
+			lines.write(title);
+			const chosen = await lines.select(options, (option) => option.label);
+			return chosen?.value;
+		} finally {
+			lines.close();
+		}
+	}
 	const ui = await createStartupTui(settingsManager);
 	return new Promise((resolve) => {
 		let settled = false;
@@ -167,6 +185,44 @@ export async function showStartupSelector<T>(
 
 /** Show the first-time setup dialog and persist the result */
 export async function showFirstTimeSetup(settingsManager: SettingsManager): Promise<void> {
+	// [vinci] Append-only first-time setup without TUI or OSC theme queries (#204).
+	if (isVinciPlainStartup()) {
+		const detectedTheme = detectTerminalBackgroundFromEnv().theme;
+		const lines = new VinciLines();
+		try {
+			lines.write(`Welcome to ${APP_NAME}, the minimal coding agent.`);
+			lines.write("Pick a theme.");
+			lines.write(`Detected system appearance: ${detectedTheme}`);
+			const chosenTheme = await lines.select(
+				[
+					{ value: "dark" as const, label: "Dark" },
+					{ value: "light" as const, label: "Light" },
+				],
+				(option) => option.label,
+			);
+			if (!chosenTheme) return;
+
+			lines.write("Opt-in to anonymous usage data sharing?");
+			lines.write(
+				"Opting in stores a tracking identifier in settings.json and enables anonymous usage analytics. You can observe what is shared using /privacy and make changes anytime in settings.json.",
+			);
+			const chosenAnalytics = await lines.select(
+				[
+					{ value: true, label: "Share anonymous usage data" },
+					{ value: false, label: "Don't share" },
+				],
+				(option) => option.label,
+			);
+			if (!chosenAnalytics) return;
+
+			settingsManager.setTheme(chosenTheme.value);
+			settingsManager.setEnableAnalytics(chosenAnalytics.value);
+			await settingsManager.flush();
+		} finally {
+			lines.close();
+		}
+		return;
+	}
 	const ui = await createStartupTui(settingsManager);
 	return new Promise((resolve) => {
 		let settled = false;
@@ -212,6 +268,16 @@ export async function showStartupInput(
 	title: string,
 	placeholder?: string,
 ): Promise<string | undefined> {
+	// [vinci] Append-only startup input for plain/screen-reader mode (#204).
+	if (isVinciPlainStartup()) {
+		const lines = new VinciLines();
+		try {
+			const prompt = placeholder ? `${title} (${placeholder}) ` : `${title} `;
+			return await lines.ask(prompt);
+		} finally {
+			lines.close();
+		}
+	}
 	const ui = await createStartupTui(settingsManager);
 	return new Promise((resolve) => {
 		let settled = false;

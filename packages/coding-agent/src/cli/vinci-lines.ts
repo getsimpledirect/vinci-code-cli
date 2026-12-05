@@ -56,7 +56,8 @@ export class VinciLines {
 	async select<T>(entries: readonly T[], label: (entry: T) => string, signal?: AbortSignal): Promise<T | undefined> {
 		this.write(entries.map((entry, index) => `  ${index + 1}. ${label(entry)}`).join("\n"));
 		const choice = await this.ask("Choice (Enter cancels): ", { signal });
-		return choice && /^\d+$/.test(choice) ? entries[Number(choice) - 1] : undefined;
+		const trimmed = choice?.trim();
+		return trimmed && /^\d+$/.test(trimmed) ? entries[Number(trimmed) - 1] : undefined;
 	}
 
 	close(): void {
