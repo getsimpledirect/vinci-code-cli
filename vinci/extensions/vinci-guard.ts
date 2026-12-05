@@ -596,6 +596,7 @@ function extractFishShellTexts(words: readonly string[], start: number): string[
       const eq = word.indexOf("=");
       const resolved = resolveFishLongOption(eq === -1 ? word : word.slice(0, eq));
       const attached = eq === -1 ? undefined : word.slice(eq + 1);
+      if (resolved === "--version" || resolved === "--help") return [];
       if (resolved === "--command" || resolved === "--init-command") {
         if (attached !== undefined) commands.push(attached);
         else if (index + 1 < words.length) commands.push(words[++index]);
@@ -608,6 +609,7 @@ function extractFishShellTexts(words: readonly string[], start: number): string[
     }
     for (let j = 1; j < word.length; j++) {
       const ch = word[j];
+      if (ch === "v" || ch === "h") return [];
       if (ch === "c" || ch === "C") {
         if (j + 1 < word.length) commands.push(word.slice(j + 1));
         else if (index + 1 < words.length) commands.push(words[++index]);
@@ -651,6 +653,7 @@ function extractNestedShellTexts(words: readonly string[]): string[] {
     if (word === "-" || word === "--") return command && !noexec && words[index + 1] !== undefined ? [words[index + 1]] : [];
     if (!/^[-+]/.test(word)) return command && !noexec ? [word] : [];
     if (word.startsWith("--")) {
+      if (word === "--version" || word === "--help") return [];
       // Long options; --rcfile/--init-file take the next word.
       if (word === "--rcfile" || word === "--init-file") index++;
       continue;
@@ -699,14 +702,75 @@ export function isShellFileWrite(command: string): boolean {
   return shellFileWriteAt(command, 0);
 }
 
+/** Replace completed single-quoted, double-quoted, ANSI-C ($'...') and backslash-escaped spans with
+ *  inert placeholders so regex redirect checks ignore quoted/escaped operators. Unterminated quotes
+ *  leave their tail unmasked (fail closed). Joins backslash-newline continuations outside single
+ *  quotes. Linear in `text.length`. */
+function maskQuotedShellText(text: string): string {
+  const out: string[] = [];
+  let index = 0;
+  while (index < text.length) {
+    const ch = text[index];
+    if (ch === "\\" && index + 1 < text.length) {
+      if (text[index + 1] === "\n") {
+        index += 2;
+        continue;
+      }
+      out.push("__");
+      index += 2;
+      continue;
+    }
+    if (ch === "$" && text[index + 1] === "'") {
+      let end = index + 2;
+      while (end < text.length && text[end] !== "'") {
+        end += text[end] === "\\" && end + 1 < text.length ? 2 : 1;
+      }
+      if (end >= text.length) {
+        out.push(text.slice(index));
+        break;
+      }
+      out.push("$'_'");
+      index = end + 1;
+      continue;
+    }
+    if (ch === "'") {
+      const end = text.indexOf("'", index + 1);
+      if (end === -1) {
+        out.push(text.slice(index));
+        break;
+      }
+      out.push("'_'");
+      index = end + 1;
+      continue;
+    }
+    if (ch === '"') {
+      let end = index + 1;
+      while (end < text.length && text[end] !== '"') {
+        end += text[end] === "\\" && end + 1 < text.length ? 2 : 1;
+      }
+      if (end >= text.length) {
+        out.push(text.slice(index));
+        break;
+      }
+      out.push('"_"');
+      index = end + 1;
+      continue;
+    }
+    out.push(ch);
+    index++;
+  }
+  return out.join("");
+}
+
 function shellFileWriteAt(command: string, depth: number): boolean {
   if (depth > MAX_WRITER_DEPTH) return false;
   return shellSegments(command).some((segment) => {
     if (nestedShellTexts(segment).some((nested) => shellFileWriteAt(nested, depth + 1))) return true;
     const body = writerBody(segment);
-    if (/^(?:echo|printf)\b/i.test(body) && FILE_REDIRECT.test(body)) return true;
+    const unquoted = maskQuotedShellText(body);
+    if (/^(?:echo|printf)\b/i.test(body) && FILE_REDIRECT.test(unquoted)) return true;
     if (/^tee\b(?:\s+-[A-Za-z]+)*\s+(?!-)(?!\/dev\/null\b)\S+/i.test(body)) return true;
-    if (/^cat\b[^\n]*<<-?\s*\S+/i.test(body) && FILE_REDIRECT.test(body)) return true;
+    if (/^cat\b[^\n]*<<-?\s*\S+/i.test(body) && FILE_REDIRECT.test(unquoted)) return true;
     // perl: `[A-HJ-Za-hj-z]*` is disjoint from `i`, so matching is linear even on a long `-ii…i0`
     // word, while keeping the case-insensitive word boundary so `-I2026` / `-Mlib2` are not refused
     // and pre-#168 main behavior on `-I.` / `-MIO::File` is preserved.
@@ -725,8 +789,8 @@ function clobberOrBothRedirectWrite(command: string): boolean {
   return shellSegments(command, true).some((segment) => {
     const body = writerBody(segment);
     if (!/^(?:echo|printf|tee)\b/i.test(body) && !/^cat\b[^\n]*<<-?\s*\S+/i.test(body)) return false;
-    // Mask each escaped character (left to right, so `\\` pairs first) in one linear pass.
-    return CLOBBER_OR_BOTH_REDIRECT.test(body.replace(/\\[\s\S]/g, "__"));
+    // Mask quoted and escaped spans linearly so quoted operators do not trigger writes.
+    return CLOBBER_OR_BOTH_REDIRECT.test(maskQuotedShellText(body));
   });
 }
 
