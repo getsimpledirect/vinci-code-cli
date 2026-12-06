@@ -19,6 +19,7 @@ import { InteractiveMode } from "../../../src/modes/interactive/interactive-mode
 type ShutdownThis = {
 	isShuttingDown: boolean;
 	unregisterSignalHandlers: () => void;
+	session?: { discardVinciFreshFollowUp?: () => void };
 	runtimeHost: { dispose: () => Promise<void> };
 	ui: { terminal: { drainInput: (ms: number) => Promise<void> } };
 	themeController: { disableAutoSync: () => void };
@@ -66,10 +67,19 @@ function restoreStdoutIsTTY(): void {
 	}
 }
 
-function createContext(order: string[], sessionManager = createSessionManager()): ShutdownThis {
+function createContext(
+	order: string[],
+	sessionManager = createSessionManager(),
+	session: ShutdownThis["session"] = {
+		discardVinciFreshFollowUp: vi.fn(() => {
+			order.push("discardFreshFollowUp");
+		}),
+	},
+): ShutdownThis {
 	return {
 		isShuttingDown: false,
 		unregisterSignalHandlers: vi.fn(),
+		...(session !== undefined ? { session } : {}),
 		runtimeHost: {
 			dispose: vi.fn(async () => {
 				order.push("dispose");
@@ -101,13 +111,14 @@ async function callShutdown(context: ShutdownThis, options?: { fromSignal?: bool
 describe("InteractiveMode.shutdown ordering (#5080)", () => {
 	afterEach(() => {
 		vi.restoreAllMocks();
+		vi.unstubAllEnvs();
 		restoreStdoutIsTTY();
 		for (const dir of tempDirs.splice(0)) {
 			rmSync(dir, { recursive: true, force: true });
 		}
 	});
 
-	test("signal-triggered shutdown emits session_shutdown before terminal writes", async () => {
+	test("signal-triggered shutdown discards fresh follow-up then emits session_shutdown before terminal writes", async () => {
 		vi.spyOn(process, "exit").mockImplementation((() => {
 			throw new ProcessExitError();
 		}) as typeof process.exit);
@@ -116,11 +127,11 @@ describe("InteractiveMode.shutdown ordering (#5080)", () => {
 
 		await callShutdown(context, { fromSignal: true });
 
-		expect(order).toEqual(["dispose", "drainInput", "stop"]);
+		expect(order).toEqual(["discardFreshFollowUp", "dispose", "drainInput", "stop"]);
 		expect(context.isShuttingDown).toBe(true);
 	});
 
-	test("interactive quit stops the TUI before emitting session_shutdown", async () => {
+	test("interactive quit discards fresh follow-up and stops the TUI before emitting session_shutdown", async () => {
 		vi.spyOn(process, "exit").mockImplementation((() => {
 			throw new ProcessExitError();
 		}) as typeof process.exit);
@@ -129,7 +140,7 @@ describe("InteractiveMode.shutdown ordering (#5080)", () => {
 
 		await callShutdown(context);
 
-		expect(order).toEqual(["drainInput", "stop", "dispose"]);
+		expect(order).toEqual(["discardFreshFollowUp", "drainInput", "stop", "dispose"]);
 	});
 
 	test("interactive quit prints a resume hint for persisted sessions", async () => {
@@ -145,7 +156,7 @@ describe("InteractiveMode.shutdown ordering (#5080)", () => {
 
 		await callShutdown(context);
 
-		expect(order).toEqual(["drainInput", "stop", "dispose"]);
+		expect(order).toEqual(["discardFreshFollowUp", "drainInput", "stop", "dispose"]);
 		expect(stdoutWrite).toHaveBeenCalledWith(
 			`${chalk.dim("To resume this session:")} ${APP_NAME} --session test-session\n`,
 		);
@@ -181,5 +192,67 @@ describe("InteractiveMode.shutdown ordering (#5080)", () => {
 
 		expect(order).toEqual([]);
 		expect(context.runtimeHost.dispose).not.toHaveBeenCalled();
+	});
+
+	test.each([
+		{ fromSignal: true, expectedOrder: ["dispose", "drainInput", "stop"] },
+		{ fromSignal: false, expectedOrder: ["drainInput", "stop", "dispose"] },
+	])(
+		"shutdown still disposes runtime when discardVinciFreshFollowUp throws (fromSignal=$fromSignal)",
+		async ({ fromSignal, expectedOrder }) => {
+			const exitSpy = vi.spyOn(process, "exit").mockImplementation((() => {
+				throw new ProcessExitError();
+			}) as typeof process.exit);
+			const stderrWrites: string[] = [];
+			vi.spyOn(process.stderr, "write").mockImplementation(((chunk: unknown) => {
+				stderrWrites.push(String(chunk));
+				return true;
+			}) as typeof process.stderr.write);
+			vi.stubEnv("VINCI_DEBUG", "1");
+
+			const order: string[] = [];
+			const context = createContext(order, createSessionManager(), {
+				discardVinciFreshFollowUp: vi.fn(() => {
+					throw new Error("boom during discard");
+				}),
+			});
+
+			await callShutdown(context, { fromSignal });
+
+			expect(order).toEqual(expectedOrder);
+			expect(context.runtimeHost.dispose).toHaveBeenCalledOnce();
+			expect(exitSpy).toHaveBeenCalledWith(0);
+			expect(stderrWrites.join("")).toContain(
+				"discardVinciFreshFollowUp during shutdown failed: boom during discard",
+			);
+		},
+	);
+
+	test.each([
+		{ label: "session lacks discardVinciFreshFollowUp", session: {} as ShutdownThis["session"] },
+		{ label: "session is missing", session: undefined },
+	])("shutdown still disposes runtime when $label", async ({ session }) => {
+		const exitSpy = vi.spyOn(process, "exit").mockImplementation((() => {
+			throw new ProcessExitError();
+		}) as typeof process.exit);
+
+		const signalOrder: string[] = [];
+		const signalContext: ShutdownThis = {
+			...createContext(signalOrder),
+			session,
+		};
+		await callShutdown(signalContext, { fromSignal: true });
+		expect(signalOrder).toEqual(["dispose", "drainInput", "stop"]);
+		expect(signalContext.runtimeHost.dispose).toHaveBeenCalledOnce();
+
+		const quitOrder: string[] = [];
+		const quitContext: ShutdownThis = {
+			...createContext(quitOrder),
+			session,
+		};
+		await callShutdown(quitContext);
+		expect(quitOrder).toEqual(["drainInput", "stop", "dispose"]);
+		expect(quitContext.runtimeHost.dispose).toHaveBeenCalledOnce();
+		expect(exitSpy).toHaveBeenCalledTimes(2);
 	});
 });
