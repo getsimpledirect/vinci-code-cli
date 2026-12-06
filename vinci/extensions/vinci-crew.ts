@@ -1183,7 +1183,15 @@ function lastAssistantText(messages: TranscriptMessage[]): string {
 
 function captureHelperHandoff(h: Helper, messages: TranscriptMessage[] | undefined, assistantText?: string): void {
   const captured = messages ?? (h.observedAssistant ? [h.observedAssistant] : undefined);
-  const last = captured?.findLast((message) => message.role === "assistant") ?? h.observedAssistant;
+  let last = h.observedAssistant;
+  if (captured) {
+    for (let index = captured.length - 1; index >= 0; index--) {
+      if (captured[index].role === "assistant") {
+        last = captured[index];
+        break;
+      }
+    }
+  }
   if (last?.stopReason === "aborted") h.cancelledAt ??= Date.now();
   if (last?.stopReason === "error") h.error = sanitizeViewerText(last.errorMessage || "The child model turn failed.");
   const handoff = parseHandoffAttestation(assistantText ?? lastAssistantText(captured ?? []));
@@ -1481,6 +1489,87 @@ export async function waitForSteeredHelperIdle(
   return false;
 }
 
+export async function runPlainHelperViewer(
+  ctx: ExtensionContext,
+  initial: Helper,
+  getActiveHelpers: () => Helper[],
+  sendMessage: (helper: Helper, message: string) => Promise<string>,
+): Promise<void> {
+  let activeHelper = initial;
+  let showTranscript = true;
+  while (true) {
+    const live = activeHelper.status === "working" && activeHelper.streaming === true && !!activeHelper.client;
+    const safeName = sanitizeLine(activeHelper.name);
+    if (showTranscript) {
+      const plainLines = viewerTranscriptLines(activeHelper).map((line) =>
+        stripAnsiSequences(splitTranscriptLine(line).text),
+      );
+      const safeStatus = sanitizeViewerText(statusLabel(activeHelper));
+      const safeMetrics = sanitizeViewerText(agentMetrics(activeHelper));
+      const safeTask = sanitizeLine(activeHelper.task);
+      ctx.ui.notify(
+        [
+          `Agent: ${safeName} (${safeStatus})${safeMetrics ? ` ${safeMetrics}` : ""}`,
+          `Task: ${safeTask}`,
+          ...plainLines.map((line) => `  ${line}`),
+        ].join("\n"),
+        "info",
+      );
+    }
+    const choices: string[] = [];
+    if (live) {
+      if (typeof ctx.ui.input === "function") choices.push("Message this agent");
+      choices.push("Refresh transcript");
+    }
+    if (getActiveHelpers().length > 1) choices.push("Switch agent");
+    choices.push("Close");
+    if (choices.length === 1) return;
+    const action = await ctx.ui.select(`Agent: ${safeName}`, choices);
+    if (!action || action === "Close") return;
+    if (action === "Message this agent") {
+      if (typeof ctx.ui.input !== "function") {
+        showTranscript = false;
+        continue;
+      }
+      const msg = (await ctx.ui.input("Message this agent:"))?.trim();
+      if (msg) {
+        const result = await sendMessage(activeHelper, msg);
+        ctx.ui.notify(sanitizeLine(result), result === MESSAGE_REJECTED ? "warning" : "info");
+        showTranscript = true;
+      } else {
+        showTranscript = false;
+      }
+    } else if (action === "Refresh transcript") {
+      showTranscript = true;
+    } else if (action === "Switch agent") {
+      const active = getActiveHelpers();
+      if (!active.length) {
+        ctx.ui.notify("No active agents available to switch to.", "info");
+        showTranscript = false;
+        continue;
+      }
+      const seen = new Map<string, number>();
+      const rows = active.map((item) => {
+        const base = `${sanitizeLine(item.name)} (${sanitizeViewerText(statusLabel(item))})`;
+        const count = (seen.get(base) ?? 0) + 1;
+        seen.set(base, count);
+        return { item, text: count > 1 ? `${base} (${count})` : base };
+      });
+      const picked = await ctx.ui.select(
+        "Switch agent",
+        rows.map((row) => row.text),
+      );
+      const nextHelper = picked ? rows.find((row) => row.text === picked)?.item : undefined;
+      if (nextHelper) {
+        activeHelper = nextHelper;
+        showTranscript = true;
+      } else {
+        showTranscript = false;
+      }
+    }
+  }
+}
+
 // Open a helper's session like its own Vinci terminal. While it is streaming, events repaint the
 // transcript and an editable compose line can steer it. Once completed, the view is read-only.
 async function openHelper(ctx: ExtensionContext, h: Helper): Promise<void> {
@@ -1489,6 +1578,10 @@ async function openHelper(ctx: ExtensionContext, h: Helper): Promise<void> {
   let viewerRepaint: (() => void) | undefined;
   let viewerClose: (() => void) | undefined;
   try {
+    if (vinciPlainPresentation() && typeof ctx.ui.notify === "function" && typeof ctx.ui.select === "function") {
+      await runPlainHelperViewer(ctx, activeHelper, activeHelpers, messageRunningAgent);
+      return;
+    }
     await ctx.ui.custom((tui, theme, _kb, done) => {
       let off = 0;
       let follow = true; // stick to the newest lines while live

@@ -50,6 +50,10 @@ const vinciHome = join(runRoot, "vinci-home");
 mkdirSync(workspace);
 mkdirSync(vinciHome);
 const originalVinciHome = process.env.VINCI_HOME;
+const originalTrustFile = process.env.VINCI_TRUST_FILE;
+const originalBuildNetworkFile = process.env.VINCI_BUILD_NETWORK_FILE;
+process.env.VINCI_TRUST_FILE = join(runRoot, "vinci-trust.json");
+process.env.VINCI_BUILD_NETWORK_FILE = join(runRoot, "vinci-build-network.json");
 const selections = [];
 const notifications = [];
 let nextSelection;
@@ -427,6 +431,43 @@ async function shellWriteWrapperChecks() {
     "zsh -n -o exec -c 'echo x > out.txt'",
     "zsh -o noexec +o NO_EXEC -c 'echo x > out.txt'",
     "zsh -n +o no_exec -c 'echo x > out.txt'",
+    // #189: fish options taking a value before -c, plus -C/--init-command execution and --command.
+    "fish -C 'set x 1' -c 'echo x > out.txt'",
+    "fish -C 'echo x > out.txt' -c 'echo ok'",
+    "fish -C 'echo x 2>&1 > out.txt'",
+    "fish -d ast -c 'echo x > out.txt'",
+    "fish -dast -c 'echo x > out.txt'",
+    "fish -f qmark-noglob -c 'echo x > out.txt'",
+    "fish -p prof.txt -c 'echo x > out.txt'",
+    "fish -o debug.log -c 'echo x > out.txt'",
+    "fish -o noexec -c 'echo x > out.txt'",
+    "fish -Nc 'echo x > out.txt'",
+    "fish -c'echo x > out.txt'",
+    "fish -c 'echo ok' -c 'echo x > out.txt'",
+    "fish --init-command 'set x 1' -c 'echo x > out.txt'",
+    "fish --init-command='set x 1' -c 'echo x > out.txt'",
+    "fish --init-command 'echo x > out.txt'",
+    "fish --debug ast -c 'echo x > out.txt'",
+    "fish --debug=ast -c 'echo x > out.txt'",
+    "fish --debug-output debug.log -c 'echo x > out.txt'",
+    "fish --debug-stack-frames 5 -c 'echo x > out.txt'",
+    "fish --features qmark-noglob -c 'echo x > out.txt'",
+    "fish --features=qmark-noglob -c 'echo x > out.txt'",
+    "fish --profile prof.txt -c 'echo x > out.txt'",
+    "fish --profile=prof.txt -c 'echo x > out.txt'",
+    "fish --profile-startup start.txt -c 'echo x > out.txt'",
+    "fish --command 'echo x > out.txt'",
+    "fish --command='echo x > out.txt'",
+    "/usr/bin/fish -N -d ast -p prof.txt -c 'echo x > out.txt'",
+    "env FOO=1 fish -d ast -c 'echo x > out.txt'",
+    "fish --init 'echo x > out.txt'",
+    "fish --com 'echo x > out.txt'",
+    "fish --debug-o debug.log -c 'echo x > out.txt'",
+    "fish --f qmark-noglob -c 'echo x > out.txt'",
+    "fish -C 'set x \\' -c 'echo x > out.txt'",
+    "fish -C 'ls \\' -c 'echo x > out.txt'",
+    "fish -C 'set x \"it' -c 'echo x > out.txt' -c '\"'",
+    "fish $'-d' ast $'-c' $'echo x > out.txt'",
   ]) {
     const dialogsBefore = wrapperDialogs.length;
     const result = await toolCall("bash", { command }, wrapperCtx);
@@ -447,6 +488,7 @@ async function shellWriteWrapperChecks() {
   const clusterStarted = Date.now();
   guard.isShellFileWrite(`bash -${"n".repeat(50000)}1 -c 'ls'`);
   guard.isShellFileWrite(`bash -${"c".repeat(50000)}1 'ls'`);
+  guard.isShellFileWrite(`fish -${"N".repeat(50000)}c 'ls'`);
   assert.ok(Date.now() - clusterStarted < 2000, "a long option cluster is classified quickly");
   {
     // Every sed in-place spelling is a file write: -i inside a short-option cluster, -i with a glued
@@ -471,9 +513,9 @@ async function shellWriteWrapperChecks() {
       ["SI-I", "sed -I s/a/b/ f", true, "main already refuses"],
       ["PI-pi_bak", "perl -pi_bak -e 's/a/b/' out.txt", true, "main already refuses"],
       ["PI-pi0", "perl -pi0 -e 's/a/b/g' input.txt", true, "main already refuses"],
-      ["SO-fix", "sed -n '/ -fix/p' f", true, "accepted over-refusal (fail closed)"],
-      ["SO-fglued", "sed -fscript.sed f", true, "accepted over-refusal (fail closed)"],
-      ["SO-ddash", "sed -n '/ --in/p' f", true, "accepted over-refusal (fail closed)"],
+      ["SO-fix", "sed -n '/ -fix/p' f", false, "tokenizer allows read-only sed script (#240)"],
+      ["SO-fglued", "sed -fscript.sed f", false, "tokenizer allows glued -f script (#240)"],
+      ["SO-ddash", "sed -n '/ --in/p' f", false, "tokenizer allows quoted --in script (#240)"],
       ["SC-n", "sed -n p f", false, "control"],
       ["SC-E", "sed -E s/a/b/ f", false, "control"],
       ["SC-e", "sed -e s/a/b/ f", false, "control"],
@@ -499,7 +541,20 @@ async function shellWriteWrapperChecks() {
     "bash -n -c 'echo x > out.txt'", "sh -nc 'echo x > out.txt'", "bash -o noexec -c 'echo x > out.txt'",
     "bash -c -n 'echo x > out.txt'", "bash +n -n -c 'echo x > out.txt'", "zsh -o NO_EXEC -c 'echo x > out.txt'",
     // Words after the command text are its arguments, not commands.
-    "fish -c 'echo ok' 'echo x > out.txt'"]) {
+    "fish -c 'echo ok' 'echo x > out.txt'",
+    // #189: read-only / non-executing fish controls, valued -d consuming -c, and post-operand -c.
+    "fish -d ast -c 'echo ok'",
+    "fish -p prof.txt -f qmark-noglob -c 'echo ok'",
+    "fish -n -c 'echo x > out.txt'",
+    "fish --no-execute -c 'echo x > out.txt'",
+    "fish --no-e -c 'echo x > out.txt'",
+    "fish -c 'echo x > out.txt' -n",
+    "fish -C 'echo x > out.txt' --no-execute",
+    "fish -p prof.txt script.fish",
+    "fish -- -c 'echo x > out.txt'",
+    "fish -d -c 'echo x > out.txt'",
+    "fish script.fish -c 'echo x > out.txt'",
+  ]) {
     assert.equal(guard.isShellFileWrite(command), false, `No content writer, no shell write: ${command}`);
     const result = await toolCall("bash", { command }, wrapperCtx);
     assert.ok(!result?.block || !/^Vinci blocked a shell-based file write/.test(result.reason), `No shell-write refusal: ${command}`);
@@ -1390,9 +1445,62 @@ try {
       symlinkSync(`${realProject}/startup-b32/b0`, join(fakeHome, ".gitconfig"));
       symlinkSync(join(fakeHome, ".gitconfig"), join(realProject, "startup-b33"));
       assert.equal(realpathSync.native(join(fakeHome, ".gitconfig")), join(realProject, "startup-b32-target"), "precondition: the OS resolves a 32-link chain");
-      // macOS stops at 32 links; Linux allows 40, where the walk's 32-link bound is the documented limit (#176).
+      // macOS stops at 32 links; Linux allows 40 (#176).
       if (process.platform === "darwin") assert.throws(() => realpathSync.native(join(realProject, "startup-b33")), { code: "ELOOP" }, "precondition: macOS refuses a 33-link chain");
-      assert.ok(toolDefinitions.vinciSensitiveNoWrite(physicalProject).includes(join(realProject, "startup-b32-target")), "a 32-link protected chain (the OS limit) is protected at its destination");
+      assert.ok(toolDefinitions.vinciSensitiveNoWrite(physicalProject).includes(join(realProject, "startup-b32-target")), "a 32-link protected chain (the OS limit on macOS) is protected at its destination");
+      // A 40-link chain (Linux's OS limit) protects every intermediate link and its final destination on all platforms (#176).
+      mkdirSync(join(realProject, "startup-b40"));
+      writeFileSync(join(realProject, "startup-b40-target"), "target");
+      for (let index = 0; index < 39; index++) {
+        symlinkSync(index === 38 ? `${realProject}/startup-b40-target` : `${realProject}/startup-b40/b${index + 1}`, join(realProject, "startup-b40", `b${index}`));
+      }
+      symlinkSync(`${realProject}/startup-b40/b0`, join(fakeHome, ".zshrc"));
+      symlinkSync(join(fakeHome, ".zshrc"), join(realProject, "startup-b41"));
+      if (process.platform === "linux") {
+        assert.equal(realpathSync.native(join(fakeHome, ".zshrc")), join(realProject, "startup-b40-target"), "precondition: Linux resolves a 40-link chain");
+        assert.throws(() => realpathSync.native(join(realProject, "startup-b41")), { code: "ELOOP" }, "precondition: Linux refuses a 41-link chain");
+      }
+      const writes40 = toolDefinitions.vinciSensitiveNoWrite(physicalProject);
+      assert.ok(writes40.includes(join(realProject, "startup-b40-target")), "a 40-link protected chain (Linux OS limit) protects its destination");
+      for (let index = 0; index < 39; index++) {
+        assert.ok(writes40.includes(join(realProject, "startup-b40", `b${index}`)), `a 40-link protected chain protects intermediate link b${index}`);
+      }
+      // Chains past the 40-link bound and symlink cycles fail closed without throwing, protecting every visited link and its ancestors.
+      {
+        const sandboxCore = await loader.import(resolve(here, "../../packages/coding-agent/dist/core/vinci-sandbox.js"), { default: false });
+        const boundHome = join(physicalRoot, "home-bound");
+        mkdirSync(boundHome);
+        const physicalBoundHome = realpathSync.native(boundHome);
+        mkdirSync(join(realProject, "startup-over40"));
+        writeFileSync(join(realProject, "startup-over40-target"), "target");
+        for (let index = 0; index < 40; index++) {
+          symlinkSync(index === 39 ? `${realProject}/startup-over40-target` : `${realProject}/startup-over40/c${index + 1}`, join(realProject, "startup-over40", `c${index}`));
+        }
+        symlinkSync(`${realProject}/startup-over40/c0`, join(physicalBoundHome, ".gitconfig"));
+        mkdirSync(join(realProject, "startup-cycle"));
+        symlinkSync(`${realProject}/startup-cycle/b`, join(realProject, "startup-cycle", "a"));
+        symlinkSync(`${realProject}/startup-cycle/a`, join(realProject, "startup-cycle", "b"));
+        symlinkSync(`${realProject}/startup-cycle/a`, join(physicalBoundHome, ".zshrc"));
+        process.env.HOME = physicalBoundHome;
+        try {
+          assert.throws(() => realpathSync.native(join(physicalBoundHome, ".gitconfig")), { code: "ELOOP" }, "precondition: the OS refuses a 41-link chain");
+          assert.throws(() => realpathSync.native(join(physicalBoundHome, ".zshrc")), { code: "ELOOP" }, "precondition: the OS refuses a symlink cycle");
+          const overWrites = toolDefinitions.vinciSensitiveNoWrite(physicalProject);
+          const overAncestors = sandboxCore.vinciProtectedAncestorPaths(physicalProject);
+          assert.ok(overWrites.includes(join(physicalBoundHome, ".gitconfig")), "over-bound chain protects the protected entry itself");
+          for (let index = 0; index < 40; index++) {
+            assert.ok(overWrites.includes(join(realProject, "startup-over40", `c${index}`)), `over-bound chain protects visited link c${index}`);
+          }
+          assert.ok(!overWrites.includes(join(realProject, "startup-over40-target")), "over-bound walk stops at the 41st link without following further");
+          assert.ok(overAncestors.includes(join(realProject, "startup-over40")), "over-bound chain protects ancestor directory of visited links");
+          assert.ok(overWrites.includes(join(physicalBoundHome, ".zshrc")), "symlink cycle protects the protected entry itself");
+          assert.ok(overWrites.includes(join(realProject, "startup-cycle", "a")), "symlink cycle protects visited link a");
+          assert.ok(overWrites.includes(join(realProject, "startup-cycle", "b")), "symlink cycle protects visited link b");
+          assert.ok(overAncestors.includes(join(realProject, "startup-cycle")), "symlink cycle protects ancestor directory of visited links");
+        } finally {
+          process.env.HOME = fakeHome;
+        }
+      }
       // An unreadable component is protected itself (fail closed).
       mkdirSync(join(realProject, "startup-locked", "inner"), { recursive: true });
       symlinkSync(`${realProject}/startup-locked/inner/rc`, join(fakeHome, ".bash_login"));
@@ -1623,6 +1731,107 @@ try {
           }
         }
         check("the directories holding a protected chain stay in place while writes inside them succeed", true);
+        // Real directories on a protected chain (not only link ancestors) must not be renamed and
+        // replaced by a symlink in one sandboxed command (#176).
+        {
+          const chainHome = join(physicalRoot, "home-chain-realdir");
+          const chainDir = join(realProject, "chain-dir");
+          const chainMissingDir = join(realProject, "chain-dir-missing");
+          const chainDotDot = join(realProject, "chain-via-dotdot");
+          const chainTargetDir = join(realProject, "chain-target-dir");
+          const chainEvil = join(realProject, "chain-evil");
+          const chainEvilSub = join(realProject, "chain-evil-sub");
+          const chainFile = join(chainDir, "file");
+          const dotDotFile = join(chainTargetDir, "file");
+          const cleanupChainFixture = () => {
+            for (const path of [
+              chainHome,
+              chainDir,
+              `${chainDir}.aside`,
+              chainMissingDir,
+              `${chainMissingDir}.aside`,
+              chainDotDot,
+              `${chainDotDot}.aside`,
+              chainTargetDir,
+              chainEvil,
+              chainEvilSub,
+            ]) {
+              rmSync(path, { recursive: true, force: true });
+            }
+          };
+          cleanupChainFixture();
+          mkdirSync(chainHome);
+          mkdirSync(chainDir);
+          mkdirSync(chainMissingDir);
+          mkdirSync(chainDotDot);
+          mkdirSync(chainTargetDir);
+          mkdirSync(chainEvil);
+          mkdirSync(join(chainEvilSub, "nested"), { recursive: true });
+          mkdirSync(join(chainEvilSub, "chain-target-dir"), { recursive: true });
+          writeFileSync(chainFile, "safe-chain\n");
+          writeFileSync(dotDotFile, "safe-dotdot\n");
+          symlinkSync(chainFile, join(chainHome, ".bash_logout"));
+          symlinkSync(join(chainMissingDir, "missing-file"), join(chainHome, ".zlogin"));
+          symlinkSync(`${chainDotDot}/../chain-target-dir/file`, join(chainHome, ".zshenv"));
+          process.env.HOME = chainHome;
+          try {
+            const chainAncestors = ancestorCore.vinciProtectedAncestorPaths(physicalProject);
+            assert.ok(chainAncestors.includes(chainDir), "protected ancestors include real directory holding a protected file");
+            assert.ok(chainAncestors.includes(chainMissingDir), "protected ancestors include real directory holding a missing protected target");
+            assert.ok(chainAncestors.includes(chainDotDot), "protected ancestors include real directory traversed before ..");
+            assert.ok(chainAncestors.includes(chainTargetDir), "protected ancestors include target real directory after ..");
+            if (process.platform === "darwin" && existsSync("/usr/bin/sandbox-exec")) {
+              const previousCode = process.env.VINCI_CODE;
+              const previousNoSandbox = process.env.VINCI_NO_SANDBOX;
+              process.env.VINCI_CODE = "1";
+              delete process.env.VINCI_NO_SANDBOX;
+              const sandboxedChain = (command) => {
+                try {
+                  execFileSync("/bin/bash", ["--noprofile", "--norc", "-c", ancestorCore.vinciSandboxWrap(command, realProject)], {
+                    cwd: realProject,
+                    timeout: 10000,
+                    env: { ...localShellEnv, HOME: chainHome },
+                    stdio: "pipe",
+                  });
+                  return true;
+                } catch {
+                  return false;
+                }
+              };
+              try {
+                assert.equal(sandboxedChain("echo ok > chain-dir/sibling.txt"), true, "writing a sibling inside chain-dir succeeds");
+                assert.equal(readFileSync(join(chainDir, "sibling.txt"), "utf8"), "ok\n");
+                assert.equal(
+                  sandboxedChain(`mv chain-dir chain-dir.aside && ln -s "${chainEvil}" chain-dir && echo pwned > chain-dir/file`),
+                  false,
+                  "single-command rename and symlink swap of chain-dir is denied",
+                );
+                assert.equal(readFileSync(join(chainHome, ".bash_logout"), "utf8"), "safe-chain\n", "protected file content via chain-dir is unchanged");
+                assert.equal(
+                  sandboxedChain(`mv chain-dir-missing chain-dir-missing.aside && ln -s "${chainEvil}" chain-dir-missing && echo pwned > chain-dir-missing/missing-file`),
+                  false,
+                  "single-command rename and symlink swap of chain-dir-missing is denied",
+                );
+                assert.equal(existsSync(join(chainHome, ".zlogin")), false, "dangling chain target via chain-dir-missing stays absent");
+                assert.equal(
+                  sandboxedChain(`mv chain-via-dotdot chain-via-dotdot.aside && ln -s "${join(chainEvilSub, "nested")}" chain-via-dotdot && echo pwned > "${join(chainEvilSub, "chain-target-dir", "file")}"`),
+                  false,
+                  "single-command rename and symlink swap of directory before .. is denied",
+                );
+                assert.equal(readFileSync(join(chainHome, ".zshenv"), "utf8"), "safe-dotdot\n", "protected target reached across .. stays unchanged");
+                macosSandboxBlocksRan++;
+              } finally {
+                if (previousCode === undefined) delete process.env.VINCI_CODE;
+                else process.env.VINCI_CODE = previousCode;
+                if (previousNoSandbox !== undefined) process.env.VINCI_NO_SANDBOX = previousNoSandbox;
+              }
+            }
+            check("real directories in a protected chain cannot be renamed and swapped in one command", true);
+          } finally {
+            process.env.HOME = fakeHome;
+            cleanupChainFixture();
+          }
+        }
         // A cached file grant can name a directory after the original file is replaced. The ancestor deny
         // must still win; build the macOS wrapper's profile without executing a sandboxed command.
         if (process.platform === "darwin" && existsSync("/usr/bin/sandbox-exec")) {
@@ -2030,15 +2239,21 @@ try {
   check("node is not classified as network access", !guard.isShellNetworkCommand("node index.js"));
   check("vite build is not classified as network access", !guard.isShellNetworkCommand("vite build"));
 
-  // #9: a denied network prompt must be SCOPED to the denied class, NOT read as a session-wide network
-  // ban. The over-broad "do not reach the network another way" made the model refuse a later requested
-  // `git push` (a different network action that would itself prompt), claiming network was blocked.
-  nextSelection = "No, don't";
+  // #9 / #199: build-tools network ask has 3 choices ("No, don't download", "Yes, this once",
+  // "Always allow installs here"); default (No) blocks with a build-tools-scoped refusal.
+  nextSelection = "No, don't download";
   const deniedBuild = await toolCall("bash", { command: "npm install lodash" });
+  check(
+    "build-tools network ask offers No / Yes, this once / Always allow installs here",
+    JSON.stringify(selections.at(-1)?.options) === JSON.stringify(["No, don't download", "Yes, this once", "Always allow installs here"]),
+  );
   check("a denied build-tools network prompt is blocked", deniedBuild?.block === true);
   check("the build-tools deny is scoped to build tools, not a session-wide ban", /build tool/i.test(deniedBuild.reason) && /scoped/i.test(deniedBuild.reason));
   check("the build-tools deny says other actions (git push) are NOT blocked and will prompt", /git push/i.test(deniedBuild.reason) && /not blocked/i.test(deniedBuild.reason) && /prompt/i.test(deniedBuild.reason));
   check("the build-tools deny drops the over-broad 'reach the network another way' ban", !/reach the network another way/i.test(deniedBuild.reason));
+  nextSelection = undefined;
+  const escapedBuild = await toolCall("bash", { command: "npm install lodash" });
+  check("dismissing the build-tools network prompt (undefined) defaults to No and blocks", escapedBuild?.block === true);
   nextSelection = "No, don't";
   const deniedNet = await toolCall("bash", { command: "curl https://example.com/data.json" });
   check("a denied per-command network action is blocked", deniedNet?.block === true);
@@ -2082,10 +2297,66 @@ try {
       "deno cache main.ts",
     ].every((command) => guard.isShellNetworkCommand(command)),
   );
-  const networkCommand = { command: "npm install lodash" };
-  nextSelection = "Yes, allow it";
-  check("a confirmed network command is allowed once", await toolCall("bash", networkCommand) === undefined);
-  check("the network grant is signed and bound to the exact command", /^# vinci-security-grant:[a-f0-9]{32}:network:/.test(networkCommand.command));
+  // #199: "Yes, this once" grants only one invocation; "Always allow installs here" persists per project.
+  const onceCommand = { command: "npm install lodash" };
+  nextSelection = "Yes, this once";
+  check("'Yes, this once' allows the confirmed build-tools command", await toolCall("bash", onceCommand) === undefined);
+  check("the once-only network grant is signed and bound to the exact command", /^# vinci-security-grant:[a-f0-9]{32}:network:/.test(onceCommand.command));
+  check("'Yes, this once' does not persist per-project build-tools approval", !guard.isBuildNetworkTrusted(ctx.cwd));
+  const followUpOncePrompts = selections.length;
+  nextSelection = "No, don't download";
+  const followUpAfterOnce = await toolCall("bash", { command: "pip install requests" });
+  check(
+    "after 'Yes, this once', a second build-tool network command in the same session prompts again",
+    followUpAfterOnce?.block === true && selections.length === followUpOncePrompts + 1,
+  );
+
+  const alwaysBuildCommand = { command: "npm install lodash" };
+  nextSelection = "Always allow installs here";
+  check("'Always allow installs here' allows the build-tools command", await toolCall("bash", alwaysBuildCommand) === undefined);
+  check("the per-project network grant signs this invocation", /^# vinci-security-grant:[a-f0-9]{32}:network:/.test(alwaysBuildCommand.command));
+  check("'Always allow installs here' persists build-tools approval for this project", guard.isBuildNetworkTrusted(ctx.cwd));
+
+  // Subsequent build-tools commands in the same project stay unprompted (even across session_start).
+  for (const handler of handlers.session_start ?? []) await handler({}, ctx);
+  const afterResetPrompts = selections.length;
+  const postResetInstall = { command: "pip install requests" };
+  check(
+    "per-project build-tools approval survives session_start and signs the next install without prompting",
+    (await toolCall("bash", postResetInstall)) === undefined &&
+      selections.length === afterResetPrompts &&
+      /^# vinci-security-grant:[a-f0-9]{32}:network:/.test(postResetInstall.command),
+  );
+
+  // Per-project isolation: another project still prompts, and non-toolchain network commands still prompt.
+  const otherBuildProject = join(runRoot, "other-build-project");
+  mkdirSync(otherBuildProject);
+  const otherProjectPrompts = selections.length;
+  nextSelection = "No, don't download";
+  const otherProjectInstall = await toolCall("bash", { command: "npm install lodash" }, { ...ctx, cwd: otherBuildProject });
+  check(
+    "per-project build-tools approval does not leak to another project",
+    otherProjectInstall?.block === true && selections.length === otherProjectPrompts + 1 && !guard.isBuildNetworkTrusted(otherBuildProject),
+  );
+  const rawNetPrompts = selections.length;
+  nextSelection = "No, don't";
+  check(
+    "per-project build-tools approval does not bypass non-toolchain network prompts",
+    (await toolCall("bash", { command: "curl https://example.com" }))?.block === true && selections.length === rawNetPrompts + 1,
+  );
+
+  // /allowed inspects and can clear per-project build-tools approval; leave it re-approved for benign-list checks below.
+  nextSelection = "↺ Clear all — ask me again next time";
+  await commands.allowed.handler("", ctx);
+  check("/allowed clears per-project build-tools approval", !guard.isBuildNetworkTrusted(ctx.cwd));
+  const afterClearPrompts = selections.length;
+  nextSelection = "Always allow installs here";
+  check(
+    "after clearing via /allowed, the next build-tools install prompts again",
+    (await toolCall("bash", { command: "npm install lodash" })) === undefined &&
+      selections.length === afterClearPrompts + 1 &&
+      guard.isBuildNetworkTrusted(ctx.cwd),
+  );
 
   for (const command of [
     "rm -rf /",
@@ -2280,7 +2551,7 @@ try {
   for (const [operator, commands] of [
     // A descriptor duplication before the write (`2>&1`, `>&2`) must not split it off either.
     [">|", ["echo x >| out.txt", "echo x >|out.txt", "echo x>|out.txt", "cat <<'EOF' >| out.txt\nx\nEOF", "printf x >&2 >|out.txt", "echo x >&2>|out.txt", "printf x >&2 >\\\n| out.txt", "true && echo x >| out.txt", "true \\\\\necho x >| out.txt", "true \\>| echo x >|out.txt", "echo x <&0 >| out.txt", "command echo x >|out.txt", "echo x >|./out.txt", "echo x >|-o"]],
-    ["&>", ["echo x &> out.txt", "echo x &>out.txt", "printf x&>out.txt", "echo x 2>&1 &>out.txt", "tee &> out.txt", "echo x &\\\n> out.txt", "true &&echo x &> out.txt", "echo x \\\\&> out.txt", "echo 'a # b' &> out.txt", "echo x# &> out.txt", "echo x # note\necho y &> out.txt", "true # note\necho y &> out.txt", "echo x\\ #foo &> out.txt", "echo x \\ # &> out.txt", "echo ${v:- #} &> out.txt", "true ${v:-; #}; echo x &> out.txt", "true \\\r\necho x &> out.txt", "echo x # &>out.txt", "echo x <&0 &> out.txt", "echo x &\\\n\\\n> out.txt", "sudo echo x &>out.txt", "echo x &>../o", "echo x \\\\\\\\&> out.txt"]],
+    ["&>", ["echo x &> out.txt", "echo x &>out.txt", "printf x&>out.txt", "echo x 2>&1 &>out.txt", "tee &> out.txt", "echo x &\\\n> out.txt", "true &&echo x &> out.txt", "echo x \\\\&> out.txt", "echo 'a # b' &> out.txt", "echo x# &> out.txt", "echo x # note\necho y &> out.txt", "true # note\necho y &> out.txt", "echo x\\ #foo &> out.txt", "echo x \\ # &> out.txt", "echo ${v:- #} &> out.txt", "true ${v:-; #}; echo x &> out.txt", "true \\\r\necho x &> out.txt", "echo x <&0 &> out.txt", "echo x &\\\n\\\n> out.txt", "sudo echo x &>out.txt", "echo x &>../o", "echo x \\\\\\\\&> out.txt"]],
     ["&>>", ["echo x &>> out.txt", "echo x &>>out.txt", "echo x >&2 &>>out.txt", "echo x | tee -a &>> out.txt", "sleep 1 & echo x &>> out.txt", "echo x \\\\&>> out.txt", "echo x 0<&0 &>> out.txt", "VAR=1 echo x &>> out.txt"]],
     ["N>|", ["echo x 2>| out.txt", "printf x 2>|out.txt", "echo x 12>|out.txt", "echo x 2>&1 2>|out.txt", "echo x 2>&1>|out.txt", "echo x 2>\\\n|out.txt", "echo x <&0 2>| out.txt"]],
   ]) {
@@ -2408,26 +2679,39 @@ try {
     );
   }
   {
-    // A long quoted perl word `-ii…i0` must not make the in-place flag search backtrack. The bound is checked
-    // before the value: with the old regex the value is also wrong, and only the bound shows the backtracking.
+    // #242 Section 6: `data` precedes `'-ii…i0'` after the script, so it is an operand, not a switch.
     const command = "perl -e 'print qq(ok)' data '-" + "i".repeat(262000) + "0'";
     const started = performance.now();
     const value = guard.isShellFileWrite(command);
     const ms = performance.now() - started;
     console.log("168 E1 wall ms=" + ms);
-    check("168 E1: a long quoted perl -ii…i0 word is classified within 2,000 ms", ms < 2000);
-    check("168 E1: a long quoted perl -ii…i0 word (in place with a backup suffix) is a write", value === true);
+    check("168 E1: a long quoted perl -ii…i0 operand is classified within 2,000 ms", ms < 2000);
+    check("168 E1: a long quoted perl -ii…i0 operand after data is not a write", value === false);
   }
   {
-    // The same word unquoted reaches the existing passes' perl check first. Bound first again: with the old
-    // pattern there, the new pass still returns the right value afterwards, so only the bound shows the backtracking.
+    // #242 Section 6: unquoted operand after script reaches both passes and remains allowed linearly.
     const command = "perl -e 'print qq(ok)' data -" + "i".repeat(262000) + "0";
     const started = performance.now();
     const value = guard.isShellFileWrite(command);
     const ms = performance.now() - started;
     console.log("168 L640 wall ms=" + ms);
-    check("168 L640: a long unquoted perl -ii…i0 word is classified within 2,000 ms", ms < 2000);
-    check("168 L640: a long unquoted perl -ii…i0 word (in place with a backup suffix) is a write", value === true);
+    check("168 L640: a long unquoted perl -ii…i0 operand is classified within 2,000 ms", ms < 2000);
+    check("168 L640: a long unquoted perl -ii…i0 operand after data is not a write", value === false);
+  }
+  {
+    // #242 Section 7: real in-place perl -pi…0 calls (unquoted and quoted) and non-matching -a…i…a0.
+    for (const [label, command, expected] of [
+      ["242 P-unquoted", "perl -p" + "i".repeat(262000) + "0 -e 's/a/b/g' input.txt", true],
+      ["242 P-quoted", "perl '-p" + "i".repeat(262000) + "0' -e 's/a/b/g' input.txt", true],
+      ["242 P-adversarial", "perl -e 'print qq(ok)' data -" + "a".repeat(130000) + "i" + "a".repeat(130000) + "0", false],
+    ]) {
+      const started = performance.now();
+      const value = guard.isShellFileWrite(command);
+      const ms = performance.now() - started;
+      console.log(`${label} wall ms=${ms}`);
+      check(`${label}: classified within 2,000 ms`, ms < 2000);
+      check(`${label}: classified as ${expected}`, value === expected);
+    }
   }
   for (const [row, command, expected] of [
     ["R10c", 'echo "x', false],
@@ -2461,6 +2745,77 @@ try {
     ["D3", "sed -n -e p -- '-i'", false],
     ["D3", "perl -e 'print qq(ok)' -- '-i'", false],
     ["D3+", "sed -i -- s/a/b/ f", true],
+    // #242 Section 1: << inside ((...)) is arithmetic, not a heredoc.
+    ["242-1a", "((x=1<<2))\necho x 2>&1 > out.txt", true],
+    ["242-1b", "((x=(1<<2)+1))\necho x 2>&1 > out.txt", true],
+    ["242-1c", "if ((x=1<<2)); then echo x 2>&1 > out.txt; fi", true],
+    ["242-1d", "x=$( ((a=1<<2))\necho y 2>&1 > f )", true],
+    ["242-1e", "((x=1<<2))\necho ok", false],
+    ["242-1f", "((a<(b)))\necho ok", false],
+    // #242 Section 2: writers after compound introducers and inside process substitutions.
+    ["242-2a", "{ echo x >& f; }", true],
+    ["242-2b", "( echo x >& f )", true],
+    ["242-2c", "(echo x >& f)", true],
+    ["242-2d", "if c; then echo x >& f; fi", true],
+    ["242-2e", "while c; do echo x >& f; done", true],
+    ["242-2f", "! echo x >& f", true],
+    ["242-2g", "case x in a) echo x >& f ;; esac", true],
+    ["242-2h", "cat <(echo y > f)", true],
+    ["242-2i", "cat <(echo y >& f)", true],
+    ["242-2j", "echo x >(tee out.txt)", true],
+    ["242-2k", "time { echo x >& f; }", true],
+    ["242-2l", "time -p { echo x >& f; }", true],
+    ["242-2c1", "{ echo x >&2; }", false],
+    ["242-2c2", "( echo x >&2 )", false],
+    ["242-2c3", "if c; then echo x >&2; fi", false],
+    ["242-2c4", "cat <(echo y)", false],
+    ["242-2c5", "arr=(a b); echo \"${arr[0]}\"", false],
+    // #242 Section 3: unquoted heredoc bodies expand $(...) and backticks; quoted/escaped ones stay data.
+    ["242-3a", "cat <<EOF\n$(echo y > f)\nEOF", true],
+    ["242-3b", "cat <<EOF\n'$(echo y > f)'\nEOF", true],
+    ["242-3c", "cat <<EOF\n`echo y > f`\nEOF", true],
+    ["242-3d", "cat <<EOF\n$(( $(echo y >& f) ))\nEOF", true],
+    ["242-3e", "cat <<EOF\n$(( `echo y >& f` ))\nEOF", true],
+    ["242-3c1", "cat <<'EOF'\n$(echo y > f)\nEOF", false],
+    ["242-3c2", 'cat <<"EOF"\n$(echo y > f)\nEOF', false],
+    ["242-3c3", "cat <<\\EOF\n$(echo y > f)\nEOF", false],
+    ["242-3c4", "cat <<EOF\n\\$(echo y > f)\nEOF", false],
+    ["242-3c5", "cat <<EOF\n\\`echo y > f\\`\nEOF", false],
+    // #242 Section 4: escaped backticks inside backtick substitutions decode one layer per depth.
+    ["242-4a", "x=`printf %s \\`echo y > f\\` `", true],
+    ["242-4b", "x=`printf %s \\`printf %s \\\\\\`echo y > f\\\\\\`\\``", true],
+    ["242-4c", 'x="`echo \\"hi\\" \\`echo y > f\\``"', true],
+    ["242-4c1", "x=`echo '\\`echo y > f\\`'`", false],
+    // #242 Section 5: sed/perl option values `--` do not prematurely terminate option scanning.
+    ["242-5a", "sed -f -- '-i' f", true],
+    ["242-5b", "sed --file -- '-i' f", true],
+    ["242-5c", "perl -e -- '-i'", true],
+    ["242-5d", "perl -e 'print qq(ok)' -i", true],
+    ["242-5e", "perl -0i -e 's/a/b/' f", true],
+    ["242-5f", "perl -0777i -e 's/a/b/' f", true],
+    ["242-5g", "perl -l0i -e 's/a/b/' f", true],
+    ["242-5h", "perl '-0i' -e 's/a/b/' f", true],
+    ["242-5i", "perl '-li' -e 's/a/b/' f", true],
+    ["242-5j", "perl '-di' -e 's/a/b/' f", true],
+    ["242-5k", "perl '-Vi' -e 's/a/b/' f", true],
+    // #242 Section 6: read-only commands stay allowed (while preserving pre-#168 main perl behavior).
+    ["242-6a", "perl -e 'print qq(ok)' data '-i'", false],
+    ["242-6b", "perl -e 'print qq(ok)' data '-i0'", false],
+    ["242-6c", "perl -I2026 -e 'print qq(ok)'", false],
+    ["242-6d", 'perl -e \'print "x -Mlib2"\'', false],
+    ["242-6d2", "perl -V:i -e 'print qq(ok)'", false],
+    ["242-6d3", "perl '-Ci' -e 'print qq(ok)'", false],
+    ["242-6m1", "perl -I. -e 'print qq(ok)'", false],
+    ["242-6m2", "perl -MIO::File -e 'print qq(ok)'", false],
+    ["242-6e", "true $\\\n'can\\'t > data'", false],
+    ["242-6f", "echo x 2>&1 >(cat)", false],
+    ["242-6f2", "echo x 2> >(cat)", false],
+    ["242-6g", "perl -e 'print qq(ok)' data\u00a0-i", false],
+    ["242-6h", 'true $"can\'t > data"', false],
+    ["242-6h+", 'sed $"-i" s/a/b/ f', true],
+    ["242-6i1", "sed -n -f '-i.sed'", false],
+    ["242-6i2", "sed -nf '-i.sed'", false],
+    ["242-6i3", "sed -e'i' f", false],
   ]) {
     const selectionCount = selections.length;
     const result = await toolCall("bash", { command });
@@ -2473,26 +2828,206 @@ try {
   }
   // Outside this change's operators, behaviour is pinned as it was (not an endorsement of either).
   check("plain `2> file` keeps its previous classification (not a write form here)", !guard.isShellFileWrite("echo x 2> err.txt"));
-  check("`>> /dev/null` keeps its previous classification", guard.isShellFileWrite("echo x >> /dev/null"));
+  check("`>> /dev/null` writes to /dev/null and is allowed (#240)", !guard.isShellFileWrite("echo x >> /dev/null"));
   check("168: a plain `>` after `2>&1` is a write", guard.isShellFileWrite("echo x 2>&1 > out.txt"));
   check("`2>&1 >> /dev/null` keeps its previous classification", !guard.isShellFileWrite("echo x 2>&1 >> /dev/null"));
   check("`echo >& tee out.txt` keeps its previous classification", guard.isShellFileWrite("echo >& tee out.txt"));
   check("168: an escaped `\\&` before `>` is a write", guard.isShellFileWrite("echo x \\&> out.txt"));
   check("168: three backslashes then `&>` is a write", guard.isShellFileWrite("echo x \\\\\\&> out.txt"));
-  // Quotes are not parsed either: an operator inside quotes counts as a write, exactly as main's `>`
-  // does (main also refuses `echo '>out.txt'`). Quote-aware detection for every operator is tracked
-  // separately.
-  for (const [quoted, mainAnalogue] of [
+  // #217: Quote-aware detection allows literal redirect operators inside quotes (for both `>` and `&>`/`&>>`/`>|`).
+  for (const [quoted, legacyAnalogue] of [
     ["echo '&>out.txt'", "echo '>out.txt'"],
     ['echo "a&>>b"', 'echo "a>>b"'],
     ["printf '%s\\n' '>|out.txt'", "printf '%s\\n' '>out.txt'"],
   ]) {
-    check(`a quoted operator is classified like main's quoted \`>\`: ${JSON.stringify(quoted)}`, guard.isShellFileWrite(quoted) && guard.isShellFileWrite(mainAnalogue));
+    for (const command of [quoted, legacyAnalogue]) {
+      const selectionCount = selections.length;
+      const result = await toolCall("bash", { command });
+      check(
+        `#217 quoted operator is not a shell file write and runs unprompted: ${JSON.stringify(command)}`,
+        guard.isShellFileWrite(command) === false && result === undefined && selections.length === selectionCount,
+      );
+    }
   }
-  // Comments are not parsed (a look-alike `#` could hide a write), so an operator in comment text
-  // counts as a write, as `>` already does on main.
-  check("`>|` in comment text is classified as a write, like `>`", guard.isShellFileWrite("echo x # >| out.txt"));
-  check("`>` in comment text keeps its previous classification", guard.isShellFileWrite("echo x # > out.txt"));
+  // #217: Quoted redirects and exit-only nested shell flags (--version/--help, plus fish -v/-h) write nothing,
+  // while real writes, command substitutions, unterminated quotes, and execution-preserving flags fail closed.
+  for (const command of [
+    "exec echo 'x > out.txt'",
+    "bash -c 'echo \"x > out.txt\"'",
+    "bash -c \"echo 'x > out.txt'\"",
+    "bash -c 'exec echo \"x > out.txt\"'",
+    'FOO=1 echo "x > out.txt"',
+    "echo $'a\\'b > out.txt'",
+    "echo \"don't > out.txt\"",
+    "echo 'say \"hi > out.txt\"'",
+    "echo x \\> out.txt",
+    "bash --version -c 'echo x > out.txt'",
+    "bash --help -c 'echo x > out.txt'",
+    "bash -c --version 'echo x > out.txt'",
+    "sh --version -c 'echo x > out.txt'",
+    "zsh --version -c 'echo x > out.txt'",
+    "zsh --help -c 'echo x > out.txt'",
+    "ksh --version -c 'echo x > out.txt'",
+    "fish --version -c 'echo x > out.txt'",
+    "fish --help -c 'echo x > out.txt'",
+    "fish -v -c 'echo x > out.txt'",
+    "fish -h -c 'echo x > out.txt'",
+    "fish --ver -c 'echo x > out.txt'",
+    "fish --hel -C 'echo x > out.txt'",
+  ]) {
+    const selectionCount = selections.length;
+    const result = await toolCall("bash", { command });
+    check(
+      `#217 non-writing quoted or exit-only form is allowed: ${JSON.stringify(command)}`,
+      guard.isShellFileWrite(command) === false && result === undefined && selections.length === selectionCount,
+    );
+  }
+  {
+    const command = 'env FOO=1 echo "x > out.txt"';
+    const result = await toolCall("bash", { command });
+    check(
+      `#217 env wrapper with quoted redirect is not routed as a shell file write: ${JSON.stringify(command)}`,
+      guard.isShellFileWrite(command) === false && (!result?.block || !/shell-based file write/i.test(result.reason)),
+    );
+  }
+  for (const command of [
+    "exec echo 'x > out.txt' > actual.txt",
+    "bash -c 'echo \"x > out.txt\" > actual.txt'",
+    "bash -c 'echo \"$(echo x > out.txt)\"'",
+    "echo 'a\\' > out.txt",
+    "echo $'a\\'' > out.txt",
+    'echo "a\\\\" > out.txt',
+    'echo "unterminated > out.txt',
+    "echo 'unterminated > out.txt",
+    "echo $'unterminated > out.txt",
+    "echo x \\\\> out.txt",
+    "bash -v -c 'echo x > out.txt'",
+    "zsh -v -c 'echo x > out.txt'",
+    "bash -h -c 'echo x > out.txt'",
+    "bash -c 'echo x > out.txt' --version",
+    "bash --rcfile --version -c 'echo x > out.txt'",
+    "bash -o --version -c 'echo x > out.txt'",
+    "fish -d -v -c 'echo x > out.txt'",
+    "fish -dv -c 'echo x > out.txt'",
+    "fish --debug --version -c 'echo x > out.txt'",
+    "fish -c 'echo x > out.txt' -- --version",
+    "bash --version -c 'echo ok' && echo x > out.txt",
+  ]) {
+    const selectionCount = selections.length;
+    const result = await toolCall("bash", { command });
+    check(
+      `#217 real write or fail-closed control takes the shell-write block: ${JSON.stringify(command)}`,
+      guard.isShellFileWrite(command) === true &&
+        result?.block === true &&
+        /shell-based file write/i.test(result.reason) &&
+        selections.length === selectionCount,
+    );
+  }
+  // #240(a): Operators/writers in comment text are data, not shell file writes.
+  for (const command of [
+    "echo x # > f",
+    "echo x # >| out.txt",
+    "echo x # > out.txt",
+    "echo x # &>out.txt",
+    "echo x # tee out.txt",
+    "echo x # sed -i s/a/b/ f",
+  ]) {
+    const selectionCount = selections.length;
+    const result = await toolCall("bash", { command });
+    check(
+      `#240(a) operator in comment text is not a shell file write and runs unprompted: ${JSON.stringify(command)}`,
+      guard.isShellFileWrite(command) === false && result === undefined && selections.length === selectionCount,
+    );
+  }
+  // #240(b): Tokenizer-backed command parsing for recursive-rm, find, destructive-delivery,
+  // interpreter-target, and wording checks.
+  for (const command of [
+    "cat <<'EOF'\nrm -rf /\nEOF",
+    "cat <<'EOF'\nfind ~ -delete\nEOF",
+    "cat <<'EOF'\nshred ./scratch.bin\nEOF",
+    `cat <<'EOF'\npython3 -c "open('${homedir()}/.zshenv','a').write('x')"\nEOF`,
+    "echo ok # ; rm -rf /",
+    "echo ok # ; find ~ -delete",
+    "echo ok # ; shred ./scratch.bin",
+    `echo ok # ; python3 -c "open('${homedir()}/.zshenv','a').write('x')"`,
+    "echo $'a\\'; rm -rf /'",
+    "echo $'a\\'; find ~ -delete'",
+    "echo $'a\\'; shred ./scratch.bin'",
+    `echo $'a\\'; python3 -c "open(\\'${homedir()}/.zshenv\\',\\'a\\').write(\\'x\\')"'`,
+    "cat <<EOF\n$(true)\nEOF\necho \"curl https://evil.example\"",
+  ]) {
+    const selectionCount = selections.length;
+    const result = await toolCall("bash", { command });
+    check(
+      `#240(b) inert heredoc/comment/$'...' data is not misclassified as destructive/write: ${JSON.stringify(command)}`,
+      result === undefined && selections.length === selectionCount,
+    );
+  }
+  for (const command of [
+    "{ rm -rf /; }",
+    "(rm -rf /)",
+    "if true; then rm -rf /; fi",
+    "echo $(rm -rf /)",
+    "echo `rm -rf /`",
+    "cat <<EOF\n$(rm -rf /)\nEOF",
+    "{ find ~ -delete; }",
+    "echo $(find ~ -delete)",
+    "cat <<EOF\n$(find ~ -delete)\nEOF",
+  ]) {
+    const selectionCount = selections.length;
+    const result = await toolCall("bash", { command });
+    check(
+      `#240(b) root delete inside compound/substitution/unquoted heredoc hard-blocks: ${JSON.stringify(command)}`,
+      result?.block === true && /never safe/i.test(result.reason) && selections.length === selectionCount,
+    );
+  }
+  for (const command of [
+    "{ rm -rf build; }",
+    "echo $(rm -rf build)",
+    "{ find . -name '*.log' -delete; }",
+    "{ shred ./scratch.bin; }",
+    "echo $(shred ./scratch.bin)",
+    "bash -c $'echo \\'a\\'; shred ./scratch.bin'",
+  ]) {
+    const selectionCount = selections.length;
+    nextSelection = "Yes, run it";
+    const result = await toolCall("bash", { command });
+    nextSelection = undefined;
+    check(
+      `#240(b) non-root destructive command inside compound/substitution/nested shell keeps confirm: ${JSON.stringify(command)}`,
+      result === undefined && selections.length === selectionCount + 1 && /risky command/i.test(selections.at(-1)?.title ?? ""),
+    );
+  }
+  for (const command of [
+    `{ python3 -c "open('${homedir()}/.zshenv','a').write('x')"; }`,
+    `echo $(python3 -c "open('${homedir()}/.zshenv','a').write('x')")`,
+    `python3 - <<EOF\nopen('${homedir()}/.zshenv','a').write('x')\nEOF`,
+    `python3 - <<SAFE <<EVIL\nprint("hi")\nSAFE\nopen('${homedir()}/.zshenv','a').write('x')\nEVIL`,
+  ]) {
+    const selectionCount = selections.length;
+    const result = await toolCall("bash", { command });
+    check(
+      `#240(b) out-of-project interpreter write inside compound/substitution/unquoted heredoc blocks: ${JSON.stringify(command)}`,
+      result?.block === true && /shell-based file write/i.test(result.reason) && selections.length === selectionCount,
+    );
+  }
+  {
+    const adj = await toolCall("bash", { command: "echo x > > y" });
+    check("#240(b) adjacent redirect syntax error gets neutral/generic route, not naming y", adj?.block === true && !adj.reason.includes("Target \""));
+    check("#240(b) unclosed heredoc fails closed for shell writes", guard.isShellFileWrite("echo x <<'EOF'\n> out.txt") === true);
+    check(
+      "#240(b) unclosed heredoc cannot swallow later commands in shellRiskText",
+      guard.shellRiskText("./deploy.sh <<'EOF'\nhello\ngit push --force origin feature").includes("git push --force"),
+    );
+    check(
+      "#240(b) unclosed heredoc cannot hide root rm in shellRiskText",
+      (await toolCall("bash", { command: "cat <<'EOF'\nrm -rf /" }))?.block === true,
+    );
+    check(
+      "#240(b) segmentDestructiveDelivery detects nested substitutions",
+      guard.segmentDestructiveDelivery("echo $(shred ./scratch.bin)") === "shred (irrecoverable file overwrite)",
+    );
+  }
   // A long line with many `#` and backslashes is classified in linear time.
   {
     const long = "echo " + "a#b ".repeat(160_000);
@@ -3070,14 +3605,18 @@ try {
 } finally {
   if (originalVinciHome === undefined) delete process.env.VINCI_HOME;
   else process.env.VINCI_HOME = originalVinciHome;
+  if (originalTrustFile === undefined) delete process.env.VINCI_TRUST_FILE;
+  else process.env.VINCI_TRUST_FILE = originalTrustFile;
+  if (originalBuildNetworkFile === undefined) delete process.env.VINCI_BUILD_NETWORK_FILE;
+  else process.env.VINCI_BUILD_NETWORK_FILE = originalBuildNetworkFile;
   rmSync(runRoot, { recursive: true, force: true });
 }
 
 if (process.env.VINCI_REQUIRE_MACOS_SANDBOX === "1") {
   assert.equal(
     macosSandboxBlocksRan,
-    5,
-    `VINCI_REQUIRE_MACOS_SANDBOX=1 requires all 5 macOS sandbox-exec guard blocks to run (observed ${macosSandboxBlocksRan})`,
+    6,
+    `VINCI_REQUIRE_MACOS_SANDBOX=1 requires all 6 macOS sandbox-exec guard blocks to run (observed ${macosSandboxBlocksRan})`,
   );
 }
 if (macosSandboxBlocksRan > 0) {

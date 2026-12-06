@@ -152,7 +152,8 @@ export class LoginDialogComponent extends Container implements Focusable {
 	}
 
 	private addLinkDisplay(url: string): void {
-		const plain = process.env.VINCI_CODE === "1" && vinciPlainPresentation();
+		// [vinci] Omit OSC 8 hyperlinks in append-only/plain mode (#194).
+		const plain = this.tui.appendOnly || (process.env.VINCI_CODE === "1" && vinciPlainPresentation());
 		const linkedUrl = plain ? url : `\x1b]8;;${url}\x07${url}\x1b]8;;\x07`;
 		this.contentContainer.addChild(new Text(theme.fg("accent", linkedUrl), 1, 0));
 

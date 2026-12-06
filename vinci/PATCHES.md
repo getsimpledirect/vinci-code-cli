@@ -41,8 +41,10 @@ only patch core when there's no hook.)
 | `coding-agent/package.json` | `piConfig.name: "vinci"` — window title / `APP_NAME` (JSON, so no inline tag) | 9 |
 | `coding-agent/src/cli/args.ts` | Hide provider/model/BYOK controls from Vinci help; reject malformed output modes before runtime startup; disclose fullscreen copy-on-select in Vinci help | 4,6,26 |
 | `coding-agent/src/cli/list-models.ts` | Restrict Vinci's non-interactive model listing to the managed provider | 4 |
+| `coding-agent/src/cli/config-selector.ts` | Append-only `selectPlainConfig` path under `VINCI_CODE=1` + plain/screen-reader presentation, without TUI or bracketed paste (#204) | — |
 | `coding-agent/src/cli/project-trust.ts` | Default startup project-trust and Yes/No confirm selectors to their non-saving option (#208) | — |
-| `coding-agent/src/cli/startup-ui.ts` | Export `isOfficialDistribution` so the upstream test suite can be made fork-aware; optional `initialIndex` on `showStartupSelector` (#208) | — |
+| `coding-agent/src/cli/session-picker.ts` | Route `selectSession` through `selectPlainSession` under `VINCI_CODE=1` + plain/screen-reader presentation (#204) | — |
+| `coding-agent/src/cli/startup-ui.ts` | Export `isOfficialDistribution` so the upstream test suite can be made fork-aware; optional `initialIndex` on `showStartupSelector` (#208); append-only `showFirstTimeSetup`, `showStartupSelector`, and `showStartupInput` paths under `VINCI_CODE=1` + plain/screen-reader presentation (#204) | — |
 | `coding-agent/src/core/agent-session.ts` | Small-window compaction `keepRecentTokens`; auto-continue after threshold compaction AND after a length-cut reply; turn-end verification gate (Phase 2); default active tools incl. grep/find/ls; mask malformed tool-argument diagnostics before events and persistence; name a retry cancelled by new input, compaction, or an extension-triggered turn on the terminal `agent_end` (`retryCancelled`, #166, #183); `sendCustomMessage` `newRequest` option marks the triggered turn's `agent_start` (#170); `flushHeldRetryOutcomeSync()` synchronously flushes opt-in held-retry handlers with `_emit` suppressed before a dead-terminal exit (#179); expose `isPreparingPrompt`, include held/deferred preflight prompts in queue getters/`pendingMessageCount`/`queue_update`, and cancel them in `clearQueue()` (#190); carry `sourceLeafId` and `sourceBranchRevision` on terminal `agent_end` events and forward `{ parentId, keepLeaf }` on `appendEntry` (#192) | 7,8,10,13 |
 | `coding-agent/src/core/agent-session-runtime.ts` | Fd-bound `/import`: preflight/copy/open via `fstat`-verified descriptors inside a private staging directory with atomic no-replace `linkSync` publish (#132) | — |
 | `coding-agent/src/core/extensions/runner.ts` | Default the extension overlay-focus query to false outside interactive UI; `emitEmergencyHeldRetryFlushSync()` runs opt-in `agent_end_emergency_flush` handlers synchronously with `hasUI: false` and a bounded deadline (#179) | — |
@@ -60,10 +62,14 @@ only patch core when there's no hook.)
 | `coding-agent/src/core/tools/edit-diff.ts` | On failed atomic edits, report per-entry matches and bounded current-file evidence | 24 |
 | `coding-agent/src/core/tools/write.ts` | Mask secret-looking values in a write preview | 13 |
 | `coding-agent/src/core/tools/vinci-result-budget.ts` | Tighter per-result truncation budget for a 9B (env-tunable) | 21 |
-| `coding-agent/src/core/tools/read.ts`, `grep.ts`, `find.ts` | Apply the Vinci result budget; steer `read` to grep over offset-paging | 21 |
+| `coding-agent/src/core/tools/read.ts`, `grep.ts`, `find.ts` | Apply the Vinci result budget; steer `read` to grep over offset-paging; omit raw SGR bold escapes on `[skill]` labels when `theme.getColorMode() === "none"` (#194) | 21 |
 | `coding-agent/src/index.ts` | Export `vinciMaskEnabled`/`vinciMaskSecrets` for the render extension; export `copyToClipboardWithRoute` for the vinci-copy picker's route-aware status; export `BashExecutionError`, `vinciSandboxPlan`, `VinciSandboxDenialReason`, and `VinciSandboxInvocation` (#149) | 13 |
-| `coding-agent/src/main.ts` | Auto-resume the recent session on interactive relaunch (TTY-gated; opens the validated session); gate the fullscreen startup clipboard environment override | 6,14 |
-| `coding-agent/src/modes/interactive/components/assistant-message.ts` | Friendly errors + display-mask prose/thinking | 12,13 |
+| `coding-agent/src/main.ts` | Auto-resume the recent session on interactive relaunch (TTY-gated; opens the validated session); gate the fullscreen startup clipboard environment override; pass `"none"` color mode to `initTheme` in plain presentation (#194) | 6,14 |
+| `coding-agent/src/migrations.ts` | Omit chalk SGR styling on deprecation warnings under `VINCI_CODE=1` + plain/screen-reader presentation (#194) | — |
+| `coding-agent/src/modes/interactive/components/assistant-message.ts` | Friendly errors + display-mask prose/thinking incrementally via `VinciIncrementalMasker` (#211); omit OSC 133 zone marks in plain/screen-reader presentation (#194) | 12,13 |
+| `coding-agent/src/modes/interactive/components/branch-summary-message.ts`, `compaction-summary-message.ts`, `custom-message.ts`, `skill-invocation-message.ts`, `tree-selector.ts` | Omit raw SGR bold/reset literals when `theme.getColorMode() === "none"` (#194) | — |
+| `coding-agent/src/modes/interactive/components/user-message.ts` | Omit OSC 133 zone marks in plain/screen-reader presentation (#194) | — |
+| `coding-agent/src/modes/interactive/theme/theme.ts`, `theme-controller.ts` | Optional `"none"` color mode override for registered themes and `{ plain }` controller option skipping OSC 11 / DSR 996n / `?2031h` queries (#194) | — |
 | `coding-agent/src/modes/interactive/components/diff.ts` | Mask secrets in edit diffs on screen; GitHub-style row tints on added/removed lines | 13,18 |
 | `coding-agent/src/modes/interactive/components/footer.ts` | Friendly model name; drop the provider badge | 10 |
 | `coding-agent/src/modes/interactive/components/model-selector.ts` | Friendly names, lazy public catalogue details, offline fallback and Vinci-first grouping in `/model` | 4,10 |
@@ -71,7 +77,7 @@ only patch core when there's no hook.)
 | `coding-agent/src/modes/interactive/components/settings-selector.ts` | Lean regular settings (theme only); fullscreen mode/copy controls with a read-only environment override | 6,9 |
 | `coding-agent/src/modes/interactive/components/status-indicator.ts` | Reframe the compaction spinner label | 9 |
 | `coding-agent/src/modes/interactive/components/tool-execution.ts` | Tight tool spacing, semantic fallback rows for custom tools, and private display handling for blocked control guidance | 17,23 |
-| `coding-agent/src/modes/interactive/interactive-mode.ts` | `/login`→vinci, Ctrl+C window, clean launch, `/model` filter, lean `/` menu; injectable terminal/process-handler seam for offline UI tests; expose active overlay focus to extensions; post-login ecosystem pointer; fullscreen copy policy, selection-only copy, restart notice, LINE padding option, custom-modal mouse policy, first-copy disclosure, route-aware `/copy` status, and safe non-saving default on `/other` selector (#208); invoke `flushHeldRetryOutcomeSync()` before `process.exit(129)` in `emergencyTerminalExit()` (#179); route submissions during `isPreparingPrompt` through queued `prompt()`, restore held/queued messages on Escape when `pendingMessageCount > 0`, and re-render after restore (#190) | 1–6,22,25 |
+| `coding-agent/src/modes/interactive/interactive-mode.ts` | `/login`→vinci, Ctrl+C window, clean launch, `/model` filter, lean `/` menu; injectable terminal/process-handler seam for offline UI tests; expose active overlay focus to extensions; post-login ecosystem pointer; fullscreen copy policy, selection-only copy, restart notice, LINE padding option, custom-modal mouse policy, first-copy disclosure, route-aware `/copy` status, and safe non-saving default on `/other` selector (#208); invoke `flushHeldRetryOutcomeSync()` before `process.exit(129)` in `emergencyTerminalExit()` (#179); route submissions during `isPreparingPrompt` through queued `prompt()`, restore held/queued messages on Escape when `pendingMessageCount > 0`, and re-render after restore (#190); append-only `plain` mode (`appendOnly` TUI, `"none"` theme, no OSC 0/9;4/11/133/8 or repaints) under `VINCI_CODE=1` + plain/screen-reader presentation (#194) | 1–6,22,25 |
 | `coding-agent/src/modes/rpc/rpc-client.ts` | Settle `waitForIdle`/`collectEvents` (and release their timers) when the agent process dies or is stopped — a pure upstream bugfix, not env-gated | — |
 | `coding-agent/src/modes/rpc/rpc-mode.ts` | Default the extension overlay-focus query to false when no local overlay exists; mask every string the RPC mode writes (events, command responses, extension UI requests and errors), normalised then masked; hold each streamed body whole (text and thinking until the block ends, every tool call's argument text until the call ends, tool output until `tool_execution_end`), released once, masked, at its end or on every other end path (a call whose name has not arrived is held the same way); an interrupted call's argument values that may have been cut are the placeholder, whole, in its final events and in the transcript responses; a tool's latest partial result is written once, as the placeholder, before an end that does not carry all of it or on an exit path; held bodies are bounded (1 MiB of retained bytes, 10 minutes checked on every event) and a body cut at a bound, deadline or exit path is the placeholder, never a prefix; a SIGTERM exit after such a release drains stdout (bounded at 1s); mask the `get_messages`, `get_last_assistant_text`, `get_entries` and `get_tree` responses the same way (ids and tree structure unchanged) | 13 |
 | `coding-agent/src/modes/print-mode.ts` | Mask secrets in `-p` text + `--mode json` output (each streamed body held whole until its block, call or tool result ends, then written once, normalised and masked, or as the placeholder when it was cut at a bound, the deadline or an exit path (cut by an error, an abort or the length limit: its complete lines, masked, then the placeholder), on every end path, including the liveness-watchdog exit, which stops taking events before its flush; an interrupted call's arguments over-masked in its final events); preserve verification-blocked exit 3 for a truncated final response | 13 |
@@ -79,13 +85,18 @@ only patch core when there's no hook.)
 | `coding-agent/src/core/model-resolver.ts` | Managed-class aliases (Fortissimo resolves to Forte) for provider `vinci` only | — |
 | `coding-agent/src/core/session-manager.ts` | Shared verification-state entries and record framing for the turn-end verification gate; support `{ parentId, keepLeaf }` on `appendCustomEntry()` and expose monotonic `getBranchRevision()` so late off-branch entries stay on their own branch without moving the active leaf (#192); add `loadSessionFromFd` and `SessionManager.openFromFd` for fd-bound session loading (#132) | 8 |
 | `coding-agent/src/core/settings-manager.ts` | Other providers default off; global `/other` preference with environment overrides; thinking hidden by default; global first-copy disclosure acknowledgement | 4,6 |
+| `coding-agent/src/modes/interactive/components/config-selector.ts` | Expose `PlainConfigItem` projection and scope accessors so `selectPlainConfig` reuses TUI toggle and state semantics (#204) | — |
 | `coding-agent/src/modes/interactive/components/countdown-timer.ts` | `ElapsedTimer` for live compaction progress | — |
 | `coding-agent/src/modes/interactive/components/extension-selector.ts` | Report the rows/width left after widgets and footer so approval context stays reviewable in small terminals; optional clamped `initialIndex` (#208) | — |
 | `coding-agent/src/modes/interactive/components/trust-selector.ts` | Open undecided `/trust` selectors under `VINCI_CODE=1` on a non-saving option (#208) | — |
-| `coding-agent/src/modes/interactive/components/login-dialog.ts`, `oauth-selector.ts` | Vero sign-in copy under `VINCI_CODE=1` | 9 |
+| `coding-agent/src/modes/interactive/components/content-overlay.ts` | Omit mouse-tracking CSI escapes when `tui.appendOnly` is true (#194) | — |
+| `coding-agent/src/modes/interactive/components/login-dialog.ts`, `oauth-selector.ts` | Vero sign-in copy under `VINCI_CODE=1`; omit OSC 8 hyperlinks when `tui.appendOnly` is true (#194) | 9 |
 | `coding-agent/src/utils/tools-manager.ts` | Strict offline download refusal, optional online bootstrap (`VINCI_TOOL_BOOTSTRAP`), pinned tool assets (`VINCI_TOOL_PIN_*`), sandboxed child env | 9 |
 | `coding-agent/src/utils/ansi.ts` | `vinciStripControlText`: the one control-string normaliser (DCS, APC and PM strings, then `stripVTControlCharacters`) shared by the assistant error view and the streamed-output masker | 13 |
 | `tui/src/components/markdown.ts` | Render fenced code as shaded, indented lines with no ``` delimiters under `VINCI_CODE=1` | — |
+| `tui/src/components/editor.ts`, `input.ts` | Omit `CURSOR_MARKER` and SGR 7 inverse fake cursor when `TUI.appendOnly` / `InputOptions.plain` is active (#194) | — |
+| `tui/src/terminal.ts` | Default-preserving `TerminalStartOptions.plain` option suppressing bracketed paste, Kitty protocol queries, cursor control, erase, title, and progress escapes (#194) | — |
+| `tui/src/tui.ts` | Default-preserving `TuiOptions.appendOnly` option: append-only `doAppendOnlyRender()` with no `SEGMENT_RESET` (OSC 8/SGR 0), no OSC 11 / DSR 996n / `?2031h` queries, no cursor control, and no resize repaints (#194) | — |
 | `tui/src/tui-alt-screen.ts` | Default-preserving host options for LINE-only padding trimming and custom-modal mouse ownership; InteractiveMode enables them only under `VINCI_CODE=1`, with no Vinci environment reads in TUI | 6 |
 
 The `§` column points at the detailed rationale below (— = self-explanatory from the in-code
@@ -321,11 +332,20 @@ input. This prevents the grader from becoming its own `done → reopen → rewri
 headless UI suite covers automatic continuation, the intentional question stop, and this review
 circuit breaker.
 
-**Absolute turn budget (additive extension):** `vinci-loopbreak.ts` caps total tool calls per turn.
-Helpful narration resets only the consecutive read-only streak; it never refunds this absolute
-budget. A talkative migration/rewrite loop is still a loop and must terminate deterministically.
-The exploration recovery steer is emitted once per streak: if the model ignores it and tries one
-more read, that blocked read cannot queue a second post-answer turn and duplicate the final response.
+**Absolute turn budget (additive extension):** `vinci-loopbreak.ts` enforces separate per-turn ceilings
+for actions (`TURN_CALL_CEILING`, counting non-navigation calls while exempting `ask_user`, up to
+`MAX_INCOMPLETE_UPGRADE_ATTEMPTS` higher-class verification upgrades per verifier fingerprint, a
+post-ceiling final verification proof, a fixation advisor/council call, and unattended local git
+finalization) and read-only shell/search lookups (`READ_ONLY_NAVIGATION_CEILING`), and resets
+per-turn counters and repeat maps on a new non-extension, non-streaming prompt or a qualifying idle
+`continue` (`source === "interactive"` with no `streamingBehavior`, covering interactive `tui` and
+print/JSON runs, while mid-stream steers, RPC continues, and active-turn extension continuations keep
+their spent budget and repeat state; intra-turn successful mutations and changed results also clear
+repeat streaks). Helpful narration resets only the
+consecutive read-only streak; it never refunds the per-turn ceilings. A talkative migration/rewrite
+loop is still a loop and must terminate deterministically. The exploration recovery steer is emitted
+once per streak: if the model ignores it and tries one more read, that blocked read cannot queue a
+second post-answer turn and duplicate the final response.
 
 **Plan-mode continuation (additive extension, same kill switch):** `vinci-plan.ts` owns the read-only
 side of the same contract. A progress paragraph cannot end planning before `present_plan`; it queues
@@ -535,6 +555,13 @@ streams and all responses are byte-identical to upstream.
 Malformed completed tool calls are the diagnostic exception: `agent-session.ts` masks their
 `argumentsError` before emitting or persisting it, also masking the validation error returned to
 the model. Valid tool arguments remain unchanged for execution and persistence.
+
+Plain / screen-reader interactive mode (`modes/vinci-plain-mode.ts`) streams assistant text
+incrementally via `VinciPlainStreamHold` and `vinciScreenReaderLineMayChange` in
+`core/vinci-stream-mask.ts` (#209): ordinary unpunctuated markdown headings, bullets, and code
+lines release promptly without waiting for end-of-answer, while open `BEGIN`/`END` blocks,
+open `${...}` / `<...>` / secret-assignment constructs, trailing secret key/scheme lines, and
+encoded-looking (base64/base64url/hex) runs stay held until closed and masked.
 
 ## 14. Auto-resume the recent session on interactive relaunch
 

@@ -18,12 +18,13 @@ import { Type } from "typebox";
 // check, not the claim. See lib/grader.ts and vinci/docs/verification.md.
 import { captureReviewRequest, currentRequestForbidsEdits, gradeChanges } from "./lib/grader.ts";
 import { getVinciAutomationStop, sendVinciControl } from "./lib/control.ts";
-import { clearVinciHardStop, recordVinciHardStop, refuseFinalization, vinciTaskIdOf } from "./lib/hard-stop.ts";
+import { clearVinciHardStop, getVinciHardStop, recordVinciHardStop, refuseFinalization, vinciTaskIdOf } from "./lib/hard-stop.ts";
 import { isVinciFinalizationCommand, isVinciUnattended } from "./lib/unattended.ts";
 import { getVinciUiState, setVinciPlan } from "./lib/ui-state.ts";
 import { installVinciUsageAccumulator } from "./lib/usage-accumulator.ts";
-import { getVinciTaskOutcome } from "./lib/task-outcome.ts";
+import { currentRemoteVerdict, getVinciTaskOutcome, remoteVerdictTaskState } from "./lib/task-outcome.ts";
 import {
+  getVinciLockedPassCommand,
   getVinciVerificationState,
   hasIncompleteVinciBehavioralAttempt,
 } from "./lib/verification-state.ts";
@@ -76,7 +77,27 @@ class HiddenToolUi implements Component {
   invalidate(): void {}
 }
 
-function planWidget(steps: readonly Step[]): (_tui: unknown, theme: Theme) => Component {
+function isPlanPartiallyVerified(taskId?: string): boolean {
+  const state = getVinciVerificationState();
+  const outcome = getVinciTaskOutcome();
+  const hardStopped = Boolean(outcome?.hardStop || (taskId && getVinciHardStop(taskId)));
+  const hasRequiredOperations = Boolean(outcome?.requiredOperations?.length);
+  if (
+    !hardStopped &&
+    !hasRequiredOperations &&
+    remoteVerdictTaskState(currentRemoteVerdict(state)) === "DONE"
+  ) {
+    return false;
+  }
+  if (outcome) {
+    return outcome.state !== "DONE" && Boolean(outcome.requiredCheck?.passed);
+  }
+  if (state.variant !== "normal" || !state.requiredCommand) return false;
+  if (state.status !== "failed" && state.status !== "stale") return false;
+  return Boolean(getVinciLockedPassCommand(state));
+}
+
+function planWidget(steps: readonly Step[], taskId?: string): (_tui: unknown, theme: Theme) => Component {
   return (_tui, theme) => ({
     render(width: number): string[] {
       const explicitDone = steps.filter((step) => step.status === "done").length;
@@ -84,7 +105,7 @@ function planWidget(steps: readonly Step[]): (_tui: unknown, theme: Theme) => Co
       // effective count below.
       if (explicitDone === steps.length) {
         // Display only: a focused pass beside a failed or unrun required check is not "complete".
-        const partiallyVerified = Boolean(getVinciTaskOutcome()?.requiredCheck?.passed);
+        const partiallyVerified = isPlanPartiallyVerified(taskId);
         return [
           truncateToWidth(
             (partiallyVerified
@@ -131,7 +152,7 @@ function updatePlanUi(ctx: ExtensionContext, steps: readonly Step[]): void {
     ctx.ui.setWidget("vinci-plan", undefined);
     return;
   }
-  ctx.ui.setWidget("vinci-plan", planWidget(steps), { placement: "aboveEditor" });
+  ctx.ui.setWidget("vinci-plan", planWidget(steps, vinciTaskIdOf(ctx)), { placement: "aboveEditor" });
 }
 
 function renderPlan(steps: Step[]): string {

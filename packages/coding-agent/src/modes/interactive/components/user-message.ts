@@ -1,5 +1,6 @@
 import { Box, Container, Markdown, type MarkdownTheme } from "@earendil-works/pi-tui";
-import { getMarkdownTheme, theme } from "../theme/theme.ts";
+import { vinciPlainPresentation } from "../../../../../../vinci/extensions/lib/cli-presentation.ts";
+import { getMarkdownTheme, isNoColorTheme, theme } from "../theme/theme.ts";
 
 const OSC133_ZONE_START = "\x1b]133;A\x07";
 const OSC133_ZONE_END = "\x1b]133;B\x07";
@@ -47,6 +48,10 @@ export class UserMessageComponent extends Container {
 	override render(width: number): string[] {
 		const lines = super.render(width);
 		if (lines.length === 0) {
+			return lines;
+		}
+		// [vinci] Omit OSC 133 zone marks in plain/screen-reader presentation (#194).
+		if (isNoColorTheme() || (process.env.VINCI_CODE === "1" && vinciPlainPresentation())) {
 			return lines;
 		}
 

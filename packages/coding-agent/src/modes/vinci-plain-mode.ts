@@ -19,6 +19,8 @@ import type { AgentSession } from "../core/agent-session.ts";
 import type { AgentSessionRuntime } from "../core/agent-session-runtime.ts";
 import { noOpUIContext } from "../core/extensions/runner.ts";
 import { FooterDataProvider } from "../core/footer-data-provider.ts";
+import { VinciPlainStreamHold } from "../core/vinci-stream-mask.ts";
+import { vinciStripControlText } from "../utils/ansi.ts";
 import { openBrowser } from "../utils/open-browser.ts";
 import { isSupportedSignInUrl } from "./interactive/components/login-dialog.ts";
 import {
@@ -33,6 +35,55 @@ type PlainModeOptions = {
 	initialImages?: ImageContent[];
 	messages: string[];
 };
+
+const PLAIN_BUILTIN_COMMANDS: ReadonlyArray<{ name: string; description: string }> = [
+	{ name: "login", description: "Sign in or connect a provider" },
+	{ name: "logout", description: "Sign out of a provider" },
+	{ name: "model", description: "Switch active model" },
+	{ name: "other", description: "Toggle other providers" },
+	{ name: "new", description: "Start a new session" },
+	{ name: "reload", description: "Reload extensions and settings" },
+	{ name: "compact", description: "Compact session context" },
+	{ name: "commands", description: "List available slash commands" },
+	{ name: "help", description: "List available slash commands" },
+	{ name: "quit", description: "Exit Vinci" },
+];
+
+function sanitizeCommandField(text: string): string {
+	return vinciStripControlText(text)
+		.replace(/[\r\n\t]/g, " ")
+		.trim();
+}
+
+export function formatPlainSlashCommands(session: AgentSession): string[] {
+	const commands = new Map<string, string>();
+	const add = (rawName: string, rawDescription?: string) => {
+		const name = sanitizeCommandField(rawName).replace(/^\/+/, "");
+		if (!name) return;
+		const description = rawDescription ? sanitizeCommandField(rawDescription) : "";
+		const existing = commands.get(name);
+		if (existing === undefined || (!existing && description)) {
+			commands.set(name, description);
+		}
+	};
+
+	for (const entry of PLAIN_BUILTIN_COMMANDS) {
+		add(entry.name, entry.description);
+	}
+	for (const command of session.extensionRunner?.getRegisteredCommands() ?? []) {
+		add(command.invocationName, command.description);
+	}
+	for (const template of session.promptTemplates ?? []) {
+		add(template.name, template.description);
+	}
+	for (const skill of session.resourceLoader?.getSkills?.().skills ?? []) {
+		add(`skill:${skill.name}`, skill.description);
+	}
+
+	return [...commands.entries()]
+		.sort(([a], [b]) => a.localeCompare(b))
+		.map(([name, description]) => `  /${name}${description ? ` - ${description}` : ""}`);
+}
 
 async function chooseProvider(
 	session: AgentSession,
@@ -94,7 +145,7 @@ async function signIn(
 				onAuth: ({ url, instructions }) => {
 					showUrl(url);
 					openBrowser(url);
-					if (instructions) lines.write(instructions);
+					if (instructions) lines.write(vinciStripControlText(instructions));
 					if (usesCallback) {
 						manualCode = ask("Paste redirect URL, or finish sign-in in your browser:");
 						void manualCode.catch(() => {});
@@ -102,17 +153,17 @@ async function signIn(
 				},
 				onDeviceCode: ({ verificationUri, userCode }) => {
 					showUrl(verificationUri);
-					lines.write(`Enter code: ${userCode}`);
+					lines.write(`Enter code: ${vinciStripControlText(userCode)}`);
 				},
-				onProgress: (message) => lines.write(message),
+				onProgress: (message) => lines.write(vinciStripControlText(message)),
 				onPrompt: async ({ message }) => {
-					const answer = await lines.ask(`${message} `, { signal, secret: true });
+					const answer = await lines.ask(`${vinciStripControlText(message)} `, { signal, secret: true });
 					if (answer === undefined) throw new Error("Login cancelled");
 					return answer;
 				},
 				onSelect: async ({ message, options }) => {
-					lines.write(message);
-					return (await lines.select(options, (option) => option.label, signal))?.id;
+					lines.write(vinciStripControlText(message));
+					return (await lines.select(options, (option) => vinciStripControlText(option.label), signal))?.id;
 				},
 				onManualCodeInput: () => manualCode ?? ask("Paste redirect URL:"),
 			});
@@ -133,7 +184,7 @@ async function signIn(
 		);
 	} catch (error) {
 		const reason = signal.aborted ? "Sign-in cancelled" : error instanceof Error ? error.message : String(error);
-		lines.write(`${reason}. Run /login to start again.`);
+		lines.write(`${vinciStripControlText(reason)}. Run /login to start again.`);
 	} finally {
 		controller.abort();
 		restoreInterrupt();
@@ -164,26 +215,45 @@ export async function runVinciPlainMode(runtime: AgentSessionRuntime, options: P
 			setVinciPromptState(undefined);
 		}
 	};
+	const streamHold = new VinciPlainStreamHold();
+	const writeStreamedChunk = (chunk: string) => {
+		if (!chunk) return;
+		lines.write(chunk.endsWith("\n") ? chunk.slice(0, -1) : chunk);
+	};
 	const bind = async () => {
 		const session = runtime.session;
 		unsubscribeSession?.();
+		streamHold.reset();
 		await session.bindExtensions({
 			mode: "tui",
 			uiContext: {
 				...noOpUIContext,
 				select: (title, entries, opts) =>
 					withPrompt(opts?.vinciReviewContext ? "approval" : "input", () => {
-						lines.write(title);
-						return lines.select(entries, (entry) => entry, opts?.signal);
+						lines.write(vinciStripControlText(title));
+						return lines.select(entries, (entry) => vinciStripControlText(entry), opts?.signal);
 					}),
 				confirm: (title, message, opts) =>
 					withPrompt("approval", async () =>
-						/^(?:y|yes)$/i.test((await lines.ask(`${title}\n${message} [y/N] `, opts))?.trim() ?? ""),
+						/^(?:y|yes)$/i.test(
+							(
+								await lines.ask(
+									`${vinciStripControlText(title)}\n${vinciStripControlText(message)} [y/N] `,
+									opts,
+								)
+							)?.trim() ?? "",
+						),
 					),
-				input: (title, _placeholder, opts) => withPrompt("input", () => lines.ask(`${title} `, opts)),
-				editor: (title, prefill) => withPrompt("input", async () => (await lines.ask(`${title} `)) || prefill),
-				notify: (message) => lines.write(message),
+				input: (title, _placeholder, opts) =>
+					withPrompt("input", () => lines.ask(`${vinciStripControlText(title)} `, opts)),
+				editor: (title, prefill) =>
+					withPrompt("input", async () => (await lines.ask(`${vinciStripControlText(title)} `)) || prefill),
+				notify: (message) => lines.write(vinciStripControlText(message)),
 				setStatus: () => {},
+				custom: async () => {
+					lines.write("This panel is not available in plain output.");
+					return undefined as never;
+				},
 			},
 			commandContextActions: {
 				waitForIdle: () => session.agent.waitForIdle(),
@@ -194,18 +264,39 @@ export async function runVinciPlainMode(runtime: AgentSessionRuntime, options: P
 				reload: () => session.reload(),
 			},
 			shutdownHandler: () => lines.close(),
-			onError: (error) => lines.write(`Error - ${error.error}`),
+			onError: (error) => lines.write(`Error - ${vinciStripControlText(error.error)}`),
 		});
 		unsubscribeSession = session.subscribe((event) => {
-			if (
-				event.type === "message_end" &&
-				event.message.role === "assistant" &&
-				event.message.stopReason !== "error"
-			) {
+			if (event.type === "message_start" && event.message.role === "assistant") {
+				streamHold.reset();
+				showState();
+				return;
+			}
+			if (event.type === "message_update" && event.message.role === "assistant") {
+				showState();
 				const answer = event.message.content
 					.flatMap((part) => (part.type === "text" ? [part.text] : []))
 					.join("\n");
-				if (answer) lines.write(answer);
+				if (answer) writeStreamedChunk(streamHold.push(answer));
+				return;
+			}
+			if (event.type === "message_end" && event.message.role === "assistant") {
+				if (event.message.stopReason !== "error") {
+					const answer = event.message.content
+						.flatMap((part) => (part.type === "text" ? [part.text] : []))
+						.join("\n");
+					if (answer) {
+						writeStreamedChunk(
+							streamHold.finish(answer, {
+								cut: event.message.stopReason === "aborted" || event.message.stopReason === "length",
+							}),
+						);
+					} else {
+						streamHold.reset();
+					}
+				} else {
+					streamHold.reset();
+				}
 			}
 			showState();
 		});
@@ -242,7 +333,7 @@ export async function runVinciPlainMode(runtime: AgentSessionRuntime, options: P
 		try {
 			await runtime.session.prompt(text, { images });
 		} catch (error) {
-			lines.write(`Error - ${error instanceof Error ? error.message : error}`);
+			lines.write(`Error - ${vinciStripControlText(error instanceof Error ? error.message : String(error))}`);
 		}
 		showState();
 	};
@@ -329,8 +420,8 @@ export async function runVinciPlainMode(runtime: AgentSessionRuntime, options: P
 				writeHeader();
 			} else if (input === "/compact") {
 				await current.compact();
-			} else if (input === "/help") {
-				lines.write("/login, /logout, /model, /other, /new, /reload, /compact, /undo, /quit");
+			} else if (input === "/commands" || input === "/help") {
+				lines.write(["Available slash commands:", ...formatPlainSlashCommands(current)].join("\n"));
 			} else await prompt(input);
 		}
 	} finally {

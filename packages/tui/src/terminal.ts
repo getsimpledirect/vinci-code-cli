@@ -46,12 +46,17 @@ export function normalizeAppleTerminalInput(data: string, isAppleTerminal: boole
 	return data;
 }
 
+export interface TerminalStartOptions {
+	/** [vinci] Plain/append-only mode: omit VT/OSC/private-mode escape sequences. */
+	plain?: boolean;
+}
+
 /**
  * Minimal terminal interface for TUI
  */
 export interface Terminal {
 	// Start the terminal with input and resize handlers
-	start(onInput: (data: string) => void, onResize: () => void): void;
+	start(onInput: (data: string) => void, onResize: () => void, options?: TerminalStartOptions): void;
 
 	// Stop the terminal and restore state
 	stop(): void;
@@ -106,6 +111,7 @@ export class ProcessTerminal implements Terminal {
 	private _kittyProtocolActive = false;
 	private _modifyOtherKeysActive = false;
 	private keyboardProtocolPushed = false;
+	private plainMode = false;
 	private keyboardProtocolNegotiationBuffer = "";
 	private keyboardProtocolBufferFlushTimer?: ReturnType<typeof setTimeout>;
 	private stdinBuffer?: StdinBuffer;
@@ -134,9 +140,10 @@ export class ProcessTerminal implements Terminal {
 		return this._modifyOtherKeysActive;
 	}
 
-	start(onInput: (data: string) => void, onResize: () => void): void {
+	start(onInput: (data: string) => void, onResize: () => void, options?: TerminalStartOptions): void {
 		this.inputHandler = onInput;
 		this.resizeHandler = onResize;
+		this.plainMode = options?.plain === true;
 
 		// Save previous state and enable raw mode
 		this.wasRaw = process.stdin.isRaw || false;
@@ -146,9 +153,6 @@ export class ProcessTerminal implements Terminal {
 		process.stdin.setEncoding("utf8");
 		process.stdin.resume();
 
-		// Enable bracketed paste mode - terminal will wrap pastes in \x1b[200~ ... \x1b[201~
-		process.stdout.write("\x1b[?2004h");
-
 		// Set up resize handler immediately
 		process.stdout.on("resize", this.resizeHandler);
 
@@ -157,6 +161,16 @@ export class ProcessTerminal implements Terminal {
 		if (process.platform !== "win32") {
 			process.kill(process.pid, "SIGWINCH");
 		}
+
+		// [vinci] In plain/append-only mode, emit no bracketed-paste or Kitty protocol escape sequences.
+		if (this.plainMode) {
+			this.setupStdinBuffer();
+			process.stdin.on("data", this.stdinDataHandler!);
+			return;
+		}
+
+		// Enable bracketed paste mode - terminal will wrap pastes in \x1b[200~ ... \x1b[201~
+		process.stdout.write("\x1b[?2004h");
 
 		// On Windows, enable ENABLE_VIRTUAL_TERMINAL_INPUT so the console sends
 		// VT escape sequences (e.g. \x1b[Z for Shift+Tab) instead of raw console
@@ -321,7 +335,7 @@ export class ProcessTerminal implements Terminal {
 	}
 
 	private enableModifyOtherKeys(): void {
-		if (this._kittyProtocolActive || this._modifyOtherKeysActive) return;
+		if (this._kittyProtocolActive || this._modifyOtherKeysActive || this.plainMode) return;
 		process.stdout.write("\x1b[>4;2m");
 		this._modifyOtherKeysActive = true;
 	}
@@ -407,24 +421,28 @@ export class ProcessTerminal implements Terminal {
 	}
 
 	stop(): void {
-		if (this.clearProgressInterval()) {
+		if (this.clearProgressInterval() && !this.plainMode) {
 			process.stdout.write(TERMINAL_PROGRESS_CLEAR_SEQUENCE);
 		}
 
-		// Disable bracketed paste mode
-		process.stdout.write("\x1b[?2004l");
+		if (!this.plainMode) {
+			// Disable bracketed paste mode
+			process.stdout.write("\x1b[?2004l");
 
-		const shouldDisableKittyProtocol = this.keyboardProtocolPushed || this._kittyProtocolActive;
-		this.clearKeyboardProtocolNegotiationBuffer();
+			const shouldDisableKittyProtocol = this.keyboardProtocolPushed || this._kittyProtocolActive;
+			this.clearKeyboardProtocolNegotiationBuffer();
 
-		// Disable Kitty keyboard protocol if not already done by drainInput()
-		if (shouldDisableKittyProtocol) {
-			process.stdout.write("\x1b[<u");
-			this.keyboardProtocolPushed = false;
-			this._kittyProtocolActive = false;
-			setKittyProtocolActive(false);
+			// Disable Kitty keyboard protocol if not already done by drainInput()
+			if (shouldDisableKittyProtocol) {
+				process.stdout.write("\x1b[<u");
+				this.keyboardProtocolPushed = false;
+				this._kittyProtocolActive = false;
+				setKittyProtocolActive(false);
+			}
+			this.disableModifyOtherKeys();
+		} else {
+			this.clearKeyboardProtocolNegotiationBuffer();
 		}
-		this.disableModifyOtherKeys();
 
 		// Clean up StdinBuffer
 		if (this.stdinBuffer) {
@@ -483,6 +501,7 @@ export class ProcessTerminal implements Terminal {
 	}
 
 	moveBy(lines: number): void {
+		if (this.plainMode) return;
 		if (lines > 0) {
 			// Move down
 			process.stdout.write(`\x1b[${lines}B`);
@@ -494,31 +513,38 @@ export class ProcessTerminal implements Terminal {
 	}
 
 	hideCursor(): void {
+		if (this.plainMode) return;
 		process.stdout.write("\x1b[?25l");
 	}
 
 	showCursor(): void {
+		if (this.plainMode) return;
 		process.stdout.write("\x1b[?25h");
 	}
 
 	clearLine(): void {
+		if (this.plainMode) return;
 		process.stdout.write("\x1b[K");
 	}
 
 	clearFromCursor(): void {
+		if (this.plainMode) return;
 		process.stdout.write("\x1b[J");
 	}
 
 	clearScreen(): void {
+		if (this.plainMode) return;
 		process.stdout.write("\x1b[2J\x1b[H"); // Clear screen and move to home (1,1)
 	}
 
 	setTitle(title: string): void {
+		if (this.plainMode) return;
 		// OSC 0;title BEL - set terminal window title
 		process.stdout.write(`\x1b]0;${title}\x07`);
 	}
 
 	setProgress(active: boolean): void {
+		if (this.plainMode) return;
 		if (active) {
 			// OSC 9;4;3 - indeterminate progress
 			process.stdout.write(TERMINAL_PROGRESS_ACTIVE_SEQUENCE);

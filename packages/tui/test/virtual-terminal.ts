@@ -1,6 +1,6 @@
 import type { Terminal as XtermTerminalType } from "@xterm/headless";
 import xterm from "@xterm/headless";
-import type { Terminal } from "../src/terminal.ts";
+import type { Terminal, TerminalStartOptions } from "../src/terminal.ts";
 
 // Extract Terminal class from the module
 const XtermTerminal = xterm.Terminal;
@@ -14,6 +14,7 @@ export class VirtualTerminal implements Terminal {
 	private resizeHandler?: () => void;
 	private _columns: number;
 	private _rows: number;
+	private plainMode = false;
 
 	constructor(columns = 80, rows = 24) {
 		this._columns = columns;
@@ -29,11 +30,14 @@ export class VirtualTerminal implements Terminal {
 		});
 	}
 
-	start(onInput: (data: string) => void, onResize: () => void): void {
+	start(onInput: (data: string) => void, onResize: () => void, options?: TerminalStartOptions): void {
 		this.inputHandler = onInput;
 		this.resizeHandler = onResize;
-		// Enable bracketed paste mode for consistency with ProcessTerminal
-		this.xterm.write("\x1b[?2004h");
+		this.plainMode = options?.plain === true;
+		if (!this.plainMode) {
+			// Enable bracketed paste mode for consistency with ProcessTerminal
+			this.xterm.write("\x1b[?2004h");
+		}
 	}
 
 	async drainInput(_maxMs?: number, _idleMs?: number): Promise<void> {
@@ -41,8 +45,10 @@ export class VirtualTerminal implements Terminal {
 	}
 
 	stop(): void {
-		// Disable bracketed paste mode
-		this.xterm.write("\x1b[?2004l");
+		if (!this.plainMode) {
+			// Disable bracketed paste mode
+			this.xterm.write("\x1b[?2004l");
+		}
 		this.inputHandler = undefined;
 		this.resizeHandler = undefined;
 	}
@@ -65,6 +71,7 @@ export class VirtualTerminal implements Terminal {
 	}
 
 	moveBy(lines: number): void {
+		if (this.plainMode) return;
 		if (lines > 0) {
 			// Move down
 			this.xterm.write(`\x1b[${lines}B`);
@@ -76,26 +83,32 @@ export class VirtualTerminal implements Terminal {
 	}
 
 	hideCursor(): void {
+		if (this.plainMode) return;
 		this.xterm.write("\x1b[?25l");
 	}
 
 	showCursor(): void {
+		if (this.plainMode) return;
 		this.xterm.write("\x1b[?25h");
 	}
 
 	clearLine(): void {
+		if (this.plainMode) return;
 		this.xterm.write("\x1b[K");
 	}
 
 	clearFromCursor(): void {
+		if (this.plainMode) return;
 		this.xterm.write("\x1b[J");
 	}
 
 	clearScreen(): void {
+		if (this.plainMode) return;
 		this.xterm.write("\x1b[2J\x1b[H"); // Clear screen and move to home (1,1)
 	}
 
 	setTitle(title: string): void {
+		if (this.plainMode) return;
 		// OSC 0;title BEL - set terminal window title
 		this.xterm.write(`\x1b]0;${title}\x07`);
 	}

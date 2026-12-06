@@ -29,6 +29,16 @@ type SettingsScope = "user" | "project";
 type ProjectOverrideState = "inherit" | "load" | "unload";
 export type ScopedResolvedPaths = Record<ConfigWriteScope, ResolvedPaths>;
 
+// [vinci] Append-only item projection for plain/screen-reader `config` selection (#204).
+export interface PlainConfigItem {
+	groupLabel: string;
+	resourceTypeLabel: string;
+	displayName: string;
+	stateLabel: string;
+	editable: boolean;
+	toggle: () => { enabled: boolean; stateLabel: string } | undefined;
+}
+
 const RESOURCE_TYPES = ["extensions", "skills", "prompts", "themes"] as const satisfies readonly ResourceType[];
 
 const RESOURCE_TYPE_LABELS: Record<ResourceType, string> = {
@@ -861,6 +871,45 @@ class ResourceList implements Component, Focusable {
 		const baseDir = item.metadata.baseDir ?? dirname(item.path);
 		return relative(baseDir, item.path);
 	}
+
+	// [vinci] Plain/screen-reader resource snapshot sharing TUI toggle and state logic (#204).
+	private getPlainStateLabel(item: ResourceItem): string {
+		if (this.writeScope === "project") {
+			const state = this.getProjectOverrideState(item);
+			if (state === "load") return "project load";
+			if (state === "unload") return "project unload";
+			if (this.isInheritedGlobalItem(item)) {
+				return item.enabled ? "enabled (inherited global)" : "disabled (inherited global)";
+			}
+		}
+		return item.enabled ? "enabled" : "disabled";
+	}
+
+	getPlainItems(): PlainConfigItem[] {
+		const out: PlainConfigItem[] = [];
+		for (const group of this.groups) {
+			for (const subgroup of group.subgroups) {
+				for (const item of subgroup.items) {
+					const editable = this.writeScope === "project" || this.getItemScope(item) === "user";
+					out.push({
+						groupLabel: group.label,
+						resourceTypeLabel: subgroup.label,
+						displayName: item.displayName,
+						stateLabel: this.getPlainStateLabel(item),
+						editable,
+						toggle: () => {
+							if (!editable) return undefined;
+							const newEnabled = this.toggleResource(item);
+							if (newEnabled === undefined) return undefined;
+							this.updateItem(item, newEnabled);
+							return { enabled: newEnabled, stateLabel: this.getPlainStateLabel(item) };
+						},
+					});
+				}
+			}
+		}
+		return out;
+	}
 }
 
 export class ConfigSelectorComponent extends Container implements Focusable {
@@ -938,5 +987,19 @@ export class ConfigSelectorComponent extends Container implements Focusable {
 
 	getResourceList(): ResourceList {
 		return this.resourceList;
+	}
+
+	// [vinci] Accessors for plain/screen-reader config selection (#204).
+	getWriteScope(): ConfigWriteScope {
+		return this.writeScope;
+	}
+
+	toggleWriteScope(): ConfigWriteScope {
+		this.switchWriteScope();
+		return this.writeScope;
+	}
+
+	getPlainItems(): PlainConfigItem[] {
+		return this.resourceList.getPlainItems();
 	}
 }

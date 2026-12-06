@@ -486,7 +486,10 @@ interface PatternMaskOptions {
 	render: SecretRenderer;
 }
 
-function patternMaskSecrets(text: string, { assignments = true, schemes = true, render }: PatternMaskOptions): string {
+function patternMaskSecretsBeforeKeys(
+	text: string,
+	{ assignments = true, schemes = true, render }: PatternMaskOptions,
+): string {
 	if (!text) return text;
 	let output = schemes
 		? text.replace(
@@ -511,7 +514,33 @@ function patternMaskSecrets(text: string, { assignments = true, schemes = true, 
 	for (const tokenPattern of TOKEN_PATTERNS) {
 		output = output.replace(tokenPattern, (value) => render(value, "secret"));
 	}
-	return maskPrivateKeys(output, render);
+	return output;
+}
+
+function patternMaskSecrets(text: string, options: PatternMaskOptions): string {
+	return maskPrivateKeys(patternMaskSecretsBeforeKeys(text, options), options.render);
+}
+
+/**
+ * Whether `text` leaves an open `-----BEGIN ... PRIVATE KEY-----` block unclosed after the
+ * non-key passes (e.g., if an assignment swallowed an `END` marker), so an incremental masker
+ * must hold from the `BEGIN` line rather than cutting inside it (#211).
+ */
+export function vinciHasUnclosedPrivateKey(text: string): boolean {
+	if (!text.includes("PRIVATE KEY")) return false;
+	const maskedBeforeKeys = patternMaskSecretsBeforeKeys(text, { render: displayRenderer });
+	if (!maskedBeforeKeys.includes("PRIVATE KEY")) return false;
+	const markerPattern = /-----(BEGIN|END) [A-Z0-9 ]*PRIVATE KEY-----/g;
+	let openBegin = false;
+	for (
+		let match = markerPattern.exec(maskedBeforeKeys);
+		match !== null;
+		match = markerPattern.exec(maskedBeforeKeys)
+	) {
+		if (match[1] === "BEGIN") openBegin = true;
+		else openBegin = false;
+	}
+	return openBegin;
 }
 
 const DECODED_ENV_SECRET =

@@ -117,6 +117,43 @@ export function clearTrust(cwd: string): void {
   }
 }
 
+const buildNetworkFile = () =>
+  process.env.VINCI_BUILD_NETWORK_FILE ?? join(dirname(trustFile()), "vinci-build-network.json");
+type BuildNetworkStore = Record<string, boolean>;
+function loadBuildNetworkTrust(): BuildNetworkStore {
+  try {
+    const d = JSON.parse(readFileSync(buildNetworkFile(), "utf8"));
+    return d && typeof d === "object" && !Array.isArray(d) ? (d as BuildNetworkStore) : {};
+  } catch {
+    return {};
+  }
+}
+export function isBuildNetworkTrusted(cwd: string): boolean {
+  const all = loadBuildNetworkTrust();
+  return Object.hasOwn(all, cwd) && all[cwd] === true;
+}
+export function addBuildNetworkTrust(cwd: string): boolean {
+  try {
+    const all = loadBuildNetworkTrust();
+    all[cwd] = true;
+    mkdirSync(dirname(buildNetworkFile()), { recursive: true });
+    writeFileSync(buildNetworkFile(), JSON.stringify(all, null, 2));
+    return true;
+  } catch {
+    return false;
+  }
+}
+export function clearBuildNetworkTrust(cwd: string): void {
+  try {
+    const all = loadBuildNetworkTrust();
+    delete all[cwd];
+    mkdirSync(dirname(buildNetworkFile()), { recursive: true });
+    writeFileSync(buildNetworkFile(), JSON.stringify(all, null, 2));
+  } catch {
+    /* best-effort */
+  }
+}
+
 // 3-way risky-command prompt with a project-remember option. Returns true to allow, false to block.
 // If the exact command was already trusted or approved in this invocation, allows silently (no prompt).
 async function confirmRisky(ctx: ExtensionContext, title: string, detail: string, cmd: string, pendingGrants: string[]): Promise<boolean> {
@@ -145,34 +182,14 @@ function isRecursiveForceRm(cmd: string): boolean {
   return recursiveForceRmTargets(cmd).length > 0;
 }
 
-/** Index of the first character at or after `index` that is not part of a line continuation. */
-function afterContinuations(command: string, index: number): number {
-  while (command[index] === "\\") {
-    if (command[index + 1] === "\n") index += 2;
-    else break;
-  }
-  return index;
-}
-
-/** Split a shell line at executable control operators, without splitting quoted data.
- *  `keepWriteRedirects` (write detection only) keeps the `|` of `>|`, the `&` of `&>`/`&>>` and the
- *  `&` of a descriptor duplication (`>&2`, `2>&1`) inside the segment: they are redirection
- *  operators, not a pipe or a background `&`, and splitting them cut `echo x >| out.txt` into
- *  `echo x >` and `out.txt`, hiding the write. Only an unquoted, unescaped `>` counts, so `\>|` is
- *  still a literal `>` followed by a real pipe. */
-function shellSegments(command: string, keepWriteRedirects = false): string[] {
+/** Split a shell line at executable control operators, without splitting quoted data. */
+function shellSegments(command: string): string[] {
   const segments: string[] = [];
   let current = "";
   let quote: "'" | '"' | "`" | null = null;
-  let afterRedirect = false; // the previous character was an unquoted, unescaped `>` (or `<`, for `&` only)
-  let afterInputRedirect = false;
 
   for (let i = 0; i < command.length; i++) {
     const ch = command[i];
-    const redirectBefore: boolean = afterRedirect;
-    const inputRedirectBefore: boolean = afterInputRedirect;
-    afterRedirect = false;
-    afterInputRedirect = false;
     if (quote) {
       current += ch;
       if (quote !== "'" && ch === "\\" && i + 1 < command.length) {
@@ -187,23 +204,8 @@ function shellSegments(command: string, keepWriteRedirects = false): string[] {
       current += ch;
       continue;
     }
-    // Comments are not skipped: this split is not a full shell parser, and a `#` that only looks
-    // like a comment (inside `${v:-; #}`, after `\ `) could hide a real write. A write operator in
-    // comment text is therefore classified as a write, as the existing `>` check already does.
     if (ch === "\\" && i + 1 < command.length) {
-      // Write detection joins a line continuation (`\<newline>`, not `\<CR><LF>`) as bash does; a `\\`
-      // pair is consumed here first, so an escaped backslash before a newline still ends the line.
-      if (keepWriteRedirects && command[i + 1] === "\n") {
-        i += 1;
-        afterRedirect = redirectBefore;
-        afterInputRedirect = inputRedirectBefore;
-        continue;
-      }
       current += ch + command[++i];
-      continue;
-    }
-    if (keepWriteRedirects && ((ch === "|" && redirectBefore) || (ch === "&" && (redirectBefore || inputRedirectBefore || command[afterContinuations(command, i + 1)] === ">")))) {
-      current += ch;
       continue;
     }
     if (ch === ";" || ch === "\n" || ch === "|" || ch === "&") {
@@ -213,8 +215,6 @@ function shellSegments(command: string, keepWriteRedirects = false): string[] {
       continue;
     }
     current += ch;
-    afterRedirect = ch === ">";
-    afterInputRedirect = ch === "<"; // `<&0` duplicates a descriptor; its `&` is not a separator
   }
   if (current.trim()) segments.push(current.trim());
   return segments;
@@ -259,33 +259,43 @@ function shellWords(segment: string): string[] {
   return words;
 }
 
+function extractRmTargetsFromWords(rawWords: string[], invocations: string[][]): void {
+  const words = unwrapExecutableWords(rawWords);
+  if (words === null) return;
+  if ((words[0]?.split("/").pop() ?? "").toLowerCase() !== "rm") return;
+
+  let recursive = false;
+  let force = false;
+  let parseOptions = true;
+  const targets: string[] = [];
+  for (const word of words.slice(1)) {
+    if (parseOptions && word === "--") {
+      parseOptions = false;
+    } else if (parseOptions && word.startsWith("--")) {
+      recursive ||= word === "--recursive";
+      force ||= word === "--force";
+    } else if (parseOptions && /^-[^-]/.test(word)) {
+      recursive ||= /r/i.test(word.slice(1));
+      force ||= /f/i.test(word.slice(1));
+    } else {
+      targets.push(word);
+    }
+  }
+  if (recursive && force) invocations.push(targets);
+}
+
 /** Non-flag operands for each rm invocation carrying both recursive and force flags. */
 function recursiveForceRmTargets(command: string): string[][] {
   const invocations: string[][] = [];
-  for (const segment of shellSegments(command)) {
-    const words = unwrapExecutableWords(shellWords(commandBody(segment)));
-    if (words === null) continue;
-    if ((words[0]?.split("/").pop() ?? "").toLowerCase() !== "rm") continue;
-
-    let recursive = false;
-    let force = false;
-    let parseOptions = true;
-    const targets: string[] = [];
-    for (const word of words.slice(1)) {
-      if (parseOptions && word === "--") {
-        parseOptions = false;
-      } else if (parseOptions && word.startsWith("--")) {
-        recursive ||= word === "--recursive";
-        force ||= word === "--force";
-      } else if (parseOptions && /^-[^-]/.test(word)) {
-        recursive ||= /r/i.test(word.slice(1));
-        force ||= /f/i.test(word.slice(1));
-      } else {
-        targets.push(word);
+  visitShellCommands(
+    command,
+    (part) => extractRmTargetsFromWords(part.words, invocations),
+    (fallback) => {
+      for (const segment of shellSegments(fallback)) {
+        extractRmTargetsFromWords(shellWords(commandBody(segment)), invocations);
       }
-    }
-    if (recursive && force) invocations.push(targets);
-  }
+    },
+  );
   return invocations;
 }
 
@@ -357,9 +367,24 @@ function deliveredCommandDestructive(input: string[], depth = 0): boolean {
   if (/^(?:sh|bash|zsh|dash)$/.test(commandWord)) {
     const flag = words.findIndex((word, index) => index > 0 && /^-[^-]*c/.test(word));
     if (flag !== -1 && words[flag + 1] !== undefined) {
-      return shellSegments(words[flag + 1]).some((segment) =>
-        deliveredCommandDestructive(shellWords(commandBody(segment)), depth + 1),
+      let destructive = false;
+      visitShellCommands(
+        words[flag + 1],
+        (part) => {
+          if (!destructive && deliveredCommandDestructive(part.words, depth + 1)) destructive = true;
+        },
+        (fallback) => {
+          if (
+            shellSegments(fallback).some((segment) =>
+              deliveredCommandDestructive(shellWords(commandBody(segment)), depth + 1),
+            )
+          ) {
+            destructive = true;
+          }
+        },
+        depth + 1,
       );
+      return destructive;
     }
   }
   if (commandWord === "find") {
@@ -459,10 +484,8 @@ function xargsTrailingCommand(words: string[]): string[] | null {
   return trailing.length > 0 ? trailing : null;
 }
 
-/** A destructive delete delivered through another tool's argv, with a description for the confirm
- *  dialog — or null when the segment is not one. Exported for the integration tests. */
-export function segmentDestructiveDelivery(segment: string): string | null {
-  const words = unwrapExecutableWords(shellWords(commandBody(segment)));
+function wordsDestructiveDelivery(rawWords: string[]): string | null {
+  const words = unwrapExecutableWords(rawWords);
   if (words === null) return "opaque executable delivery (requires review)";
   const word = (words[0]?.split("/").pop() ?? "").toLowerCase();
   if (word === "find") {
@@ -484,13 +507,40 @@ export function segmentDestructiveDelivery(segment: string): string | null {
   return null;
 }
 
-/** The destructive-delivery description for the first matching segment of a command, or null. */
+/** A destructive delete delivered through another tool's argv, with a description for the confirm
+ *  dialog — or null when the segment is not one. Exported for the integration tests. */
+export function segmentDestructiveDelivery(segment: string): string | null {
+  return destructiveDeliveryWhy(segment);
+}
+
+/** The destructive-delivery description for the first matching command, or null. */
 export function destructiveDeliveryWhy(command: string): string | null {
-  for (const segment of shellSegments(command)) {
-    const why = segmentDestructiveDelivery(segment);
-    if (why !== null) return why;
-  }
-  return null;
+  let found: string | null = null;
+  visitShellCommands(
+    command,
+    (part) => {
+      if (found === null) found = wordsDestructiveDelivery(part.words);
+    },
+    (fallback) => {
+      if (found !== null) return;
+      for (const segment of shellSegments(fallback)) {
+        const why = wordsDestructiveDelivery(shellWords(commandBody(segment)));
+        if (why !== null) {
+          found = why;
+          break;
+        }
+      }
+    },
+  );
+  return found;
+}
+
+function extractFindRootTargetsFromWords(rawWords: string[], invocations: string[][]): void {
+  const words = unwrapExecutableWords(rawWords);
+  const parsed = words === null ? null : parseFindDestructive(words);
+  if (!parsed) return;
+  if (!parsed.delete && !parsed.execPayloads.some((payload) => deliveredCommandDestructive(payload))) return;
+  invocations.push(parsed.roots);
 }
 
 /** Search roots of every find invocation whose own action destroys what it walks (-delete or a
@@ -498,35 +548,43 @@ export function destructiveDeliveryWhy(command: string): string | null {
  *  ROOT_TARGET hard block as `rm -rf /` and `rm -rf ~`. */
 export function destructiveFindRootTargets(command: string): string[][] {
   const invocations: string[][] = [];
-  for (const segment of shellSegments(command)) {
-    const words = unwrapExecutableWords(shellWords(commandBody(segment)));
-    const parsed = words === null ? null : parseFindDestructive(words);
-    if (!parsed) continue;
-    if (!parsed.delete && !parsed.execPayloads.some((payload) => deliveredCommandDestructive(payload))) continue;
-    invocations.push(parsed.roots);
-  }
+  visitShellCommands(
+    command,
+    (part) => extractFindRootTargetsFromWords(part.words, invocations),
+    (fallback) => {
+      for (const segment of shellSegments(fallback)) {
+        extractFindRootTargetsFromWords(shellWords(commandBody(segment)), invocations);
+      }
+    },
+  );
   return invocations;
 }
 
 const COMMAND_PREFIX = /^(?:(?:[A-Za-z_][A-Za-z0-9_]*=(?:[^\s]+|"[^"]*"|'[^']*'))\s+)*(?:sudo\s+)?(?:command\s+)?/i;
-const FILE_REDIRECT = /(?<![0-9&>])>>?(?!\s*(?:\/dev\/null\b|&))\s*\S/;
-// The clobber form `>|` (also `2>|`) and stdout+stderr `&>`/`&>>`, matched as whole operators so
-// `>| /dev/null` and `&>> /dev/null` stay allowed like `> /dev/null`; `&>&2` duplicates, not writes.
-// It runs on text whose escaped characters are masked (see clobberOrBothRedirectWrite), so `\&>` is
-// a literal `&` and `\\&>` a real `&>`, without a lookbehind.
-const CLOBBER_OR_BOTH_REDIRECT = /(?:>\||&>>?(?![>|]))(?!\s*(?:\/dev\/null\b|&))\s*\S/;
 
 function commandBody(segment: string): string {
   return segment.replace(COMMAND_PREFIX, "").trim();
 }
-
-/** Words that run the rest of the segment as the command while the OUTER shell still performs its
- * redirects, so `exec echo x > f` writes f exactly like `echo x > f`. Each may carry dash options
- * and (env) assignments before the command word. */
-const WRITER_WRAPPER = /^(?:builtin|exec|eval|command|sudo|env|nohup|time|xargs)(?=\s)/i;
-const WRAPPER_ARGUMENT = /^\s+(?:-\S*|[A-Za-z_][A-Za-z0-9_]*=(?:[^\s"']+|"[^"]*"|'[^']*'))(?=\s)/;
 const NESTED_SHELL = /^(?:[^\s]*\/)?(?:sh|bash|zsh|dash|ksh|fish)$/i;
-const MAX_WRITER_DEPTH = 4;
+const FISH_SHELL = /^(?:[^\s]*\/)?fish$/i;
+const FISH_LONG_OPTIONS = [
+  "--help",
+  "--version",
+  "--interactive",
+  "--no-config",
+  "--login",
+  "--no-execute",
+  "--private",
+  "--command",
+  "--init-command",
+  "--debug",
+  "--debug-output",
+  "--debug-stack-frames",
+  "--features",
+  "--profile",
+  "--profile-startup",
+] as const;
+const FISH_LONG_VALUED = new Set(["--debug", "--debug-output", "--debug-stack-frames", "--features", "--profile", "--profile-startup"]);
 /** Wrapper options that take the NEXT word as their value. */
 const WRAPPER_VALUED: Record<string, RegExp> = {
   exec: /^-a$/,
@@ -535,48 +593,73 @@ const WRAPPER_VALUED: Record<string, RegExp> = {
   xargs: /^(?:-[IndLPsEa]|--(?:max-args|max-lines|max-procs|max-chars|delimiter|arg-file))$/,
 };
 const wrapperTakesValue = (wrapper: string, option: string) => WRAPPER_VALUED[wrapper.toLowerCase()]?.test(option) ?? false;
-const LEADING_ASSIGNMENTS = /^(?:(?:[A-Za-z_][A-Za-z0-9_]*=(?:[^\s]+|"[^"]*"|'[^']*'))\s+)*/;
 
-/** The segment body with leading wrapper words (and their options) peeled, raw text kept so the
- * redirect checks still see the redirect. Only for the shell-write routing checks. `command -v`/`-V`
- * only looks a name up, so it runs no writer: its body is "". With `peelXargs` false an `xargs`
- * stays in place: in-place `xargs sed -i` keeps its existing classification. */
-function writerBody(segment: string, peelXargs = true): string {
-  let body = segment.trim().replace(LEADING_ASSIGNMENTS, "");
-  for (let depth = 0; depth < 8; depth++) {
-    const wrapper = WRITER_WRAPPER.exec(body);
-    if (!wrapper || (!peelXargs && /^xargs$/i.test(wrapper[0]))) break;
-    let rest = body.slice(wrapper[0].length);
-    for (let argument = WRAPPER_ARGUMENT.exec(rest); argument; argument = WRAPPER_ARGUMENT.exec(rest)) {
-      const option = argument[0].trim();
-      if (/^command$/i.test(wrapper[0]) && /^-p*[vV][pvV]*$/.test(option)) return "";
-      rest = rest.slice(argument[0].length);
-      if (wrapperTakesValue(wrapper[0], option)) rest = rest.replace(/^\s+\S+(?=\s)/, "");
-    }
-    body = rest.trim().replace(LEADING_ASSIGNMENTS, "");
-  }
-  return body;
+/** Resolve GNU `getopt_long` exact or unambiguous prefix option names for `fish`. */
+function resolveFishLongOption(name: string): string | undefined {
+  if ((FISH_LONG_OPTIONS as readonly string[]).includes(name)) return name;
+  if (name.length < 3) return undefined;
+  const matches = FISH_LONG_OPTIONS.filter((option) => option.startsWith(name));
+  return matches.length === 1 ? matches[0] : undefined;
 }
 
-/** The text a segment hands to another shell parser: `sh -c '<text>'` (also -lc, -ec, …) or the
- * arguments of `eval`, after wrapper peeling. undefined when the segment runs no such text. */
-function nestedShellText(segment: string): string | undefined {
-  const words = shellWords(segment);
+/** Extract each independent command string passed to `fish` via `-c`/`--command` or `-C`/`--init-command`. */
+function extractFishShellTexts(words: readonly string[], start: number): string[] {
+  let noexec = false;
+  const commands: string[] = [];
+  for (let index = start + 1; index < words.length; index++) {
+    const word = words[index];
+    if (word === "-" || word === "--" || !word.startsWith("-")) break;
+    if (word.startsWith("--")) {
+      const eq = word.indexOf("=");
+      const resolved = resolveFishLongOption(eq === -1 ? word : word.slice(0, eq));
+      const attached = eq === -1 ? undefined : word.slice(eq + 1);
+      if (resolved === "--version" || resolved === "--help") return [];
+      if (resolved === "--command" || resolved === "--init-command") {
+        if (attached !== undefined) commands.push(attached);
+        else if (index + 1 < words.length) commands.push(words[++index]);
+      } else if (resolved === "--no-execute") {
+        noexec = true;
+      } else if (resolved !== undefined && FISH_LONG_VALUED.has(resolved) && attached === undefined) {
+        index++;
+      }
+      continue;
+    }
+    for (let j = 1; j < word.length; j++) {
+      const ch = word[j];
+      if (ch === "v" || ch === "h") return [];
+      if (ch === "c" || ch === "C") {
+        if (j + 1 < word.length) commands.push(word.slice(j + 1));
+        else if (index + 1 < words.length) commands.push(words[++index]);
+        break;
+      }
+      if (ch === "d" || ch === "o" || ch === "f" || ch === "p") {
+        if (j === word.length - 1) index++;
+        break;
+      }
+      if (ch === "n") noexec = true;
+    }
+  }
+  return !noexec ? commands : [];
+}
+
+/** Shared wrapper peeling and nested-shell option scan on already split/tokenized words. */
+function extractNestedShellTexts(words: readonly string[]): string[] {
   let start = 0;
   for (let depth = 0; depth < 8; depth++) {
     while (start < words.length && /^[A-Za-z_]\w*=/.test(words[start])) start++;
     const executable = words[start] ?? "";
-    if (/^eval$/i.test(executable)) return words.slice(words[start + 1] === "--" ? start + 2 : start + 1).join(" ");
+    if (/^eval$/i.test(executable)) return [words.slice(words[start + 1] === "--" ? start + 2 : start + 1).join(" ")];
     if (!/^(?:builtin|exec|command|sudo|env|nohup|time|xargs)$/i.test(executable)) break;
     let index = start + 1;
     while (index < words.length && (words[index].startsWith("-") || /^[A-Za-z_]\w*=/.test(words[index]))) {
-      if (/^command$/i.test(executable) && /^-p*[vV][pvV]*$/.test(words[index])) return undefined;
+      if (/^command$/i.test(executable) && /^-p*[vV][pvV]*$/.test(words[index])) return [];
       if (wrapperTakesValue(executable, words[index])) index++;
       index++;
     }
     start = index;
   }
-  if (!NESTED_SHELL.test(words[start] ?? "")) return undefined;
+  if (!NESTED_SHELL.test(words[start] ?? "")) return [];
+  if (FISH_SHELL.test(words[start] ?? "")) return extractFishShellTexts(words, start);
   // The command text is the first operand after all options (`bash -c -x 'text'`, `bash -c -- 'text'`).
   // -n and `-o noexec` only check syntax unless a later +n / `+o noexec` turns execution back on.
   // Option names are read the zsh way (case, `_` and each `no` prefix): `+o NO_EXEC`, `-o exec`.
@@ -584,16 +667,17 @@ function nestedShellText(segment: string): string | undefined {
   let command = false;
   for (let index = start + 1; index < words.length; index++) {
     const word = words[index];
-    if (word === "-" || word === "--") return command && !noexec ? words[index + 1] : undefined;
-    if (!/^[-+]/.test(word)) return command && !noexec ? word : undefined;
+    if (word === "-" || word === "--") return command && !noexec && words[index + 1] !== undefined ? [words[index + 1]] : [];
+    if (!/^[-+]/.test(word)) return command && !noexec ? [word] : [];
     if (word.startsWith("--")) {
+      if (word === "--version" || word === "--help") return [];
       // Long options; --rcfile/--init-file take the next word.
       if (word === "--rcfile" || word === "--init-file") index++;
       continue;
     }
     // A short-option cluster (`-lc`, `-oc pipefail`, `+O extglob`): letters checked one by one (linear).
     const letters = word.slice(1);
-    if (!/^[A-Za-z]+$/.test(letters)) return undefined;
+    if (!/^[A-Za-z]+$/.test(letters)) return [];
     const on = word.startsWith("-");
     // o/O letters each take the next word as their value.
     let values = 0;
@@ -618,7 +702,7 @@ function nestedShellText(segment: string): string | undefined {
     }
     index += values;
   }
-  return undefined;
+  return [];
 }
 
 /**
@@ -626,46 +710,15 @@ function nestedShellText(segment: string): string | undefined {
  * previews, overwrite protection, and edit validation. The model is never allowed to use them.
  */
 export function isShellFileWrite(command: string): boolean {
-  return shellFileWriteAt(command, 0);
-}
-
-function shellFileWriteAt(command: string, depth: number): boolean {
-  if (depth > MAX_WRITER_DEPTH) return false;
-  return shellSegments(command).some((segment) => {
-    const nested = nestedShellText(segment);
-    if (nested !== undefined && shellFileWriteAt(nested, depth + 1)) return true;
-    const body = writerBody(segment);
-    if (/^(?:echo|printf)\b/i.test(body) && FILE_REDIRECT.test(body)) return true;
-    if (/^tee\b(?:\s+-[A-Za-z]+)*\s+(?!-)(?!\/dev\/null\b)\S+/i.test(body)) return true;
-    if (/^cat\b[^\n]*<<-?\s*\S+/i.test(body) && FILE_REDIRECT.test(body)) return true;
-    // perl: one quantifier after `-` (a long unquoted `-ii…i0` word made `[A-Za-z]*i[A-Za-z]*\b` backtrack quadratically).
-    // sed in place: -i alone, inside a short-option cluster (-Ei), with a glued backup suffix (-ibak), or the long
-    // option or any GNU prefix of it (--in-place, --in). After `sed\b` the branch has two unbounded repeats
-    // (`[^\n]*`, then `[A-Za-z]*`), so linearity is not proven: adversarial inputs of ~262K characters took at most
-    // 40.6 ms in one local probe.
-    if (/^(?:sed\b[^\n]*\s(?:-[A-Za-z]*i|--i)|perl\b[^\n]*\s-[A-Za-z]*i)/i.test(writerBody(segment, false))) return true;
-    return false;
-  }) || clobberOrBothRedirectWrite(command) || tokenWrite(command);
-}
-
-/** `>|`, `N>|`, `&>` and `&>>` writes, which the split above cuts off from their targets (it reads
- *  their `|` as a pipe and their `&` as a background operator). A second pass that only ADDS these
- *  operators, so every other classification stays exactly as above. Its split also joins line
- *  continuations: `echo x &\<newline>> out.txt` is the same write. */
-function clobberOrBothRedirectWrite(command: string): boolean {
-  return shellSegments(command, true).some((segment) => {
-    const body = writerBody(segment);
-    if (!/^(?:echo|printf|tee)\b/i.test(body) && !/^cat\b[^\n]*<<-?\s*\S+/i.test(body)) return false;
-    // Mask each escaped character (left to right, so `\\` pairs first) in one linear pass.
-    return CLOBBER_OR_BOTH_REDIRECT.test(body.replace(/\\[\s\S]/g, "__"));
-  });
+  return tokenWrite(command);
 }
 
 const TOKEN_MAX_DEPTH = 32;
 const TOKEN_MAX_LENGTH = 262144;
 const TOKEN_JOIN_CONTINUATIONS = true;
 const TOKEN_NEST_START = /^(?:\$\(\(|\$\(|\$\{|`)/;
-const TOKEN_REDIRECT = /^(?:&>>|&>|<<<|<<-|<<|<&|<|>>|>\||>&|>)/;
+const TOKEN_REDIRECT = /^(?:&>>|&>&|&>|<<<|<<-|<<|<&|<|>>|>\||>&|>)/;
+const COMPOUND_INTRODUCERS = new Set(["{", "!", "if", "then", "elif", "else", "do", "while", "until", "coproc"]);
 
 /** Look ahead by at most three logical characters, joining only backslash + LF pairs. */
 function tokenLookahead(command: string, index: number): { text: string; ends: number[] } {
@@ -682,29 +735,227 @@ function tokenLookahead(command: string, index: number): { text: string; ends: n
   return { text, ends };
 }
 
-/** Heredoc bodies are data even when they contain quotes or substitution delimiters. */
-function tokenHeredocEnd(command: string, index: number, heredocs: Array<{ delimiter: string; stripTabs: boolean }>): number {
+/** Decode one POSIX/Bash backtick escape layer before re-tokenizing the inner substitution. */
+function decodeBacktickBody(body: string, inDoubleQuote: boolean): string {
+  let out = "";
+  for (let i = 0; i < body.length; i++) {
+    if (body[i] === "\\" && i + 1 < body.length) {
+      const next = body[i + 1];
+      if (next === "\n") {
+        i++;
+        continue;
+      }
+      if (next === "\\" || next === "$" || next === "`" || (inDoubleQuote && next === '"')) {
+        out += next;
+        i++;
+        continue;
+      }
+    }
+    out += body[i];
+  }
+  return out;
+}
+
+/** Extract `$(...)` and backtick substitutions inside an unquoted heredoc body (`'`/`"` at depth 0 are literal). */
+function extractHeredocSubstitutions(
+  body: string,
+  depth: number,
+): { ok: boolean; bounded: boolean; nested: string[] } {
+  const nested: string[] = [];
+  const frames: Array<{ close: string; contentStart: number; quote: "'" | '"' | null; parens: number; wordStart: boolean }> = [];
+  for (let i = 0; i < body.length;) {
+    const frame = frames[frames.length - 1];
+    const ch = body[i];
+    if (!frame) {
+      if (ch === "\\") {
+        if (i + 1 < body.length && /[\\$`\n]/.test(body[i + 1])) i += 2;
+        else i += 1;
+        continue;
+      }
+      if (ch === "$" || ch === "`") {
+        const ahead = tokenLookahead(body, i);
+        const opening = ahead.text.startsWith("$((") ? "$((" : ahead.text.startsWith("$(") ? "$(" : ahead.text.startsWith("`") ? "`" : undefined;
+        if (opening !== undefined) {
+          if (depth + frames.length + 1 > TOKEN_MAX_DEPTH) return { ok: false, bounded: true, nested };
+          const end = ahead.ends[opening.length - 1];
+          frames.push({ close: opening === "`" ? "`" : opening === "$((" ? "))" : ")", contentStart: end, quote: null, parens: 0, wordStart: true });
+          i = end;
+          continue;
+        }
+      }
+      i++;
+      continue;
+    }
+    if (frame.close === "`") {
+      if (ch === "\\") {
+        if (i + 1 === body.length) return { ok: false, bounded: false, nested };
+        i += /[\\$`\n]/.test(body[i + 1]) ? 2 : 1;
+        continue;
+      }
+      if (ch === "`") {
+        const closed = frames.pop()!;
+        if (!frames.some((outer) => outer.close === ")" || outer.close === "`")) {
+          nested.push(decodeBacktickBody(body.slice(closed.contentStart, i), false));
+        }
+        i++;
+        continue;
+      }
+      i++;
+      continue;
+    }
+    if (frame.quote !== "'" && ch === "\\") {
+      const ahead = tokenLookahead(body, i);
+      if (ahead.ends[0] !== i + 1) {
+        i = ahead.ends[0] === undefined ? body.length : ahead.ends[0] - 1;
+        continue;
+      }
+    }
+    if (ch === "\\" && frame.quote !== "'") {
+      if (i + 1 === body.length) return { ok: false, bounded: false, nested };
+      i += frame.quote === '"' && !/[$`"\\\n]/.test(body[i + 1]) ? 1 : 2;
+      frame.wordStart = false;
+      continue;
+    }
+    if (ch === "#" && frame.quote === null && frame.close === ")" && frame.wordStart) {
+      const nl = body.indexOf("\n", i);
+      i = nl === -1 ? body.length : nl;
+      continue;
+    }
+    if (frame.quote === null && ch === frame.close[0] && frame.parens === 0) {
+      const ahead = tokenLookahead(body, i);
+      if (ahead.text.startsWith(frame.close)) {
+        const end = ahead.ends[frame.close.length - 1];
+        const closed = frames.pop()!;
+        if (closed.close === ")" && !frames.some((outer) => outer.close === ")" || outer.close === "`")) {
+          nested.push(body.slice(closed.contentStart, i));
+        }
+        i = end;
+        continue;
+      }
+    }
+    if (frame.quote !== "'" && (ch === "$" || ch === "`")) {
+      const ahead = tokenLookahead(body, i);
+      const opening = TOKEN_NEST_START.exec(ahead.text)?.[0];
+      if (opening !== undefined) {
+        if (depth + frames.length + 1 > TOKEN_MAX_DEPTH) return { ok: false, bounded: true, nested };
+        frame.wordStart = false;
+        const end = ahead.ends[opening.length - 1];
+        frames.push({
+          close: opening === "${" ? "}" : opening === "$(" ? ")" : opening === "`" ? "`" : "))",
+          contentStart: end,
+          quote: null,
+          parens: 0,
+          wordStart: true,
+        });
+        i = end;
+        continue;
+      }
+    }
+    if (frame.quote === null && ch === "$") {
+      const ahead = tokenLookahead(body, i);
+      if (ahead.text.startsWith("$'")) {
+        let end = ahead.ends[1];
+        while (end < body.length && body[end] !== "'") {
+          end += body[end] === "\\" && end + 1 < body.length ? 2 : 1;
+        }
+        if (end >= body.length) return { ok: false, bounded: false, nested };
+        frame.wordStart = false;
+        i = end + 1;
+        continue;
+      }
+      if (ahead.text.startsWith('$"')) {
+        frame.quote = '"';
+        frame.wordStart = false;
+        i = ahead.ends[1];
+        continue;
+      }
+    }
+    if (frame.quote !== null) {
+      if (ch === frame.quote) frame.quote = null;
+      i++;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      frame.quote = ch;
+      frame.wordStart = false;
+      i++;
+      continue;
+    }
+    if (ch === "(" && frame.close !== "))" && frame.wordStart && tokenLookahead(body, i).text.startsWith("((")) {
+      if (depth + frames.length + 1 > TOKEN_MAX_DEPTH) return { ok: false, bounded: true, nested };
+      const ahead = tokenLookahead(body, i);
+      frames.push({ close: "))", contentStart: ahead.ends[1], quote: null, parens: 0, wordStart: true });
+      i = ahead.ends[1];
+      continue;
+    }
+    if (ch === "(") frame.parens++;
+    else if (ch === ")" && frame.parens > 0) frame.parens--;
+    frame.wordStart = /[ \t\n;&|<>]/.test(ch);
+    i++;
+  }
+  if (frames.length > 0) return { ok: false, bounded: false, nested };
+  return { ok: true, bounded: false, nested };
+}
+
+interface ShellRedirectToken {
+  op: string;
+  target: string;
+  heredocBody?: string;
+}
+
+interface ShellCommandTokens {
+  words: string[];
+  redirects: ShellRedirectToken[];
+  nested: string[];
+  rawText: string;
+  danglingRedirect?: boolean;
+}
+
+/** Heredoc bodies are data unless the delimiter is unquoted (when `$(...)` and backticks expand). */
+function tokenHeredocEnd(
+  command: string,
+  index: number,
+  heredocs: Array<{ delimiter: string; stripTabs: boolean; quoted: boolean; redirect?: ShellRedirectToken; owner?: ShellCommandTokens }>,
+  depth?: number,
+  nestedOut?: string[],
+): { index: number; ok: boolean; bounded: boolean } {
   for (const heredoc of heredocs) {
+    const bodyLines: string[] = [];
+    let closed = false;
     while (index < command.length) {
       const newline = command.indexOf("\n", index);
       const end = newline === -1 ? command.length : newline;
       const line = command.slice(index, end);
       index = newline === -1 ? command.length : newline + 1;
-      if ((heredoc.stripTabs ? line.replace(/^\t+/, "") : line) === heredoc.delimiter) break;
+      const candidate = heredoc.stripTabs ? line.replace(/^\t+/, "") : line;
+      if (candidate === heredoc.delimiter) {
+        closed = true;
+        break;
+      }
+      bodyLines.push(candidate);
+    }
+    if (!closed) return { index, ok: false, bounded: false };
+    const body = bodyLines.join("\n");
+    if (heredoc.redirect) heredoc.redirect.heredocBody = body;
+    const targetNested = heredoc.owner?.nested ?? nestedOut;
+    if (!heredoc.quoted && targetNested !== undefined && depth !== undefined && bodyLines.length > 0) {
+      const res = extractHeredocSubstitutions(body, depth);
+      if (!res.ok) return { index, ok: false, bounded: res.bounded };
+      targetNested.push(...res.nested);
     }
   }
-  return index;
+  return { index, ok: true, bounded: false };
 }
 
-/** A bounded word/operator scan used only to add shell-write refusals. */
+/** A bounded word/operator scan shared by write detection and tokenizer-backed command checks. */
 function shellWriteTokens(command: string, depth: number): {
   ok: boolean;
   bounded: boolean;
-  commands: Array<{ words: string[]; redirects: Array<{ op: string; target: string }>; nested: string[] }>;
+  commands: ShellCommandTokens[];
 } {
-  const commands: Array<{ words: string[]; redirects: Array<{ op: string; target: string }>; nested: string[] }> = [];
+  const commands: ShellCommandTokens[] = [];
   if (command.length > TOKEN_MAX_LENGTH || depth > TOKEN_MAX_DEPTH) return { ok: false, bounded: true, commands };
-  let current: (typeof commands)[number] = { words: [], redirects: [], nested: [] };
+  let current: ShellCommandTokens = { words: [], redirects: [], nested: [], rawText: "" };
   const frames: Array<{
     close: string;
     start: number;
@@ -712,38 +963,93 @@ function shellWriteTokens(command: string, depth: number): {
     quote: "'" | '"' | null;
     parens: number;
     wordStart: boolean;
-    delimiter: { parts: string[]; started: boolean; stripTabs: boolean } | undefined;
-    heredocs: Array<{ delimiter: string; stripTabs: boolean }>;
+    inDoubleQuote?: boolean;
+    delimiter: { parts: string[]; started: boolean; stripTabs: boolean; quoted: boolean } | undefined;
+    heredocs: Array<{ delimiter: string; stripTabs: boolean; quoted: boolean }>;
   }> = [];
-  const heredocs: Array<{ delimiter: string; stripTabs: boolean }> = [];
+  const heredocs: Array<{ delimiter: string; stripTabs: boolean; quoted: boolean; redirect?: ShellRedirectToken; owner?: ShellCommandTokens }> = [];
   let quote: "'" | '"' | null = null;
   let word: string[] = [];
   let started = false;
   let descriptor = true;
+  let wordQuoted = false;
+  let wordParenDepth = 0;
   let redirect: string | undefined;
+  let rawSpans: string[] = [];
+  let spanStart = 0;
+  const flushSpan = (end: number): void => {
+    if (end > spanStart) rawSpans.push(command.slice(spanStart, end));
+  };
   const finishWord = (): void => {
     if (!started) return;
     const value = word.join("");
-    if (redirect !== undefined) {
-      current.redirects.push({ op: redirect, target: value });
-      if (redirect === "<<" || redirect === "<<-") heredocs.push({ delimiter: value, stripTabs: redirect === "<<-" });
-      redirect = undefined;
-    } else current.words.push(value);
+    const quoted = wordQuoted;
     word = [];
     started = false;
     descriptor = true;
+    wordQuoted = false;
+    if (redirect !== undefined) {
+      const entry: ShellRedirectToken = { op: redirect, target: value };
+      current.redirects.push(entry);
+      if (redirect === "<<" || redirect === "<<-") {
+        heredocs.push({ delimiter: value, stripTabs: redirect === "<<-", quoted, redirect: entry, owner: current });
+      }
+      redirect = undefined;
+    } else if (
+      current.redirects.length === 0 &&
+      !quoted &&
+      COMPOUND_INTRODUCERS.has(value) &&
+      (current.words.length === 0 || (current.words[0] === "time" && current.words.slice(1).every((w) => w === "-p")))
+    ) {
+      // Compound introducers (`{`, `!`, `if`, `then`, …) precede another command word in the same slice.
+    } else {
+      current.words.push(value);
+    }
   };
-  const finishCommand = (): void => {
+  const finishCommand = (endIndex: number, nextStart = endIndex): void => {
     finishWord();
-    if (current.words.length || current.redirects.length || current.nested.length) commands.push(current);
-    current = { words: [], redirects: [], nested: [] };
+    flushSpan(endIndex);
+    spanStart = nextStart;
+    const rawText = rawSpans.join("").trim();
+    rawSpans = [];
+    if (redirect !== undefined) current.danglingRedirect = true;
+    if (current.words.length || current.redirects.length || current.nested.length || current.danglingRedirect) {
+      current.rawText = rawText;
+      commands.push(current);
+    }
+    current = { words: [], redirects: [], nested: [], rawText: "" };
     redirect = undefined;
+    wordParenDepth = 0;
   };
 
   for (let index = 0; index < command.length;) {
     const frame = frames[frames.length - 1];
     const activeQuote = frame ? frame.quote : quote;
     const ch = command[index];
+    if (frame && frame.close === "`") {
+      if (ch === "\\") {
+        if (index + 1 === command.length) return { ok: false, bounded: false, commands };
+        const next = command[index + 1];
+        if (next === "\n" || next === "\\" || next === "$" || next === "`" || (frame.inDoubleQuote && next === '"')) {
+          index += 2;
+        } else {
+          index += 1;
+        }
+        continue;
+      }
+      if (ch === "`") {
+        const closed = frames.pop()!;
+        if (!frames.some((outer) => outer.close === ")" || outer.close === "`")) {
+          current.nested.push(decodeBacktickBody(command.slice(closed.contentStart, index), closed.inDoubleQuote === true));
+        }
+        if (frames.length === 0) word.push(command.slice(closed.start, index + 1));
+        else frames[frames.length - 1].delimiter?.parts.push(command.slice(closed.start, index + 1));
+        index++;
+        continue;
+      }
+      index++;
+      continue;
+    }
     if (activeQuote !== "'" && ch === "\\") {
       const ahead = tokenLookahead(command, index);
       if (ahead.ends[0] !== index + 1) {
@@ -765,13 +1071,15 @@ function shellWriteTokens(command: string, depth: number): {
       }
       if (frame) {
         frame.wordStart = false;
-        if (frame.delimiter) frame.delimiter.started = true;
-      } else { started = true; descriptor = false; }
+        if (frame.delimiter) { frame.delimiter.started = true; frame.delimiter.quoted = true; }
+      } else { started = true; descriptor = false; wordQuoted = true; }
       continue;
     }
     if (ch === "#" && activeQuote === null && (frame ? (frame.close === ")" || frame.close === "`") && frame.wordStart : !started)) {
+      if (!frame) flushSpan(index);
       const newline = command.indexOf("\n", index);
       index = newline === -1 ? command.length : newline;
+      if (!frame) spanStart = index;
       continue;
     }
     if (frame && activeQuote === null && ch === frame.close[0] && frame.parens === 0) {
@@ -780,7 +1088,7 @@ function shellWriteTokens(command: string, depth: number): {
         const end = ahead.ends[frame.close.length - 1];
         // Only an outermost substitution is collected: its text is tokenized again one level down, which finds the
         // substitutions inside it, so each span is tokenized once per level instead of once per enclosing level.
-        if ((frame.close === ")" || frame.close === "`") && !frames.slice(0, -1).some((outer) => outer.close === ")" || outer.close === "`")) {
+        if (frame.close === ")" && !frames.slice(0, -1).some((outer) => outer.close === ")" || outer.close === "`")) {
           current.nested.push(command.slice(frame.contentStart, index));
         }
         frames.pop();
@@ -803,36 +1111,51 @@ function shellWriteTokens(command: string, depth: number): {
         frames.push({
           close: opening === "${" ? "}" : opening === "$(" ? ")" : opening === "`" ? "`" : "))",
           start: index, contentStart: end, quote: null, parens: 0, wordStart: true,
+          inDoubleQuote: opening === "`" ? activeQuote === '"' : undefined,
           delimiter: undefined, heredocs: [],
         });
         index = end;
         continue;
       }
     }
-    if (activeQuote === null && ch === "$" && command[index + 1] === "'") {
-      // ANSI-C quoting ($'...'), lexed as Bash does: a backslash escapes the next character, a quote included.
-      let end = index + 2;
-      const text: string[] = [];
-      while (end < command.length && command[end] !== "'") {
-        if (command[end] === "\\" && end + 1 < command.length) {
-          text.push(/['"\\?]/.test(command[end + 1]) ? command[end + 1] : command.slice(end, end + 2));
-          end += 2;
-        } else text.push(command[end++]);
-      }
-      if (end >= command.length) return { ok: false, bounded: false, commands };
-      if (frame) {
-        frame.wordStart = false;
-        if (frame.delimiter) {
-          frame.delimiter.parts.push(text.join(""));
-          frame.delimiter.started = true;
+    if (activeQuote === null && ch === "$") {
+      const ahead = tokenLookahead(command, index);
+      if (ahead.text.startsWith("$'")) {
+        // ANSI-C quoting ($'...'), lexed as Bash does: a backslash escapes the next character, a quote included.
+        let end = ahead.ends[1];
+        const text: string[] = [];
+        while (end < command.length && command[end] !== "'") {
+          if (command[end] === "\\" && end + 1 < command.length) {
+            text.push(/['"\\?]/.test(command[end + 1]) ? command[end + 1] : command.slice(end, end + 2));
+            end += 2;
+          } else text.push(command[end++]);
         }
-      } else {
-        word.push(text.join(""));
-        started = true;
-        descriptor = false;
+        if (end >= command.length) return { ok: false, bounded: false, commands };
+        if (frame) {
+          frame.wordStart = false;
+          if (frame.delimiter) {
+            frame.delimiter.parts.push(text.join(""));
+            frame.delimiter.started = true;
+            frame.delimiter.quoted = true;
+          }
+        } else {
+          word.push(text.join(""));
+          started = true;
+          descriptor = false;
+          wordQuoted = true;
+        }
+        index = end + 1;
+        continue;
       }
-      index = end + 1;
-      continue;
+      if (ahead.text.startsWith('$"')) {
+        if (frame) {
+          frame.quote = '"';
+          frame.wordStart = false;
+          if (frame.delimiter) { frame.delimiter.started = true; frame.delimiter.quoted = true; }
+        } else { quote = '"'; started = true; descriptor = false; wordQuoted = true; }
+        index = ahead.ends[1];
+        continue;
+      }
     }
     if (activeQuote !== null) {
       if (ch === activeQuote) {
@@ -847,28 +1170,44 @@ function shellWriteTokens(command: string, depth: number): {
       if (frame) {
         frame.quote = ch;
         frame.wordStart = false;
-        if (frame.delimiter) frame.delimiter.started = true;
-      } else { quote = ch; started = true; descriptor = false; }
+        if (frame.delimiter) { frame.delimiter.started = true; frame.delimiter.quoted = true; }
+      } else { quote = ch; started = true; descriptor = false; wordQuoted = true; }
       index++;
       continue;
     }
     if (frame) {
-      const boundary = /[\s;&|<>]/.test(ch);
+      const boundary = /[ \t\n;&|<>]/.test(ch);
       if (boundary && frame.delimiter?.started) {
-        frame.heredocs.push({ delimiter: frame.delimiter.parts.join(""), stripTabs: frame.delimiter.stripTabs });
+        frame.heredocs.push({ delimiter: frame.delimiter.parts.join(""), stripTabs: frame.delimiter.stripTabs, quoted: frame.delimiter.quoted });
         frame.delimiter = undefined;
       }
       if (ch === "\n") {
-        index = tokenHeredocEnd(command, index + 1, frame.heredocs);
+        const res = tokenHeredocEnd(command, index + 1, frame.heredocs, depth, current.nested);
+        if (!res.ok) return { ok: false, bounded: res.bounded, commands };
+        index = res.index;
         frame.heredocs.length = 0;
         frame.wordStart = true;
         continue;
       }
-      if ((ch === "<" || ch === ">" || ch === "&") && (frame.close === ")" || frame.close === "`")) {
+      if ((ch === "<" || ch === ">") && frame.close === ")") {
+        const ahead = tokenLookahead(command, index);
+        if (ahead.text.startsWith("<(") || ahead.text.startsWith(">(")) {
+          if (depth + frames.length + 1 > TOKEN_MAX_DEPTH) return { ok: false, bounded: true, commands };
+          frame.wordStart = false;
+          if (frame.delimiter) frame.delimiter.started = true;
+          frames.push({
+            close: ")", start: index, contentStart: ahead.ends[1], quote: null, parens: 0, wordStart: true,
+            delimiter: undefined, heredocs: [],
+          });
+          index = ahead.ends[1];
+          continue;
+        }
+      }
+      if ((ch === "<" || ch === ">" || ch === "&") && frame.close === ")") {
         const ahead = tokenLookahead(command, index);
         const op = TOKEN_REDIRECT.exec(ahead.text)?.[0];
         if (op !== undefined) {
-          if (op === "<<" || op === "<<-") frame.delimiter = { parts: [], started: false, stripTabs: op === "<<-" };
+          if (op === "<<" || op === "<<-") frame.delimiter = { parts: [], started: false, stripTabs: op === "<<-", quoted: false };
           frame.wordStart = true;
           index = ahead.ends[op.length - 1];
           continue;
@@ -878,6 +1217,16 @@ function shellWriteTokens(command: string, depth: number): {
         frame.delimiter.parts.push(ch);
         frame.delimiter.started = true;
       }
+      if (frame.close === ")" && ch === "(" && frame.wordStart && tokenLookahead(command, index).text.startsWith("((")) {
+        if (depth + frames.length + 1 > TOKEN_MAX_DEPTH) return { ok: false, bounded: true, commands };
+        const ahead = tokenLookahead(command, index);
+        frames.push({
+          close: "))", start: index, contentStart: ahead.ends[1], quote: null, parens: 0, wordStart: true,
+          delimiter: undefined, heredocs: [],
+        });
+        index = ahead.ends[1];
+        continue;
+      }
       if (frame.close === ")" || frame.close === "))") {
         if (ch === "(") frame.parens++;
         else if (ch === ")" && frame.parens > 0) frame.parens--;
@@ -886,33 +1235,93 @@ function shellWriteTokens(command: string, depth: number): {
       index++;
       continue;
     }
-    if (/\s/.test(ch)) {
+    if (ch === " " || ch === "\t" || ch === "\n") {
       finishWord();
-      index++;
       if (ch === "\n") {
-        finishCommand();
-        index = tokenHeredocEnd(command, index, heredocs);
-        heredocs.length = 0;
+        const lineEnd = index;
+        index++;
+        finishCommand(lineEnd, index);
+        if (heredocs.length > 0) {
+          const res = tokenHeredocEnd(command, index, heredocs, depth, current.nested);
+          if (!res.ok) return { ok: false, bounded: res.bounded, commands };
+          index = res.index;
+          spanStart = index;
+          heredocs.length = 0;
+        }
+      } else {
+        index++;
       }
       continue;
+    }
+    if (ch === "<" || ch === ">") {
+      const ahead = tokenLookahead(command, index);
+      if (ahead.text.startsWith("<(") || ahead.text.startsWith(">(")) {
+        if (depth + frames.length + 1 > TOKEN_MAX_DEPTH) return { ok: false, bounded: true, commands };
+        started = true;
+        descriptor = false;
+        frames.push({
+          close: ")", start: index, contentStart: ahead.ends[1], quote: null, parens: 0, wordStart: true,
+          delimiter: undefined, heredocs: [],
+        });
+        index = ahead.ends[1];
+        continue;
+      }
     }
     if (ch === ">" || ch === "<" || ch === "&") {
       const ahead = tokenLookahead(command, index);
       const op = TOKEN_REDIRECT.exec(ahead.text)?.[0];
       if (op !== undefined) {
+        if (redirect !== undefined && !started) return { ok: false, bounded: false, commands };
         // A leading descriptor number stays on a `>` operator: only stdout (none or 1) or `&>` writes content.
         const fd = started && descriptor && redirect === undefined && op.startsWith(">") ? word.join("") : "";
-        if (started && descriptor && redirect === undefined) { word = []; started = false; }
+        if (started && descriptor && redirect === undefined) { word = []; started = false; descriptor = true; wordQuoted = false; }
         finishWord();
         redirect = fd + op;
         index = ahead.ends[op.length - 1];
         continue;
       }
     }
+    if (ch === "(") {
+      if (!started && redirect === undefined) {
+        const ahead = tokenLookahead(command, index);
+        if (ahead.text.startsWith("((")) {
+          if (depth + frames.length + 1 > TOKEN_MAX_DEPTH) return { ok: false, bounded: true, commands };
+          started = true;
+          descriptor = false;
+          frames.push({
+            close: "))", start: index, contentStart: ahead.ends[1], quote: null, parens: 0, wordStart: true,
+            delimiter: undefined, heredocs: [],
+          });
+          index = ahead.ends[1];
+          continue;
+        }
+        finishCommand(index, index + 1);
+        index++;
+        continue;
+      }
+      wordParenDepth++;
+      word.push(ch);
+      started = true;
+      descriptor = false;
+      index++;
+      continue;
+    }
+    if (ch === ")") {
+      if (wordParenDepth > 0) {
+        wordParenDepth--;
+        word.push(ch);
+        index++;
+        continue;
+      }
+      finishCommand(index, index + 1);
+      index++;
+      continue;
+    }
     if (ch === ";" || ch === "&" || ch === "|") {
-      finishCommand();
       const ahead = tokenLookahead(command, index);
-      index = ahead.ends[(ch === "&" || ch === "|") && ahead.text[1] === ch ? 1 : 0];
+      const next = ahead.ends[(ch === "&" || ch === "|") && ahead.text[1] === ch ? 1 : 0];
+      finishCommand(index, next);
+      index = next;
       continue;
     }
     word.push(ch);
@@ -920,9 +1329,44 @@ function shellWriteTokens(command: string, depth: number): {
     descriptor &&= /[0-9]/.test(ch);
     index++;
   }
-  if (quote !== null || frames.length > 0) return { ok: false, bounded: false, commands };
-  finishCommand();
+  if (quote !== null || frames.length > 0 || heredocs.length > 0) return { ok: false, bounded: false, commands };
+  finishCommand(command.length);
   return { ok: true, bounded: false, commands };
+}
+
+/** Visit every tokenized command (including substitutions and nested shell texts) up to TOKEN_MAX_DEPTH. */
+function visitShellCommands(
+  command: string,
+  onCommand: (part: ShellCommandTokens) => void,
+  onFallback: (fallbackCommand: string) => void,
+  depth = 0,
+  seen = new Map<number, Set<string>>(),
+): void {
+  if (depth > TOKEN_MAX_DEPTH) {
+    onFallback(command);
+    return;
+  }
+  let levelSeen = seen.get(depth);
+  if (levelSeen === undefined) {
+    levelSeen = new Set();
+    seen.set(depth, levelSeen);
+  }
+  if (levelSeen.has(command)) return;
+  levelSeen.add(command);
+  const tokens = shellWriteTokens(command, depth);
+  if (!tokens.ok) {
+    onFallback(command);
+    return;
+  }
+  for (const part of tokens.commands) {
+    onCommand(part);
+    for (const nested of part.nested) {
+      visitShellCommands(nested, onCommand, onFallback, depth + 1, seen);
+    }
+    for (const nestedShell of extractNestedShellTexts(part.words)) {
+      visitShellCommands(nestedShell, onCommand, onFallback, depth + 1, seen);
+    }
+  }
 }
 
 /** Apply writerBody's wrapper grammar to words without reparsing quoted or escaped operators. */
@@ -945,57 +1389,70 @@ function tokenWriterWords(words: string[], peelXargs = true): string[] {
 }
 
 /** The same nested-shell option handling as nestedShellText, on already decoded token words. */
-function tokenNestedShellText(words: string[]): string | undefined {
-  let start = 0;
-  for (let depth = 0; depth < 8; depth++) {
-    while (start < words.length && /^[A-Za-z_]\w*=/.test(words[start])) start++;
-    const executable = words[start] ?? "";
-    if (/^eval$/i.test(executable)) return words.slice(words[start + 1] === "--" ? start + 2 : start + 1).join(" ");
-    if (!/^(?:builtin|exec|command|sudo|env|nohup|time|xargs)$/i.test(executable)) break;
-    let index = start + 1;
-    while (index < words.length && (words[index].startsWith("-") || /^[A-Za-z_]\w*=/.test(words[index]))) {
-      if (/^command$/i.test(executable) && /^-p*[vV][pvV]*$/.test(words[index])) return undefined;
-      if (wrapperTakesValue(executable, words[index])) index++;
-      index++;
-    }
-    start = index;
-  }
-  if (!NESTED_SHELL.test(words[start] ?? "")) return undefined;
-  let noexec = false;
-  let command = false;
-  for (let index = start + 1; index < words.length; index++) {
-    const word = words[index];
-    if (word === "-" || word === "--") return command && !noexec ? words[index + 1] : undefined;
-    if (!/^[-+]/.test(word)) return command && !noexec ? word : undefined;
+function tokenNestedShellTexts(words: string[]): string[] {
+  return extractNestedShellTexts(words);
+}
+
+/** True when a GNU `sed` long option takes the next word as its value (`-e`, `-f`, `-l` long forms without `=`). */
+function sedLongTakesValue(word: string): boolean {
+  if (!word.startsWith("--") || word.includes("=") || word.length < 3) return false;
+  const name = word.slice(2).toLowerCase();
+  return (
+    "expression".startsWith(name) ||
+    "line-length".startsWith(name) ||
+    (name.length >= 2 && "file".startsWith(name))
+  );
+}
+
+/** True when `sed` carries an in-place option, skipping values of `-e`/`-f`/`-l` and stopping at unconsumed `--`. */
+function sedHasInPlace(words: readonly string[]): boolean {
+  for (let i = 1; i < words.length; i++) {
+    const word = words[i];
+    if (word === "--") break;
+    if (!word.startsWith("-") || word === "-") continue;
     if (word.startsWith("--")) {
-      if (word === "--rcfile" || word === "--init-file") index++;
+      if (/^--i/i.test(word)) return true;
+      if (sedLongTakesValue(word)) i++;
       continue;
     }
-    const letters = word.slice(1);
-    if (!/^[A-Za-z]+$/.test(letters)) return undefined;
-    const on = word.startsWith("-");
-    let values = 0;
-    for (const letter of letters) {
-      if (letter === "o" || letter === "O") {
-        values++;
-        if (letter === "o") {
-          let name = (words[index + values] ?? "").toLowerCase().replaceAll("_", "");
-          let set = on;
-          while (name.startsWith("no")) {
-            name = name.slice(2);
-            set = !set;
-          }
-          if (name === "exec") noexec = !set;
-        }
-      } else if (letter === "n") {
-        noexec = on;
-      } else if (letter === "c") {
-        command = true;
+    for (let j = 1; j < word.length; j++) {
+      const ch = word[j];
+      if (ch === "i" || ch === "I") return true;
+      if (ch === "e" || ch === "f" || ch === "l") {
+        if (j === word.length - 1) i++;
+        break;
       }
     }
-    index += values;
   }
-  return undefined;
+  return false;
+}
+
+/** True when `perl` carries a lowercase `-i` switch before `--` or the first script/file operand. */
+function perlHasInPlace(words: readonly string[]): boolean {
+  for (let i = 1; i < words.length; i++) {
+    const word = words[i];
+    if (word === "--" || word === "-" || !word.startsWith("-")) break;
+    if (word.startsWith("--")) continue;
+    for (let j = 1; j < word.length; j++) {
+      const ch = word[j];
+      if (ch === "i") return true;
+      if (ch === "e" || ch === "E" || ch === "I") {
+        if (j === word.length - 1) i++;
+        break;
+      }
+      // `-0` and `-l` take only optional octal digits; `-d` and `-V` take a value only after `:`.
+      if (ch === "0" || ch === "l") {
+        while (j + 1 < word.length && word[j + 1] >= "0" && word[j + 1] <= "7") j++;
+        continue;
+      }
+      if (ch === "d" || ch === "V") {
+        if (word[j + 1] === ":") break;
+        continue;
+      }
+      if ("MmFDxC".includes(ch)) break;
+    }
+  }
+  return false;
 }
 
 function tokenWrite(command: string, depth = 0): boolean {
@@ -1017,29 +1474,31 @@ function tokenWriteAt(command: string, depth: number, cache: Map<number, Map<str
   if (!tokens.ok) return />/.test(command) || /(^|[^A-Za-z0-9_-])(tee|sed|perl)([^A-Za-z0-9_-]|$)/.test(command);
   const result = tokens.commands.some((part) => {
     if (part.nested.some((nested) => tokenWriteAt(nested, depth + 1, cache))) return true;
-    const nested = tokenNestedShellText(part.words);
-    if (nested !== undefined && tokenWriteAt(nested, depth + 1, cache)) return true;
+    if (tokenNestedShellTexts(part.words).some((nested) => tokenWriteAt(nested, depth + 1, cache))) return true;
     const words = tokenWriterWords(part.words);
     const fileRedirect = part.redirects.some((redirect) => {
       if (redirect.target === "/dev/null") return false;
       // `>&N` duplicates, `>&N-` moves and `>&-` closes a descriptor; any other target is a file.
-      if (/^1?>&$/.test(redirect.op)) return !/^(?:\d+-?|-)$/.test(redirect.target);
-      return /^(?:1?(?:>|>>|>\|)|&>|&>>)$/.test(redirect.op);
+      if (/^(?:1?>&|&>&)$/.test(redirect.op)) return !/^(?:\d+-?|-)$/.test(redirect.target);
+      return /^(?:1?(?:>|>>)|(?:\d*)>\|)|&>|&>>$/.test(redirect.op);
     });
-    if (/^(?:echo|printf)$/i.test(words[0] ?? "") && fileRedirect) return true;
+    if (/^(?:echo|printf|tee)$/i.test(words[0] ?? "") && fileRedirect) return true;
     if (/^cat$/i.test(words[0] ?? "") && part.redirects.some((redirect) => /^<<-?$/.test(redirect.op)) && fileRedirect) return true;
-    if (/^tee$/i.test(words[0] ?? "") && words.slice(1).some((word) => !word.startsWith("-") && word !== "/dev/null")) return true;
+    if (/^tee$/i.test(words[0] ?? "")) {
+      let parseOptions = true;
+      for (const word of words.slice(1)) {
+        if (parseOptions && word === "--") {
+          parseOptions = false;
+          continue;
+        }
+        if (parseOptions && word.startsWith("-")) continue;
+        if (word !== "/dev/null") return true;
+      }
+    }
     const inPlace = tokenWriterWords(part.words, false);
-    // The in-place flag search stops at `--`: the words after it are operands, not options.
-    const optionsEnd = inPlace.indexOf("--", 1);
-    const options = inPlace.slice(1, optionsEnd === -1 ? undefined : optionsEnd);
-    // sed: the same in-place shapes as the existing pass (-i, -Ei, -ibak, --in-place and its prefixes such as --in),
-    // read here on shell words, so a quoted flag (`sed '-Ei' …`) counts too. Case-insensitive like the existing
-    // pass (BSD sed takes -I for in place). Every word `/^-i\b/` matched still matches.
-    return /^sed$/i.test(inPlace[0] ?? "") && options.some((word) => /^(?:-[A-Za-z]*i|--i)/i.test(word))
-      // One quantifier only: `[A-Za-z]*i[A-Za-z]*\b` backtracked quadratically on a long `-ii…i0` word.
-      // `-i<suffix>` (in place with a backup extension) counts as in place, as perl reads it.
-      || /^perl$/i.test(inPlace[0] ?? "") && options.some((word) => /^-[A-Za-z]*i/.test(word));
+    const inPlaceCommand = inPlace[0]?.split("/").pop() ?? "";
+    return (/^sed\b/i.test(inPlaceCommand) && sedHasInPlace(inPlace)) ||
+      (/^perl\b/i.test(inPlaceCommand) && perlHasInPlace(inPlace));
   });
   results.set(command, result);
   return result;
@@ -1055,18 +1514,20 @@ const SAFE_TARGET_TEXT = /^[A-Za-z0-9._\/+@%=,: -]+$/;
 
 /** A command is plain when its whole raw text is one simple command whose redirect destination
  * cannot be obscured: no quotes, escapes, globs, expansions, or other special characters; one
- * segment; no comment, heredoc, or fd redirects; no wrapper or nested-shell executable; and no
+ * command; no comment, heredoc, or fd redirects; no wrapper or nested-shell executable; and no
  * leading VAR= assignment. Wording only; it never decides whether to block. */
 function isPlainShellCommand(command: string): boolean {
-  const segments = shellSegments(command);
-  // Any raw |, & or ; (even one the split drops, like a trailing pipe) and any tab or other
+  // Any raw |, & or ; (even one a splitter drops, like a trailing pipe) and any tab or other
   // non-printable character make the command not plain.
-  if (segments.length !== 1 || /['"\\*?\[\]{}~()<|&;]|[^\x20-\x7e]|[#`$]|\d>/.test(command)) return false;
+  if (/['"\\*?\[\]{}~()<|&;]|[^\x20-\x7e]|[#`$]|\d>/.test(command)) return false;
+  const tokens = shellWriteTokens(command, 0);
+  if (!tokens.ok || tokens.commands.length !== 1) return false;
+  const [part] = tokens.commands;
   // The executable must be a plain word on its own: `perl>out.txt -pi ...` hides the interpreter
   // behind an attached redirect. This also rejects a leading VAR= assignment, which can preload
   // code before the visible command runs.
-  if (!/^[A-Za-z0-9._\/+-]+$/.test(shellWords(segments[0])[0] ?? "")) return false;
-  const executable = shellWords(segments[0])[0].split("/").pop() ?? "";
+  if (part.nested.length > 0 || part.danglingRedirect || !/^[A-Za-z0-9._\/+-]+(?:$|\s)/.test(command.trimStart()) || !/^[A-Za-z0-9._\/+-]+$/.test(part.words[0] ?? "")) return false;
+  const executable = part.words[0].split("/").pop() ?? "";
   // A nested shell (`bash -c '...'`) hides its own cd and wrappers from this check.
   return !/^(?:builtin|command|exec|env|cd|pushd|popd|eval|sudo|xargs|bash|sh|zsh|dash|ksh|fish)$/.test(executable);
 }
@@ -1075,29 +1536,19 @@ function isSafeTargetText(text: string): boolean {
   return SAFE_TARGET_TEXT.test(text) && redactSecrets(text) === text;
 }
 
-/** Shared wording gate for shell and interpreter writers; it never decides whether to block. */
-function shellWriteCommandBody(command: string): string | null {
-  if (!isPlainShellCommand(command)) return null;
-  return commandBody(shellSegments(command)[0]);
-}
-
 function shellWriteTargets(command: string): string[] {
-  const body = shellWriteCommandBody(command);
-  if (body === null) return [""];
+  if (!isPlainShellCommand(command)) return [""];
+  const tokens = shellWriteTokens(command, 0);
+  const part = tokens.commands[0];
+  if (!tokens.ok || !part) return [""];
   // An interpreter's inline code can write anywhere, so a redirect after one names nothing.
-  const executable = shellWords(body)[0]?.split("/").pop() ?? "";
+  const executable = part.words[0]?.split("/").pop() ?? "";
   // Any executable NAMED like an interpreter (perl5.34, perl-5.34, perl.pl, python3.13t) counts.
   if (/^(?:python|pypy|node|ruby|perl)/i.test(executable)) return [""];
-  const tokenPattern = /(?:'[^']*'|"(?:[^"\\]|\\.)*"|\\.|[^ \t'"\\<>])+|>>?|</g;
-  if (body.replace(tokenPattern, "").trim()) return [""];
-  const tokens = body.match(tokenPattern) ?? [];
   const rawTargets: string[] = [];
-  for (let index = 0; index < tokens.length; index++) {
-    if (!/^>>?$/.test(tokens[index])) continue;
-    // A redirect without a plain word after it is a syntax error: the shell opens nothing at all.
-    const next = tokens[index + 1];
-    if (next === undefined || /^[<>]/.test(next)) return [""];
-    rawTargets.push(next);
+  for (const redirect of part.redirects) {
+    if (!/^>>?$/.test(redirect.op)) return [""];
+    rawTargets.push(redirect.target);
   }
   // tee's operands count only when the executable is tee itself, spelled exactly (case-sensitive
   // filesystems have no TEE).
@@ -1105,12 +1556,7 @@ function shellWriteTargets(command: string): string[] {
     // tee may take options anywhere in its argv (GNU permutes them, even after a redirect), and an
     // unknown one or --help means it opens no file. Name its operands only when every other word
     // is -a or -i (or both), wherever it appears.
-    for (let index = 1; index < tokens.length; index++) {
-      const token = tokens[index];
-      if (/^>>?$/.test(token)) {
-        index++;
-        continue;
-      }
+    for (const token of part.words.slice(1)) {
       if (/^-[ai]+$/.test(token)) continue;
       if (!PLAIN_TARGET.test(token) || token.startsWith("-")) return [""];
       rawTargets.push(token);
@@ -1239,15 +1685,11 @@ function inlineWriteTargets(payload: string, kind: InterpreterKind): string[] {
   return targets;
 }
 
-/** The inline payload of an interpreter one-liner segment — the word after -c (python) or
- *  -e/--eval (node/ruby/perl), or the heredoc body a `<< MARKER` introduces — or null when this
- *  segment is not an interpreter one-liner. */
-function interpreterInlinePayload(
-  segment: string,
-  command: string,
+function interpreterInlinePayloadFromWords(
+  rawWords: string[],
+  heredocBody?: string,
 ): { kind: InterpreterKind; payload: string } | null {
-  const body = commandBody(segment);
-  const words = unwrapExecutableWords(shellWords(body));
+  const words = unwrapExecutableWords(rawWords);
   if (words === null) return null;
   const word = (words[0]?.split("/").pop() ?? "").toLowerCase();
   const kind: InterpreterKind | null =
@@ -1262,6 +1704,7 @@ function interpreterInlinePayload(
             : null;
   if (kind === null) return null;
   // The inline payload: the word after -c (python) or -e/--eval (node/ruby/perl).
+  let sawScriptFile = false;
   for (let index = 1; index < words.length; index++) {
     const word = words[index];
     if (word === "--") break;
@@ -1274,11 +1717,34 @@ function interpreterInlinePayload(
     }
     const valued = kind === "python" ? /^-[WX]$/ : kind === "node" ? /^(?:-r|--require|--import|--input-type)$/ : /^(?:-r|-I|-F)$/;
     if (valued.test(word)) index++;
-    else if (!word.startsWith("-") || word === "-") break; // script files and their argv are not inline payloads
+    else if (!word.startsWith("-") || word === "-") {
+      if (word !== "-") sawScriptFile = true;
+      break; // script files and their argv are not inline payloads
+    }
   }
-  // Heredoc form (python -<<): the script sits in the lines after the marker, which
-  // shellSegments splits into separate segments — so the payload is recovered from the original
-  // command text, up to the marker line.
+  if (!sawScriptFile && heredocBody !== undefined) return { kind, payload: heredocBody };
+  return null;
+}
+
+/** Legacy fallback when a command fails tokenization (e.g., unterminated quotes). */
+function interpreterInlinePayloadFallback(
+  segment: string,
+  command: string,
+): { kind: InterpreterKind; payload: string } | null {
+  const body = commandBody(segment);
+  const words = shellWords(body);
+  const inline = interpreterInlinePayloadFromWords(words);
+  if (inline !== null) return inline;
+  const unwrapped = unwrapExecutableWords(words);
+  if (unwrapped === null) return null;
+  const word = (unwrapped[0]?.split("/").pop() ?? "").toLowerCase();
+  const kind: InterpreterKind | null =
+    /^python\d*(?:\.\d+)?$/.test(word) || /^pypy\d*$/.test(word)
+      ? "python"
+      : word === "node" || word === "ruby" || word === "perl"
+        ? word
+        : null;
+  if (kind === null) return null;
   const marker = /<<-?\s*(?:'([A-Za-z_]\w*)'|"([A-Za-z_]\w*)"|([A-Za-z_]\w*))\s*$/.exec(body);
   if (marker) {
     const at = command.indexOf(segment);
@@ -1295,9 +1761,7 @@ function interpreterInlinePayload(
   return null;
 }
 
-/** Every recognized inline write target, with "" for an unresolved target and [] when none was
- * recognized. This is a conservative heuristic over known idioms, not a proof about arbitrary code. */
-export function interpreterWriteTargets(command: string, depth = 0): string[] {
+function interpreterWriteTargetsFallback(command: string, depth: number): string[] {
   if (depth >= 8) return [""];
   const targets: string[] = [];
   const changesCwd = shellSegments(command).some((segment) =>
@@ -1309,10 +1773,49 @@ export function interpreterWriteTargets(command: string, depth = 0): string[] {
       const flag = words.findIndex((word, index) => index > 0 && /^-[^-]*c/.test(word));
       if (flag !== -1 && words[flag + 1] !== undefined) targets.push(...interpreterWriteTargets(words[flag + 1], depth + 1));
     }
-    const inline = interpreterInlinePayload(segment, command);
+    const inline = interpreterInlinePayloadFallback(segment, command);
     if (inline === null) continue;
     targets.push(...inlineWriteTargets(inline.payload, inline.kind));
   }
+  return targets.map((target) => changesCwd && !isAbsolute(target) ? "" : target);
+}
+
+/** Every recognized inline write target, with "" for an unresolved target and [] when none was
+ * recognized. This is a conservative heuristic over known idioms, not a proof about arbitrary code. */
+export function interpreterWriteTargets(command: string, depth = 0): string[] {
+  if (depth >= 8) return [""];
+  const targets: string[] = [];
+  let changesCwd = false;
+  visitShellCommands(
+    command,
+    (part) => {
+      const unwrapped = unwrapExecutableWords(part.words);
+      const commandWord = (unwrapped?.[0]?.split("/").pop() ?? "").toLowerCase();
+      if (
+        /^(?:cd|pushd|popd)$/.test(commandWord) ||
+        part.words.some((word) => /^--chdir(?:=|$)/.test(word)) ||
+        part.words.some((word, index) => index > 0 && word === "-C" && (part.words[index - 1]?.split("/").pop() ?? "") === "env")
+      ) {
+        changesCwd = true;
+      }
+      const heredocBodies = part.redirects
+        .filter((redirect) => /^<<-?$/.test(redirect.op) && redirect.heredocBody !== undefined)
+        .map((redirect) => redirect.heredocBody!);
+      const inline = interpreterInlinePayloadFromWords(part.words);
+      if (inline !== null) {
+        targets.push(...inlineWriteTargets(inline.payload, inline.kind));
+      } else {
+        for (const heredocBody of heredocBodies) {
+          const heredocInline = interpreterInlinePayloadFromWords(part.words, heredocBody);
+          if (heredocInline !== null) targets.push(...inlineWriteTargets(heredocInline.payload, heredocInline.kind));
+        }
+      }
+    },
+    (fallback) => {
+      targets.push(...interpreterWriteTargetsFallback(fallback, depth));
+    },
+    depth,
+  );
   return targets.map((target) => changesCwd && !isAbsolute(target) ? "" : target);
 }
 
@@ -1368,12 +1871,38 @@ function consumerWritePath(path: string, cwd: string): string | null {
 
 /** Ignore literal echo/printf payloads when classifying risk; they are data, not executed commands. */
 export function shellRiskText(command: string): string {
-  return shellSegments(command)
-    .filter((segment) => {
-      const body = commandBody(segment);
-      return !/^(?:echo|printf)\b/i.test(body) || /\$\(|`/.test(body);
-    })
-    .join("\n");
+  const tokens = shellWriteTokens(command, 0);
+  if (!tokens.ok) {
+    return shellSegments(command)
+      .filter((segment) => {
+        const body = commandBody(segment);
+        return !/^(?:echo|printf)\b/i.test(body) || /\$\(|`/.test(body);
+      })
+      .join("\n");
+  }
+  const parts: string[] = [];
+  for (const part of tokens.commands) {
+    let start = 0;
+    while (/^[A-Za-z_]\w*=/.test(part.words[start] ?? "")) start++;
+    while (/^(?:sudo|command)$/i.test(part.words[start] ?? "")) start++;
+    const head = part.words[start] ?? "";
+    const isEcho = /^(?:echo|printf)$/i.test(head);
+    if (!isEcho || part.nested.length > 0) {
+      if (part.rawText) {
+        parts.push(part.rawText);
+        for (const redirect of part.redirects) {
+          if (/^<<-?$/.test(redirect.op) && redirect.target) parts.push(redirect.target);
+        }
+      }
+    }
+    if (part.nested.length > 0) {
+      for (const nested of part.nested) {
+        const nestedRisk = shellRiskText(nested);
+        if (nestedRisk) parts.push(nestedRisk);
+      }
+    }
+  }
+  return parts.join("\n");
 }
 
 /** Git index/history changes are deliberate checkpoints, not a routine implementation detail. */
@@ -2134,9 +2663,6 @@ export default function (pi: ExtensionAPI) {
   let gitCheckpointApproved = false;
   let gitCheckpointDeclined = false;
   let newTaskPending = true;
-  // Build tooling asks for the internet ONCE per session (npm/pip/pod/gradle…), then ordinary dev work
-  // runs without a prompt per command. Reset on session_start so a fresh session re-asks.
-  let buildNetworkApprovedForSession = false;
 
   pi.on("input", async (event, ctx) => {
     const isUserSource = event.source === "interactive" || event.source === "rpc";
@@ -2171,17 +2697,23 @@ export default function (pi: ExtensionAPI) {
     description: "See or clear the commands you've told Vinci to always allow in this project",
     handler: async (_args: string, ctx: ExtensionContext) => {
       const list = loadTrust()[ctx.cwd] ?? [];
-      if (!list.length) {
+      const buildTrusted = isBuildNetworkTrusted(ctx.cwd);
+      if (!list.length && !buildTrusted) {
         ctx.ui.notify("You haven't told Vinci to always-allow any commands in this project yet.", "info");
         return;
       }
+      const entries = [
+        ...list.map((c) => `• ${c}`),
+        ...(buildTrusted ? ["• Build tools internet access (npm, pip, gradle…)"] : []),
+      ];
       const CLEAR = "↺ Clear all — ask me again next time";
       const choice = await ctx.ui.select(
-        `Always-allowed in this project (${list.length}):`,
-        [...list.map((c) => `• ${c}`), CLEAR],
+        `Always-allowed in this project (${entries.length}):`,
+        [...entries, CLEAR],
       );
       if (choice === CLEAR) {
         clearTrust(ctx.cwd);
+        clearBuildNetworkTrust(ctx.cwd);
         ctx.ui.notify("Cleared — Vinci will ask again before risky commands here.", "info");
       }
     },
@@ -2255,7 +2787,6 @@ export default function (pi: ExtensionAPI) {
 
   pi.on("session_start", (_event, ctx) => {
     vinciResetSandboxPermissions();
-    buildNetworkApprovedForSession = false; // a new session re-asks before builds reach the internet
     resetSecretVault(); // credentials the user supplied are scoped to one session and never outlive it
     const status = sandboxBackend();
     if (status === "developer bypass") {
@@ -2358,24 +2889,39 @@ export default function (pi: ExtensionAPI) {
     // --- Shell commands: block catastrophic, confirm dangerous. ---
     if (event.toolName === "bash") {
       const pendingGrants: string[] = [];
-      // [vinci] #198, #235: persist invocation-local grants only when the handler allows the call,
+      let pendingBuildNetworkGrant = false;
+      // [vinci] #198, #199, #235: persist invocation-local grants only when the handler allows the call,
       // and confirm only after writing succeeds (warn on failure).
       const commitPendingGrants = (): undefined => {
-        if (!pendingGrants.length) return undefined;
-        let savedAll = true;
-        for (const command of pendingGrants) {
-          if (!addTrust(ctx.cwd, command)) savedAll = false;
+        if (pendingGrants.length) {
+          let savedAll = true;
+          for (const command of pendingGrants) {
+            if (!addTrust(ctx.cwd, command)) savedAll = false;
+          }
+          if (savedAll) {
+            ctx.ui.notify(
+              "Got it — I'll remember that exact command in this project (/allowed to undo).",
+              "info",
+            );
+          } else {
+            ctx.ui.notify(
+              "Couldn't save that always-allow grant — I'll ask again next time.",
+              "warning",
+            );
+          }
         }
-        if (savedAll) {
-          ctx.ui.notify(
-            "Got it — I'll remember that exact command in this project (/allowed to undo).",
-            "info",
-          );
-        } else {
-          ctx.ui.notify(
-            "Couldn't save that always-allow grant — I'll ask again next time.",
-            "warning",
-          );
+        if (pendingBuildNetworkGrant) {
+          if (addBuildNetworkTrust(ctx.cwd)) {
+            ctx.ui.notify(
+              "Got it — I'll allow build tools to reach the internet in this project (/allowed to undo).",
+              "info",
+            );
+          } else {
+            ctx.ui.notify(
+              "Couldn't save that build-tools network grant — I'll ask again next time.",
+              "warning",
+            );
+          }
         }
         return undefined;
       };
@@ -2691,23 +3237,28 @@ export default function (pi: ExtensionAPI) {
         if (ctx.hasUI) {
           const outward = OUTWARD.find(([pattern]) => pattern.test(netRiskText));
           const effect = outward ? `\n\nEffect: this would ${outward[1]}.` : "";
-          // Ordinary build tooling (npm/pip/pod/gradle…) asks ONCE per session, then normal dev work runs
-          // without a prompt per command — otherwise installing dependencies is unusable. Raw network
-          // tools and cloud CLIs still take the per-command gate below.
+          // Ordinary build tooling (npm/pip/pod/gradle…) offers once-only or per-project approval —
+          // otherwise installing dependencies is unusable. Raw network tools and cloud CLIs still take
+          // the per-command gate below.
           if (isDevToolchainOnlyNetwork(netText) && !hasMultipleGuardClasses) {
-            if (!buildNetworkApprovedForSession) {
-              const okBuild = await confirmSafely(
-                ctx,
-                "Vinci — let builds reach the internet?",
-                `Installing packages and scaffolding a project needs the internet:\n\n  ${displayCommand}\n\nAllow build tools (npm, pip, gradle…) to reach the internet for the rest of this session? Anything else that goes online will still ask each time.`,
+            if (!isBuildNetworkTrusted(ctx.cwd)) {
+              const NO_BUILD = "No, don't download";
+              const ONCE_BUILD = "Yes, this once";
+              const ALWAYS_BUILD = "Always allow installs here";
+              const choice = await ctx.ui.select(
+                `Vinci — let builds reach the internet?\n\nInstalling packages and scaffolding a project needs the internet:\n\n  ${displayCommand}\n\nAllow build tools (npm, pip, gradle…) to reach the internet? Anything else that goes online will still ask each time.`,
+                [NO_BUILD, ONCE_BUILD, ALWAYS_BUILD],
+                { vinciReviewContext: true },
               );
-              if (!okBuild)
+              if (choice === ALWAYS_BUILD) {
+                pendingBuildNetworkGrant = true;
+              } else if (choice !== ONCE_BUILD) {
                 return {
                   block: true,
                   reason:
                     "Blocked — the user declined internet access for BUILD TOOLS. Don't retry this install or fetch these packages another way. This deny is SCOPED to build-tool downloads only: other network actions the user asks for (e.g. `git push`) are NOT blocked — attempt them normally and each will prompt for its own approval. Work with what's already installed locally, or ask the user.",
                 };
-              buildNetworkApprovedForSession = true;
+              }
             }
             securityScopes.push("network");
           } else {

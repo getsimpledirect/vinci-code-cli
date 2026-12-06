@@ -1,6 +1,9 @@
 import { resolve } from "node:path";
 import { createHash } from "node:crypto";
 
+const BWRAP_STARTUP_DENIAL_LINE =
+  /^(?:bwrap:\s*(?:(?:loopback:\s*)?Failed to create NETLINK_ROUTE socket:|Creating new namespace failed:|Can't create network socket:|No permissions to create new namespace\b|setting up uid map:|Failed to make \/ slave:|Can't (?:bind )?mount\b|Can't read \/proc\/\S*:)|(?:bwrap|bubblewrap):[^\n]{0,180}\b(?:creat(?:e|ing)|unshare|setup|setting up)[^\n]{0,80}\b(?:namespace|network|socket)\b[^\n]{0,80}\b(?:Operation not permitted|Permission denied|EPERM|EACCES)\s*$)/i;
+
 export const VINCI_PLAN_FILE_REFUSAL = "Plan mode keeps plans in Vinci instead of writing project files.";
 export const VINCI_PLAN_HEADLESS_REFUSAL = "Plan mode kept the project unchanged; no approval UI is available.";
 export const VINCI_PLAN_CHANGE_REFUSAL = "Plan mode kept the project unchanged.";
@@ -140,7 +143,8 @@ export function vinciRequiredOperations(
         : sandboxDeniedSignal !== undefined
           ? true
           : text.split(/\r?\n/).some((line) => line === "sandbox-exec: sandbox_apply: Operation not permitted" ||
-              /^\/\S*\/(bash|sh): .+: Operation not permitted$/.test(line));
+              /^\/\S*\/(bash|sh): .+: Operation not permitted$/.test(line) ||
+              BWRAP_STARTUP_DENIAL_LINE.test(line));
     const bashExit = operation.tool === "bash" && message.isError === true &&
       details?.vinciBlocked !== true && /^Command exited with code [1-9]\d*$/m.test(text) && !sandboxDenied;
     const success = !failed && (message.isError === false || message.isError === undefined) &&

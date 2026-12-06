@@ -4,6 +4,7 @@
 
 import { stripVTControlCharacters } from "node:util";
 import { setKeybindings } from "@earendil-works/pi-tui";
+import { vinciPlainPresentation } from "../../../../vinci/extensions/lib/cli-presentation.ts";
 import { KeybindingsManager } from "../core/keybindings.ts";
 import type { SessionInfo, SessionListProgress } from "../core/session-manager.ts";
 import type { SettingsManager } from "../core/settings-manager.ts";
@@ -36,6 +37,12 @@ export async function selectSession(
 	allSessionsLoader: SessionsLoader,
 	settingsManager: SettingsManager,
 ): Promise<string | null> {
+	// [vinci] Route --resume picker through append-only lines under plain/screen-reader presentation (#204).
+	if (process.env.VINCI_CODE === "1" && vinciPlainPresentation()) {
+		const current = await currentSessionsLoader();
+		const sessions = current.length > 0 ? current : await allSessionsLoader();
+		return selectPlainSession(sessions);
+	}
 	const ui = await createStartupTui(settingsManager);
 	return new Promise((resolve) => {
 		const keybindings = KeybindingsManager.create();

@@ -13,7 +13,7 @@ import {
 	wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
 import type { SessionTreeNode } from "../../../core/session-manager.ts";
-import { theme } from "../theme/theme.ts";
+import { isNoColorTheme, theme } from "../theme/theme.ts";
 import { DynamicBorder } from "./dynamic-border.ts";
 import { formatKeyText, keyHint } from "./keybinding-hints.ts";
 
@@ -82,10 +82,12 @@ function renderHorizontalViewport(rows: HorizontalViewportRow[], width: number):
 	}
 
 	// Clip only the body; the fixed-width gutter remains visible as navigation context.
+	// [vinci] Omit SGR reset when theme color mode is none (#194).
+	const reset = isNoColorTheme() ? "" : "\x1b[0m";
 	return rows.map((row) => {
 		const line =
 			horizontalScroll > 0
-				? `${row.gutter}${sliceByColumn(row.body, horizontalScroll, viewportWidth, true)}\x1b[0m`
+				? `${row.gutter}${sliceByColumn(row.body, horizontalScroll, viewportWidth, true)}${reset}`
 				: row.gutter + row.body;
 		return truncateToWidth(line, width, "");
 	});

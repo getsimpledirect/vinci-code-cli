@@ -121,6 +121,7 @@ export {
 	type SizeValue,
 	TUI,
 	type TuiMode,
+	type TuiOptions,
 	type TuiStopOptions,
 	VIEWPORT_TUI,
 	type ViewportTUI,

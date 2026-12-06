@@ -903,7 +903,7 @@ async function runMain(args: string[], parsed: Args, options?: MainOptions) {
 		stdinContent,
 	);
 	time("prepareInitialMessage");
-	initTheme(settingsManager.getTheme(), appMode === "interactive" && !vinciPlain);
+	initTheme(settingsManager.getTheme(), appMode === "interactive" && !vinciPlain, vinciPlain ? "none" : undefined);
 	time("initTheme");
 
 	// Show deprecation warnings in interactive mode

@@ -20,23 +20,44 @@ export class InteractiveThemeController {
 	private readonly settingsManager: SettingsManager;
 	private readonly showError: (message: string) => void;
 	private readonly onChanged: () => void;
+	private readonly plain: boolean;
 	private terminalTheme: TerminalTheme = detectTerminalBackgroundFromEnv().theme;
 	private activeThemeName: string | undefined;
 	private autoSyncEnabled = false;
 
-	constructor(ui: TUI, settingsManager: SettingsManager, showError: (message: string) => void, onChanged: () => void) {
+	constructor(
+		ui: TUI,
+		settingsManager: SettingsManager,
+		showError: (message: string) => void,
+		onChanged: () => void,
+		options?: { plain?: boolean },
+	) {
 		this.ui = ui;
 		this.settingsManager = settingsManager;
 		this.showError = showError;
 		this.onChanged = onChanged;
+		this.plain = options?.plain === true;
 		this.activeThemeName = resolveThemeSetting(this.settingsManager.getThemeSetting(), this.terminalTheme);
-		initTheme(this.activeThemeName, true);
+		// [vinci] Plain/screen-reader modes disable colors and theme file watchers.
+		initTheme(this.activeThemeName, !this.plain, this.plain ? "none" : undefined);
 		this.ui.onTerminalColorSchemeChange((terminalTheme) => this.applyTerminalTheme(terminalTheme));
 	}
 
 	async applyFromSettings(): Promise<void> {
 		const themeSetting = this.settingsManager.getThemeSetting();
 		const autoTheme = parseAutoThemeSetting(themeSetting);
+		if (this.plain) {
+			// [vinci] Never send OSC 11 / DSR 996n / ?2031h terminal queries in plain/screen-reader modes.
+			this.terminalTheme = detectTerminalBackgroundFromEnv().theme;
+			this.setAutoSync(false);
+			const targetTheme = autoTheme
+				? this.terminalTheme === "light"
+					? autoTheme.lightTheme
+					: autoTheme.darkTheme
+				: (themeSetting ?? this.terminalTheme);
+			this.applyThemeName(targetTheme, themeSetting !== undefined);
+			return;
+		}
 		if (autoTheme) {
 			this.terminalTheme = await detectTerminalThemeForAuto({ ui: this.ui, timeoutMs: 100 });
 			this.setAutoSync(true);
@@ -75,7 +96,7 @@ export class InteractiveThemeController {
 	preview(themeSettingOrName: string): void {
 		const themeName = resolveThemeSetting(themeSettingOrName, this.terminalTheme) ?? this.activeThemeName;
 		if (!themeName) return;
-		if (setTheme(themeName, true).success) {
+		if (setTheme(themeName, !this.plain, this.plain ? "none" : undefined).success) {
 			this.ui.invalidate();
 			this.ui.requestRender();
 		}
@@ -90,7 +111,7 @@ export class InteractiveThemeController {
 	}
 
 	private applyThemeName(themeName: string, showError = false): ThemeResult {
-		const result = setTheme(themeName, true);
+		const result = setTheme(themeName, !this.plain, this.plain ? "none" : undefined);
 		this.activeThemeName = result.success ? themeName : "dark";
 		this.notifyChanged();
 		if (!result.success && showError) {

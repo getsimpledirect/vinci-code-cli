@@ -13,6 +13,11 @@ interface InputState {
 	cursor: number;
 }
 
+export interface InputOptions {
+	/** [vinci] Plain/append-only mode: omit cursor marker and inverse fake cursor. */
+	plain?: boolean;
+}
+
 /**
  * Input component - single-line text input with horizontal scrolling
  */
@@ -24,6 +29,12 @@ export class Input implements Component, Focusable {
 
 	/** Focusable interface - set by TUI when focus changes */
 	focused: boolean = false;
+	/** [vinci] When true, omit cursor marker and inverse fake cursor. */
+	public plain: boolean = false;
+
+	constructor(options?: InputOptions) {
+		this.plain = options?.plain === true;
+	}
 
 	// Bracketed paste mode buffering
 	private pasteBuffer: string = "";
@@ -423,19 +434,24 @@ export class Input implements Component, Focusable {
 
 		// Build line with fake cursor
 		// Insert cursor character at cursor position
-		const graphemes = [...segmenter.segment(visibleText.slice(cursorDisplay))];
-		const cursorGrapheme = graphemes[0];
+		let textWithCursor: string;
+		if (this.plain) {
+			textWithCursor = visibleText;
+		} else {
+			const graphemes = [...segmenter.segment(visibleText.slice(cursorDisplay))];
+			const cursorGrapheme = graphemes[0];
 
-		const beforeCursor = visibleText.slice(0, cursorDisplay);
-		const atCursor = cursorGrapheme?.segment ?? " "; // Character at cursor, or space if at end
-		const afterCursor = visibleText.slice(cursorDisplay + atCursor.length);
+			const beforeCursor = visibleText.slice(0, cursorDisplay);
+			const atCursor = cursorGrapheme?.segment ?? " "; // Character at cursor, or space if at end
+			const afterCursor = visibleText.slice(cursorDisplay + atCursor.length);
 
-		// Hardware cursor marker (zero-width, emitted before fake cursor for IME positioning)
-		const marker = this.focused ? CURSOR_MARKER : "";
+			// Hardware cursor marker (zero-width, emitted before fake cursor for IME positioning)
+			const marker = this.focused ? CURSOR_MARKER : "";
 
-		// Use inverse video to show cursor
-		const cursorChar = `\x1b[7m${atCursor}\x1b[27m`; // ESC[7m = reverse video, ESC[27m = normal
-		const textWithCursor = beforeCursor + marker + cursorChar + afterCursor;
+			// Use inverse video to show cursor
+			const cursorChar = `\x1b[7m${atCursor}\x1b[27m`; // ESC[7m = reverse video, ESC[27m = normal
+			textWithCursor = beforeCursor + marker + cursorChar + afterCursor;
+		}
 
 		// Calculate visual width
 		const visualLength = visibleWidth(textWithCursor);

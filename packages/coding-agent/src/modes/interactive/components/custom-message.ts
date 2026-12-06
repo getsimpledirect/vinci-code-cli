@@ -3,7 +3,7 @@ import type { Component } from "@earendil-works/pi-tui";
 import { Box, Container, Markdown, type MarkdownTheme, Spacer, Text } from "@earendil-works/pi-tui";
 import type { MessageRenderer } from "../../../core/extensions/types.ts";
 import type { CustomMessage } from "../../../core/messages.ts";
-import { getMarkdownTheme, theme } from "../theme/theme.ts";
+import { getMarkdownTheme, isNoColorTheme, theme } from "../theme/theme.ts";
 
 /**
  * Component that renders a custom message entry from extensions.
@@ -75,7 +75,9 @@ export class CustomMessageComponent extends Container {
 		this.box.clear();
 
 		// Default rendering: label + content
-		const label = theme.fg("customMessageLabel", `\x1b[1m[${this.message.customType}]\x1b[22m`);
+		// [vinci] Avoid raw SGR bold escapes when theme color mode is none (#194).
+		const rawLabel = `[${this.message.customType}]`;
+		const label = theme.fg("customMessageLabel", isNoColorTheme() ? rawLabel : `\x1b[1m${rawLabel}\x1b[22m`);
 		this.box.addChild(new Text(label, 0, 0));
 		this.box.addChild(new Spacer(1));
 
