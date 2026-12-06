@@ -18,10 +18,10 @@ describe("sleep", () => {
 		const waiting = sleep(100, controller.signal);
 		const scheduledTimeouts = setTimeoutSpy.mock.calls.length;
 		setTimeoutSpy.mockRestore();
+		expect(scheduledTimeouts).toBe(0);
+		expect(vi.getTimerCount()).toBe(0);
 
 		await expect(waiting).rejects.toThrow(/^Aborted$/);
-		expect(vi.getTimerCount()).toBe(0);
-		expect(scheduledTimeouts).toBe(0);
 	});
 
 	it("resolves at the requested duration", async () => {
