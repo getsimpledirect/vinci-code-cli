@@ -199,10 +199,10 @@ async function interactive({ inputs, first, after = [], onClosing, onResuming, f
   }
 }
 
-async function headless(mode, { capped = true, secondTurn = false, failBeforeSecondStart = false } = {}) {
+async function headless(mode, { capped = true, secondTurn = false, failBeforeSecondStart = false, closingText = closing } = {}) {
   const { session, faux, executed } = await fixture({ withReceipt: true, failBeforeSecondStart });
   const nextPrompt = "Read the next request.";
-  const responses = [exhaust({ writes: capped ? 26 : 25 }), fauxAssistantMessage(closing)];
+  const responses = [exhaust({ writes: capped ? 26 : 25 }), fauxAssistantMessage(closingText)];
   if (secondTurn) responses.push(fauxAssistantMessage("The next request is complete."));
   faux.setResponses(responses);
   const actionLimits = [];
@@ -337,6 +337,27 @@ try {
     assert.deepEqual(marked.map(({ type, vinciActionLimit }) => [type, vinciActionLimit]),
       [["agent_end", { limit: 25, resumeCommand }]], "one terminal JSON event carries the action limit and recovery command");
     assert.equal(stderr, `${capLine}\n`, "JSON mode has the same single stderr diagnostic");
+  });
+
+  await check("T4b JSON masks secret in action-limit agent_end while keeping closing text", async () => {
+    const syntheticSecret = `${"gh"}p_${"Q1w2E3r4T5y6"}${"U7i8O9p0A1s2"}${"D3f4G5h6J7k8"}`;
+    const { stdout } = await headless("json", { closingText: `${closing} token=${syntheticSecret}` });
+    for (let start = 0; start + 12 <= syntheticSecret.length; start += 4) {
+      assert.equal(stdout.includes(syntheticSecret.slice(start, start + 12)), false,
+        "capped JSON stream must never leak raw secret bytes");
+    }
+    const events = jsonEvents(stdout);
+    const ends = events.filter((event) => event.type === "agent_end");
+    assert.equal(ends.length, 1, "capped run emits one terminal agent_end event");
+    assert.deepEqual(ends[0].vinciActionLimit, { limit: 25, resumeCommand },
+      "masked action-limit agent_end retains vinciActionLimit");
+    const text = (ends[0].messages ?? [])
+      .flatMap((message) => (Array.isArray(message.content) ? message.content : []))
+      .filter((part) => part?.type === "text" && typeof part.text === "string")
+      .map((part) => part.text)
+      .join("\n");
+    assert.ok(text.includes("‹redacted›"), "action-limit agent_end contains the redaction placeholder");
+    assert.ok(text.includes(closing), "action-limit agent_end preserves non-secret closing text");
   });
 
   await check("R1a cap turnstop keeps one fresh continue and ignores a timer from an ended run", async () => {

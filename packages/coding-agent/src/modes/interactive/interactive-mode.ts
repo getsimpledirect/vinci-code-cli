@@ -3910,7 +3910,17 @@ export class InteractiveMode {
 	private async shutdown(options?: { fromSignal?: boolean }): Promise<void> {
 		if (this.isShuttingDown) return;
 		this.isShuttingDown = true;
-		this.session?.discardVinciFreshFollowUp?.();
+		try {
+			// Discard any queued fresh follow-up before runtimeHost.dispose() tears down extensions;
+			// dropping the second optional chain is intentional so a missing or throwing helper
+			// enters the same catch path (and surfaces under debug) without blocking disposal.
+			this.session?.discardVinciFreshFollowUp();
+		} catch (error) {
+			if (process.env.VINCI_DEBUG === "1") {
+				const reason = error instanceof Error ? error.message : String(error);
+				process.stderr.write(`[vinci-debug] discardVinciFreshFollowUp during shutdown failed: ${reason}\n`);
+			}
+		}
 		// Keep signal handlers registered until terminal cleanup has completed.
 		// `signal-exit` checks the listener list during the same SIGTERM/SIGHUP
 		// dispatch and re-sends the signal if only its own listeners remain.

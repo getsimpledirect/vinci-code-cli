@@ -11,6 +11,7 @@ import { InteractiveMode } from "../../../src/modes/interactive/interactive-mode
 type ShutdownThis = {
 	isShuttingDown: boolean;
 	unregisterSignalHandlers: () => void;
+	session: { discardVinciFreshFollowUp: () => void };
 	runtimeHost: { dispose: () => Promise<void> };
 	ui: { terminal: { drainInput: (ms: number) => Promise<void> } };
 	themeController: { disableAutoSync: () => void };
@@ -61,6 +62,11 @@ describe("InteractiveMode SIGTERM shutdown with signal-exit (#5724)", () => {
 			unregisterSignalHandlers: vi.fn(() => {
 				order.push("unregister");
 			}),
+			session: {
+				discardVinciFreshFollowUp: vi.fn(() => {
+					order.push("discardFreshFollowUp");
+				}),
+			},
 			runtimeHost: {
 				dispose: vi.fn(() => {
 					order.push("dispose");
@@ -83,12 +89,12 @@ describe("InteractiveMode SIGTERM shutdown with signal-exit (#5724)", () => {
 		const shutdownPromise = callShutdown(context, { fromSignal: true });
 		await Promise.resolve();
 
-		expect(order).toEqual(["dispose"]);
+		expect(order).toEqual(["discardFreshFollowUp", "dispose"]);
 		expect(context.unregisterSignalHandlers).not.toHaveBeenCalled();
 
 		dispose.resolve();
 		await shutdownPromise;
 
-		expect(order).toEqual(["dispose", "drainInput", "stop"]);
+		expect(order).toEqual(["discardFreshFollowUp", "dispose", "drainInput", "stop"]);
 	});
 });

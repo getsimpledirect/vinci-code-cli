@@ -8,6 +8,7 @@ import { dirname, resolve } from "node:path";
 import { PassThrough } from "node:stream";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import ts from "typescript";
 import {
 	angleEndingEvents,
 	angleWhitespaceCases,
@@ -1751,7 +1752,8 @@ test("stream event census: every AgentEvent, AgentSessionEvent, and JSON/RPC str
 	const sessionHeaderBody = sliceTopLevelType(sessionManagerClean, /export interface SessionHeader\b/, "SessionHeader");
 
 	const rpcClean = stripTsComments(readFileSync(resolve(packages, "coding-agent/src/modes/rpc/rpc-mode.ts"), "utf8"));
-	const printClean = stripTsComments(readFileSync(resolve(packages, "coding-agent/src/modes/print-mode.ts"), "utf8"));
+	const printSource = readFileSync(resolve(packages, "coding-agent/src/modes/print-mode.ts"), "utf8");
+	const printClean = stripTsComments(printSource);
 
 	const unionTypes = [
 		...extractTopLevelUnionLiterals(agentEventBody, "type"),
@@ -1804,17 +1806,116 @@ test("stream event census: every AgentEvent, AgentSessionEvent, and JSON/RPC str
 		"rpc-mode subscribes session events through outputEvent()",
 	);
 
-	// Verify print-mode JSON/text writes have no unguarded stdout bypasses.
-	assert.match(
-		printClean,
-		/const writeJsonEvent = \(event: object\): void => \{\s*writeRawStdout\(`\$\{JSON\.stringify\(vinciMaskStreamJson\(event\)\)\}\\n`\);/,
-		"print-mode writeJsonEvent() masks JSON events through vinciMaskStreamJson",
+	// Verify print-mode JSON/text writes structurally via TypeScript AST: every writeJsonEvent() call
+	// must sit inside streamMask.process(...), streamMask.flush(), or the session header guard,
+	// without pinning local variable names (`event`/`outputEvent`), so an early unbuffered bypass fails.
+	const printAst = ts.createSourceFile("print-mode.ts", printSource, ts.ScriptTarget.Latest, true);
+	const isCallNamed = (node, name) =>
+		ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === name;
+	const isMethodCall = (node, objectName, methodName) =>
+		ts.isCallExpression(node) &&
+		ts.isPropertyAccessExpression(node.expression) &&
+		ts.isIdentifier(node.expression.expression) &&
+		node.expression.expression.text === objectName &&
+		node.expression.name.text === methodName;
+	const ancestorsOf = (node) => {
+		const out = [];
+		for (let cur = node.parent; cur; cur = cur.parent) out.push(cur);
+		return out;
+	};
+	const findBindingInitializer = (rootNode, name) => {
+		let found;
+		const walk = (node) => {
+			if (found) return;
+			if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.name.text === name) {
+				found = node.initializer;
+				return;
+			}
+			ts.forEachChild(node, walk);
+		};
+		walk(rootNode);
+		return found;
+	};
+	const collectCalls = (rootNode, predicate) => {
+		const calls = [];
+		const walk = (node) => {
+			if (predicate(node)) calls.push(node);
+			ts.forEachChild(node, walk);
+		};
+		walk(rootNode);
+		return calls;
+	};
+	const isMaskEnabledIfBranch = (ifStmt, stmtOrChild) => {
+		let cur = stmtOrChild;
+		while (cur && cur.parent !== ifStmt) cur = cur.parent;
+		return (
+			cur === ifStmt.thenStatement &&
+			isCallNamed(ifStmt.expression, "vinciMaskEnabled")
+		);
+	};
+	const forOfBindingName = (forOfStmt) => {
+		if (!ts.isVariableDeclarationList(forOfStmt.initializer)) return undefined;
+		const decl = forOfStmt.initializer.declarations[0];
+		return decl && ts.isIdentifier(decl.name) ? decl.name.text : undefined;
+	};
+
+	const writeJsonEventInit = findBindingInitializer(printAst, "writeJsonEvent");
+	assert.ok(writeJsonEventInit, "print-mode defines writeJsonEvent");
+	const rawCallsInHelper = collectCalls(writeJsonEventInit, (n) => isCallNamed(n, "writeRawStdout"));
+	assert.equal(rawCallsInHelper.length, 1, "writeJsonEvent emits via one writeRawStdout call");
+	assert.equal(
+		collectCalls(rawCallsInHelper[0], (n) => isCallNamed(n, "vinciMaskStreamJson")).length,
+		1,
+		"writeJsonEvent masks every JSON line through vinciMaskStreamJson",
 	);
-	assert.match(
-		printClean,
-		/if \(vinciMaskEnabled\(\)\) \{\s*for \(const out of streamMask\.process\((event|outputEvent)\)\) writeJsonEvent\(out\);\s*\} else \{\s*writeRawStdout\(`\$\{JSON\.stringify\(\1\)\}\\n`\);/,
-		"print-mode json subscriber masks via streamMask.process + writeJsonEvent when masking is on",
+
+	const writeJsonEventCalls = collectCalls(printAst, (n) => isCallNamed(n, "writeJsonEvent"));
+	assert.equal(
+		writeJsonEventCalls.length,
+		3,
+		"print-mode has exactly 3 writeJsonEvent() call sites (flushHeldJson, subscriber streamMask.process, session header)",
 	);
+	const flushHeldJsonInit = findBindingInitializer(printAst, "flushHeldJson");
+	assert.ok(flushHeldJsonInit, "print-mode defines flushHeldJson");
+	const heldInit = findBindingInitializer(flushHeldJsonInit, "held");
+	const heldFromFlush = Boolean(heldInit && isMethodCall(heldInit, "streamMask", "flush"));
+	let sawFlushRoute = false;
+	let sawSubscribeStreamMaskRoute = false;
+	let sawHeaderRoute = false;
+	for (const call of writeJsonEventCalls) {
+		const ancestors = ancestorsOf(call);
+		const forOf = ancestors.find((n) => ts.isForOfStatement(n));
+		const arg = call.arguments[0];
+		if (
+			ancestors.includes(flushHeldJsonInit) &&
+			forOf &&
+			(isMethodCall(forOf.expression, "streamMask", "flush") ||
+				(heldFromFlush && ts.isIdentifier(forOf.expression) && forOf.expression.text === "held"))
+		) {
+			assert.ok(arg && ts.isIdentifier(arg) && arg.text === forOfBindingName(forOf));
+			sawFlushRoute = true;
+			continue;
+		}
+		if (forOf && isMethodCall(forOf.expression, "streamMask", "process")) {
+			assert.ok(arg && ts.isIdentifier(arg) && arg.text === forOfBindingName(forOf));
+			const inSubscribe = ancestors.some((n) => isMethodCall(n, "session", "subscribe"));
+			const inMaskBranch = ancestors.some((n) => ts.isIfStatement(n) && isMaskEnabledIfBranch(n, call));
+			assert.ok(inSubscribe && inMaskBranch, "streamMask.process -> writeJsonEvent sits inside session.subscribe + vinciMaskEnabled()");
+			sawSubscribeStreamMaskRoute = true;
+			continue;
+		}
+		if (arg && ts.isIdentifier(arg) && arg.text === "header") {
+			const inMaskBranch = ancestors.some((n) => ts.isIfStatement(n) && isMaskEnabledIfBranch(n, call));
+			assert.ok(inMaskBranch, "session header writeJsonEvent sits inside vinciMaskEnabled()");
+			sawHeaderRoute = true;
+			continue;
+		}
+		assert.fail(`unexpected writeJsonEvent() bypass at offset ${call.getStart(printAst)}`);
+	}
+	assert.ok(sawFlushRoute, "print-mode flushHeldJson routes held stream events through writeJsonEvent");
+	assert.ok(sawSubscribeStreamMaskRoute, "print-mode json subscriber masks via streamMask.process + writeJsonEvent");
+	assert.ok(sawHeaderRoute, "print-mode json header routes through writeJsonEvent when masking is on");
+
 	assert.match(
 		printClean,
 		/if \(vinciMaskEnabled\(\)\) \{\s*writeJsonEvent\(header\);\s*\} else \{\s*writeRawStdout\(`\$\{JSON\.stringify\(header\)\}\\n`\);/,

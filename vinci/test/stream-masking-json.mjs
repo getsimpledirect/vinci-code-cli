@@ -60,7 +60,7 @@ const realWrite = process.stdout.write;
  * the events, still inside the prompt, with `ctx.listener`, `ctx.stdout()` (everything written so far)
  * and `ctx.rebind()` (the runtime's rebind callback); `final` is the run's last assistant message.
  */
-async function runJson(events, { masking = true, during, final, header } = {}) {
+async function runJson(events, { masking = true, during, final, header, vinciActionLimit } = {}) {
 	const saved = process.env.VINCI_CODE;
 	if (masking) process.env.VINCI_CODE = "1";
 	else delete process.env.VINCI_CODE;
@@ -68,6 +68,7 @@ async function runJson(events, { masking = true, during, final, header } = {}) {
 	let listener;
 	const session = {
 		state: { messages },
+		vinciActionLimit,
 		agent: { waitForIdle: async () => {} },
 		sessionManager: { getHeader: () => header },
 		extensionRunner: undefined,
@@ -3585,4 +3586,22 @@ test("json #220: 4000-case seeded mixed shapes keep released cut prefixes consis
 		);
 	}
 	assert.ok(nonEmptyPrefixes > 100, "seeded suite exercised non-empty released cut prefixes");
+});
+
+test("json: action-limit agent_end masks secret while preserving closing text and vinciActionLimit", async () => {
+	const secret = inlineToken();
+	const closing = "The first attempt is over.";
+	const events = [
+		...streamEvents([`${closing} token=${secret}`]).events,
+		{ type: "agent_end", messages: [assistant([block("text", `${closing} token=${secret}\n`)])] },
+	];
+	const out = await runJson(events, { vinciActionLimit: 25 });
+	assert.equal(out.exitCode, 0);
+	assertMasked(out.stdout, [secret], "action-limit agent_end");
+	const agentEnd = out.events.find((event) => event.type === "agent_end");
+	assert.ok(agentEnd, "agent_end is emitted");
+	assert.deepEqual(agentEnd.vinciActionLimit, { limit: 25, resumeCommand: 'vinci -p -c "continue"' });
+	const text = agentEnd.messages?.[0]?.content?.[0]?.text ?? "";
+	assert.ok(text.includes(PLACEHOLDER), "action-limit agent_end contains redaction placeholder");
+	assert.ok(text.includes(closing), "action-limit agent_end retains closing text");
 });
