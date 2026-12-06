@@ -117,6 +117,43 @@ export function clearTrust(cwd: string): void {
   }
 }
 
+const buildNetworkFile = () =>
+  process.env.VINCI_BUILD_NETWORK_FILE ?? join(dirname(trustFile()), "vinci-build-network.json");
+type BuildNetworkStore = Record<string, boolean>;
+function loadBuildNetworkTrust(): BuildNetworkStore {
+  try {
+    const d = JSON.parse(readFileSync(buildNetworkFile(), "utf8"));
+    return d && typeof d === "object" && !Array.isArray(d) ? (d as BuildNetworkStore) : {};
+  } catch {
+    return {};
+  }
+}
+export function isBuildNetworkTrusted(cwd: string): boolean {
+  const all = loadBuildNetworkTrust();
+  return Object.hasOwn(all, cwd) && all[cwd] === true;
+}
+export function addBuildNetworkTrust(cwd: string): boolean {
+  try {
+    const all = loadBuildNetworkTrust();
+    all[cwd] = true;
+    mkdirSync(dirname(buildNetworkFile()), { recursive: true });
+    writeFileSync(buildNetworkFile(), JSON.stringify(all, null, 2));
+    return true;
+  } catch {
+    return false;
+  }
+}
+export function clearBuildNetworkTrust(cwd: string): void {
+  try {
+    const all = loadBuildNetworkTrust();
+    delete all[cwd];
+    mkdirSync(dirname(buildNetworkFile()), { recursive: true });
+    writeFileSync(buildNetworkFile(), JSON.stringify(all, null, 2));
+  } catch {
+    /* best-effort */
+  }
+}
+
 // 3-way risky-command prompt with a project-remember option. Returns true to allow, false to block.
 // If the exact command was already trusted or approved in this invocation, allows silently (no prompt).
 async function confirmRisky(ctx: ExtensionContext, title: string, detail: string, cmd: string, pendingGrants: string[]): Promise<boolean> {
@@ -2626,9 +2663,6 @@ export default function (pi: ExtensionAPI) {
   let gitCheckpointApproved = false;
   let gitCheckpointDeclined = false;
   let newTaskPending = true;
-  // Build tooling asks for the internet ONCE per session (npm/pip/pod/gradle…), then ordinary dev work
-  // runs without a prompt per command. Reset on session_start so a fresh session re-asks.
-  let buildNetworkApprovedForSession = false;
 
   pi.on("input", async (event, ctx) => {
     const isUserSource = event.source === "interactive" || event.source === "rpc";
@@ -2663,17 +2697,23 @@ export default function (pi: ExtensionAPI) {
     description: "See or clear the commands you've told Vinci to always allow in this project",
     handler: async (_args: string, ctx: ExtensionContext) => {
       const list = loadTrust()[ctx.cwd] ?? [];
-      if (!list.length) {
+      const buildTrusted = isBuildNetworkTrusted(ctx.cwd);
+      if (!list.length && !buildTrusted) {
         ctx.ui.notify("You haven't told Vinci to always-allow any commands in this project yet.", "info");
         return;
       }
+      const entries = [
+        ...list.map((c) => `• ${c}`),
+        ...(buildTrusted ? ["• Build tools internet access (npm, pip, gradle…)"] : []),
+      ];
       const CLEAR = "↺ Clear all — ask me again next time";
       const choice = await ctx.ui.select(
-        `Always-allowed in this project (${list.length}):`,
-        [...list.map((c) => `• ${c}`), CLEAR],
+        `Always-allowed in this project (${entries.length}):`,
+        [...entries, CLEAR],
       );
       if (choice === CLEAR) {
         clearTrust(ctx.cwd);
+        clearBuildNetworkTrust(ctx.cwd);
         ctx.ui.notify("Cleared — Vinci will ask again before risky commands here.", "info");
       }
     },
@@ -2747,7 +2787,6 @@ export default function (pi: ExtensionAPI) {
 
   pi.on("session_start", (_event, ctx) => {
     vinciResetSandboxPermissions();
-    buildNetworkApprovedForSession = false; // a new session re-asks before builds reach the internet
     resetSecretVault(); // credentials the user supplied are scoped to one session and never outlive it
     const status = sandboxBackend();
     if (status === "developer bypass") {
@@ -2850,24 +2889,39 @@ export default function (pi: ExtensionAPI) {
     // --- Shell commands: block catastrophic, confirm dangerous. ---
     if (event.toolName === "bash") {
       const pendingGrants: string[] = [];
-      // [vinci] #198, #235: persist invocation-local grants only when the handler allows the call,
+      let pendingBuildNetworkGrant = false;
+      // [vinci] #198, #199, #235: persist invocation-local grants only when the handler allows the call,
       // and confirm only after writing succeeds (warn on failure).
       const commitPendingGrants = (): undefined => {
-        if (!pendingGrants.length) return undefined;
-        let savedAll = true;
-        for (const command of pendingGrants) {
-          if (!addTrust(ctx.cwd, command)) savedAll = false;
+        if (pendingGrants.length) {
+          let savedAll = true;
+          for (const command of pendingGrants) {
+            if (!addTrust(ctx.cwd, command)) savedAll = false;
+          }
+          if (savedAll) {
+            ctx.ui.notify(
+              "Got it — I'll remember that exact command in this project (/allowed to undo).",
+              "info",
+            );
+          } else {
+            ctx.ui.notify(
+              "Couldn't save that always-allow grant — I'll ask again next time.",
+              "warning",
+            );
+          }
         }
-        if (savedAll) {
-          ctx.ui.notify(
-            "Got it — I'll remember that exact command in this project (/allowed to undo).",
-            "info",
-          );
-        } else {
-          ctx.ui.notify(
-            "Couldn't save that always-allow grant — I'll ask again next time.",
-            "warning",
-          );
+        if (pendingBuildNetworkGrant) {
+          if (addBuildNetworkTrust(ctx.cwd)) {
+            ctx.ui.notify(
+              "Got it — I'll allow build tools to reach the internet in this project (/allowed to undo).",
+              "info",
+            );
+          } else {
+            ctx.ui.notify(
+              "Couldn't save that build-tools network grant — I'll ask again next time.",
+              "warning",
+            );
+          }
         }
         return undefined;
       };
@@ -3183,23 +3237,28 @@ export default function (pi: ExtensionAPI) {
         if (ctx.hasUI) {
           const outward = OUTWARD.find(([pattern]) => pattern.test(netRiskText));
           const effect = outward ? `\n\nEffect: this would ${outward[1]}.` : "";
-          // Ordinary build tooling (npm/pip/pod/gradle…) asks ONCE per session, then normal dev work runs
-          // without a prompt per command — otherwise installing dependencies is unusable. Raw network
-          // tools and cloud CLIs still take the per-command gate below.
+          // Ordinary build tooling (npm/pip/pod/gradle…) offers once-only or per-project approval —
+          // otherwise installing dependencies is unusable. Raw network tools and cloud CLIs still take
+          // the per-command gate below.
           if (isDevToolchainOnlyNetwork(netText) && !hasMultipleGuardClasses) {
-            if (!buildNetworkApprovedForSession) {
-              const okBuild = await confirmSafely(
-                ctx,
-                "Vinci — let builds reach the internet?",
-                `Installing packages and scaffolding a project needs the internet:\n\n  ${displayCommand}\n\nAllow build tools (npm, pip, gradle…) to reach the internet for the rest of this session? Anything else that goes online will still ask each time.`,
+            if (!isBuildNetworkTrusted(ctx.cwd)) {
+              const NO_BUILD = "No, don't download";
+              const ONCE_BUILD = "Yes, this once";
+              const ALWAYS_BUILD = "Always allow installs here";
+              const choice = await ctx.ui.select(
+                `Vinci — let builds reach the internet?\n\nInstalling packages and scaffolding a project needs the internet:\n\n  ${displayCommand}\n\nAllow build tools (npm, pip, gradle…) to reach the internet? Anything else that goes online will still ask each time.`,
+                [NO_BUILD, ONCE_BUILD, ALWAYS_BUILD],
+                { vinciReviewContext: true },
               );
-              if (!okBuild)
+              if (choice === ALWAYS_BUILD) {
+                pendingBuildNetworkGrant = true;
+              } else if (choice !== ONCE_BUILD) {
                 return {
                   block: true,
                   reason:
                     "Blocked — the user declined internet access for BUILD TOOLS. Don't retry this install or fetch these packages another way. This deny is SCOPED to build-tool downloads only: other network actions the user asks for (e.g. `git push`) are NOT blocked — attempt them normally and each will prompt for its own approval. Work with what's already installed locally, or ask the user.",
                 };
-              buildNetworkApprovedForSession = true;
+              }
             }
             securityScopes.push("network");
           } else {
