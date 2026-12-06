@@ -1866,8 +1866,8 @@ export class InteractiveMode {
 		await this.session.bindExtensions({
 			uiContext,
 			mode: "tui",
-			abortHandler: () => {
-				this.restoreQueuedMessagesToEditor({ abort: true });
+			abortHandler: (keepVinciFreshFollowUps) => {
+				this.restoreQueuedMessagesToEditor({ abort: true, keepVinciFreshFollowUps });
 			},
 			commandContextActions: {
 				waitForIdle: () => this.session.agent.waitForIdle(),
@@ -3451,6 +3451,7 @@ export class InteractiveMode {
 				// Keep editor active; submissions are queued during compaction.
 				this.autoCompactionEscapeHandler = this.defaultEditor.onEscape;
 				this.defaultEditor.onEscape = () => {
+					this.session.discardVinciFreshFollowUp();
 					this.session.abortCompaction();
 				};
 				this.showStatusIndicator(new CompactionStatusIndicator(this.ui, event.reason, event.tokens));
@@ -3503,6 +3504,7 @@ export class InteractiveMode {
 				// Set up escape to abort retry
 				this.retryEscapeHandler = this.defaultEditor.onEscape;
 				this.defaultEditor.onEscape = () => {
+					this.session.discardVinciFreshFollowUp();
 					this.session.abortRetry();
 				};
 				this.showStatusIndicator(
@@ -3908,6 +3910,7 @@ export class InteractiveMode {
 	private async shutdown(options?: { fromSignal?: boolean }): Promise<void> {
 		if (this.isShuttingDown) return;
 		this.isShuttingDown = true;
+		this.session?.discardVinciFreshFollowUp?.();
 		// Keep signal handlers registered until terminal cleanup has completed.
 		// `signal-exit` checks the listener list during the same SIGTERM/SIGHUP
 		// dispatch and re-sends the signal if only its own listeners remain.
@@ -4415,8 +4418,11 @@ export class InteractiveMode {
 	 * Clear all queued messages and return their contents.
 	 * Clears both session queue and compaction queue.
 	 */
-	private clearAllQueues(): { steering: string[]; followUp: string[] } {
-		const { steering, followUp } = this.session.clearQueue();
+	private clearAllQueues(options?: { abort?: boolean; keepVinciFreshFollowUps?: boolean }): {
+		steering: string[];
+		followUp: string[];
+	} {
+		const { steering, followUp } = this.session.clearQueue(options?.keepVinciFreshFollowUps, options?.abort);
 		const compactionSteering = this.compactionQueuedMessages
 			.filter((msg) => msg.mode === "steer")
 			.map((msg) => msg.text);
@@ -4449,8 +4455,12 @@ export class InteractiveMode {
 		}
 	}
 
-	private restoreQueuedMessagesToEditor(options?: { abort?: boolean; currentText?: string }): number {
-		const { steering, followUp } = this.clearAllQueues();
+	private restoreQueuedMessagesToEditor(options?: {
+		abort?: boolean;
+		currentText?: string;
+		keepVinciFreshFollowUps?: boolean;
+	}): number {
+		const { steering, followUp } = this.clearAllQueues(options);
 		const allQueued = [...steering, ...followUp];
 		if (allQueued.length === 0) {
 			this.updatePendingMessagesDisplay();

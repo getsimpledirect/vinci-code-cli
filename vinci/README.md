@@ -103,7 +103,7 @@ or rewrites the archive. Dispatching either workflow requires its own authorizat
 | `extensions/vinci-todo.ts` | Stateful plan widget — progress, current step, and next step stay above the composer; approved work auto-continues unless Vinci has a real question; a repeated failed independent review pauses further mutations instead of reopening forever; `/todos` shows full detail |
 | `extensions/vinci-guard.ts` | Safety hook — blocks catastrophic commands and shell-based file writes; confirms destructive actions, **database schema changes/resets**, wholesale file overwrites that lose content, **reaches-the-real-world** actions, system changes, committing secrets, and protected-path writes |
 | `extensions/vinci-scope.ts` | Scope guardian — pauses Auto mode on consequential out-of-scope drift with Go-ahead / Skip / Explain: deletes, dependency/config changes, a lenient **LLM "is this in scope?" judge**, and broad-refactor volume. Its `ask_user` tool is reserved for material, destructive, external, costly, or sensitive decisions—not routine exploration |
-| `extensions/vinci-loopbreak.ts` | **Loop defense** — the fixation ladder (nudge → stronger teammate → stop-and-report) over identical repeats incl. edits/writes/meta-tools, with separate per-turn action (`TURN_CALL_CEILING`) and read-only lookup (`READ_ONLY_NAVIGATION_CEILING`) ceilings; repeat maps and budgets carry across mid-stream, RPC, and extension continuations, while a qualifying idle bare `continue` resets per-turn budgets and repeat state (keeping verification state); narration may reset the consecutive exploration streak but never the per-turn ceilings; invalid-call + truncated-write coaches; and a validated turn-stop (kill switch `VINCI_NO_TURNSTOP=1`) |
+| `extensions/vinci-loopbreak.ts` | **Loop defense** — the fixation ladder (nudge → stronger teammate → stop-and-report) over identical repeats incl. edits/writes/meta-tools, with separate per-turn action (`TURN_CALL_CEILING`) and read-only lookup (`READ_ONLY_NAVIGATION_CEILING`) ceilings; repeat maps and budgets carry across mid-stream, RPC, and extension continuations, while a qualifying idle bare `continue` resets per-turn budgets and repeat state (keeping verification state) and a terminal `continue` typed mid-stream after an action-cap stop is queued as one fresh turn; narration may reset the consecutive exploration streak but never the per-turn ceilings; invalid-call + truncated-write coaches; and a validated turn-stop (kill switch `VINCI_NO_TURNSTOP=1`) |
 | `extensions/vinci-undo.ts` | Safety net — per-agent-step file checkpoints + `/undo` (no git needed) |
 | `extensions/vinci-checkpoint.ts` | Durable task recovery — the session UUID is the task ID; write/edit/bash calls receive started/completed checkpoints, interrupted file state is inspected on resume, and exact completed or unsafe side effects are never blindly replayed; `/task-info` shows the resume command |
 | `extensions/vinci-preview.ts` | **`/preview`** — opens what Vinci built: a static site in the browser, or starts the app's dev server + opens the local URL (so a non-programmer can actually *see* the result) |
@@ -207,6 +207,12 @@ unverified changes, and `WAITING` names a needed decision with no unresolved req
 An unresolved required operation stays `BLOCKED` even if Vinci asks what to do next. The receipt
 and `/usage` show “Waiting for you” for `WAITING` and “Stopped — needs you” for `BLOCKED`; the editor
 shows the state name. See [verification states and continuation](docs/verification.md).
+
+After the 25-action limit stops a turn, type `continue` in the terminal. If the answer is still
+streaming, Vinci queues one fresh turn. Press Escape to interrupt and discard the queued `continue`.
+The fresh turn resets the action budget, lookup budget, and repeat tracking. Print and JSON modes
+report the action limit and recovery command on stderr.
+Resume with `vinci -p -c "continue"` using the same `--session-dir`.
 
 ## Run it
 

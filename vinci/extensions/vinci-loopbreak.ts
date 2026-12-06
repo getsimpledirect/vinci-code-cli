@@ -833,14 +833,21 @@ export function navigationLimitStopReason(ctx: { mode?: unknown }): string {
 }
 
 // The UI warning shown while the turn is still running. It names the same limit as the closing
-// stop sentence; it gives no continue remedy because a continue typed mid-stream keeps the budget.
+// stop sentence; it gives no continue remedy, which the stop sentence carries in the terminal.
 const ACTION_LIMIT_NOTE = `Vinci reached the limit of ${TURN_CALL_CEILING} actions for this turn — telling it to stop and answer. Press Escape if you want to step in.`;
 const NAVIGATION_LIMIT_NOTE = `Vinci reached the limit of ${READ_ONLY_NAVIGATION_CEILING} read-only lookups for this turn — telling it to stop and answer. Press Escape if you want to step in.`;
+
+interface ActionLimitStop {
+  limit: number;
+  continuePattern: RegExp;
+  turnstopSignal?: AbortSignal;
+}
 
 export default function (pi: ExtensionAPI) {
   installVinciUsageAccumulator(pi);
   let calls = 0; // total tool calls this user-turn
   let actionCalls = 0; // calls subject to the absolute ceiling; source navigation does not spend it
+  let actionLimitStop: ActionLimitStop | undefined;
   let readOnlyNavigationCalls = 0; // read-only shell calls; bounded by READ_ONLY_NAVIGATION_CEILING
   let interventions = 0; // loops broken this turn (escalates the response)
   let readOnlyStreak = 0; // reads/searches since the last edit/write (catches varied exploration spirals)
@@ -886,6 +893,7 @@ export default function (pi: ExtensionAPI) {
     if (!carryRepeats) {
       calls = 0;
       actionCalls = 0;
+      actionLimitStop = undefined;
       readOnlyNavigationCalls = 0;
       interventions = 0;
       readOnlyStreak = 0;
@@ -1068,8 +1076,14 @@ export default function (pi: ExtensionAPI) {
     // public-corpus call ceiling or a wall-clock timeout.
     if (TURNSTOP && hardBlocks >= 4 && !stopScheduled) {
       stopScheduled = true;
+      // The delayed abort must not interrupt a queued continue that has already started.
+      const cappedStop = actionLimitStop;
+      const stopCappedRun = cappedStop !== undefined && canTypeFreshTurnContinue(ctx);
+      const signal = stopCappedRun ? ctx.signal : undefined;
       setTimeout(() => {
         try {
+          if (stopCappedRun && (ctx.signal !== signal || signal?.aborted)) return;
+          if (cappedStop && signal) cappedStop.turnstopSignal = signal;
           ctx.abort();
         } catch {
           /* best-effort — the block already capped this call */
@@ -1377,13 +1391,15 @@ export default function (pi: ExtensionAPI) {
         return undefined;
       }
       if (tool === "bash") recordFinalizationRefusal(ctx, "ceiling", command, actionLimitStopReason(ctx));
-      return firmBlock(
+      actionLimitStop ??= { limit: TURN_CALL_CEILING, continuePattern: CONTINUEISH };
+      const blocked = firmBlock(
         ctx,
         ACTION_LIMIT_NOTE,
         `${STOP_AND_REPORT}\n\n(Action ${actionCalls} this turn — over the limit. Write your answer as plain text now; further non-navigation calls will also be blocked.)`,
         actionLimitStopReason(ctx),
         actionLimitStopReason(ctx),
       );
+      return { ...blocked, vinciActionLimitStop: actionLimitStop };
     }
     // A stronger check is the ratchet's upgrade path. Two attempts against one recorded verifier may
     // bypass reservations, but they still spend the ordinary action budget above. If neither attempt

@@ -150,8 +150,7 @@ The three fixes are the three flaws, in order. The shape is right; it leaks at e
 - **Per-turn limit stops** — when the action ceiling or the read-only navigation ceiling stops a
   turn, the **recorded** stop sentence (`actionLimitStopReason` / `navigationLimitStopReason`) names
   the limit reached (`TURN_CALL_CEILING` / `READ_ONLY_NAVIGATION_CEILING`). The live in-turn UI
-  warning omits the `continue` hint (because typing `continue` mid-stream carries
-  `streamingBehavior` and keeps the spent budget) and tells the user to press `Escape` to step in.
+  warning omits the `continue` hint and tells the user to press `Escape` to step in.
   The blocked tool call itself returns `actionLimitStopReason(ctx)` on `TURN_CALL_CEILING` and
   `firmBlock`'s default refusal (`"Vinci stopped a repeated action before it could run again."`) on
   `READ_ONLY_NAVIGATION_CEILING`, while the interactive terminal displays `"Vinci paused this action
@@ -162,9 +161,16 @@ The three fixes are the three flaws, in order. The shape is right; it leaks at e
   an idle bare `continue` starts a fresh turn in both the interactive terminal and print/JSON runs
   (whose prompts default to `source: "interactive"`), whereas a mid-stream `continue`
   (`streamingBehavior` set), an RPC `continue` (`source: "rpc"`), or an extension continuation keeps
-  the spent budget. A qualifying idle `continue` resets per-turn counters and repeat/fixation maps
+  the spent budget. The one exception is the interactive terminal after a `TURN_CALL_CEILING` stop:
+  a `continue` typed while the answer is still streaming is held until the capped run settles and is
+  then sent as one idle prompt, so it starts one fresh turn. `Escape` interrupts the run and discards
+  the held `continue`. A qualifying idle `continue` resets per-turn counters and repeat/fixation maps
   (`seen`, `lastResultSig`, `failedMutationCalls`, `recent`) while preserving `task` and
-  verification state (any non-extension, non-streaming input also clears stop latches).
+  verification state (any non-extension, non-streaming input also clears stop latches). Print (`-p`)
+  and JSON (`--mode json`) report only a `TURN_CALL_CEILING` stop on stderr with the recovery command
+  `vinci -p -c "continue"` (use the same `--session-dir`). A blocked run exits with code 3. JSON also
+  includes `vinciActionLimit` on the capped `agent_end`, with `limit` and `resumeCommand` fields. A
+  `READ_ONLY_NAVIGATION_CEILING` stop has no stderr cap diagnostic or JSON limit field.
 - **Source ownership** — `vinci-scope.ts` treats `node_modules` as read-only diagnostic evidence,
   blocks direct edits there, and mechanically appends bounded `git grep` evidence for tracked project
   imports, wrappers, and configuration before a project-level fix. A mutation is blocked until every

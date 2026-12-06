@@ -340,8 +340,10 @@ finalization) and read-only shell/search lookups (`READ_ONLY_NAVIGATION_CEILING`
 per-turn counters and repeat maps on a new non-extension, non-streaming prompt or a qualifying idle
 `continue` (`source === "interactive"` with no `streamingBehavior`, covering interactive `tui` and
 print/JSON runs, while mid-stream steers, RPC continues, and active-turn extension continuations keep
-their spent budget and repeat state; intra-turn successful mutations and changed results also clear
-repeat streaks). Helpful narration resets only the
+their spent budget and repeat state; the one exception is the interactive terminal after a
+`TURN_CALL_CEILING` stop: a `continue` typed while the answer is still streaming is held until the
+capped run settles and is then sent as one idle prompt, so it starts one fresh turn; intra-turn
+successful mutations and changed results also clear repeat streaks). Helpful narration resets only the
 consecutive read-only streak; it never refunds the per-turn ceilings. A talkative migration/rewrite
 loop is still a loop and must terminate deterministically. The exploration recovery steer is emitted
 once per streak: if the model ignores it and tries one more read, that blocked read cannot queue a
