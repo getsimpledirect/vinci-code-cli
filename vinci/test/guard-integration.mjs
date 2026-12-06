@@ -50,6 +50,10 @@ const vinciHome = join(runRoot, "vinci-home");
 mkdirSync(workspace);
 mkdirSync(vinciHome);
 const originalVinciHome = process.env.VINCI_HOME;
+const originalTrustFile = process.env.VINCI_TRUST_FILE;
+const originalBuildNetworkFile = process.env.VINCI_BUILD_NETWORK_FILE;
+process.env.VINCI_TRUST_FILE = join(runRoot, "vinci-trust.json");
+process.env.VINCI_BUILD_NETWORK_FILE = join(runRoot, "vinci-build-network.json");
 const selections = [];
 const notifications = [];
 let nextSelection;
@@ -2235,15 +2239,21 @@ try {
   check("node is not classified as network access", !guard.isShellNetworkCommand("node index.js"));
   check("vite build is not classified as network access", !guard.isShellNetworkCommand("vite build"));
 
-  // #9: a denied network prompt must be SCOPED to the denied class, NOT read as a session-wide network
-  // ban. The over-broad "do not reach the network another way" made the model refuse a later requested
-  // `git push` (a different network action that would itself prompt), claiming network was blocked.
-  nextSelection = "No, don't";
+  // #9 / #199: build-tools network ask has 3 choices ("No, don't download", "Yes, this once",
+  // "Always allow installs here"); default (No) blocks with a build-tools-scoped refusal.
+  nextSelection = "No, don't download";
   const deniedBuild = await toolCall("bash", { command: "npm install lodash" });
+  check(
+    "build-tools network ask offers No / Yes, this once / Always allow installs here",
+    JSON.stringify(selections.at(-1)?.options) === JSON.stringify(["No, don't download", "Yes, this once", "Always allow installs here"]),
+  );
   check("a denied build-tools network prompt is blocked", deniedBuild?.block === true);
   check("the build-tools deny is scoped to build tools, not a session-wide ban", /build tool/i.test(deniedBuild.reason) && /scoped/i.test(deniedBuild.reason));
   check("the build-tools deny says other actions (git push) are NOT blocked and will prompt", /git push/i.test(deniedBuild.reason) && /not blocked/i.test(deniedBuild.reason) && /prompt/i.test(deniedBuild.reason));
   check("the build-tools deny drops the over-broad 'reach the network another way' ban", !/reach the network another way/i.test(deniedBuild.reason));
+  nextSelection = undefined;
+  const escapedBuild = await toolCall("bash", { command: "npm install lodash" });
+  check("dismissing the build-tools network prompt (undefined) defaults to No and blocks", escapedBuild?.block === true);
   nextSelection = "No, don't";
   const deniedNet = await toolCall("bash", { command: "curl https://example.com/data.json" });
   check("a denied per-command network action is blocked", deniedNet?.block === true);
@@ -2287,10 +2297,66 @@ try {
       "deno cache main.ts",
     ].every((command) => guard.isShellNetworkCommand(command)),
   );
-  const networkCommand = { command: "npm install lodash" };
-  nextSelection = "Yes, allow it";
-  check("a confirmed network command is allowed once", await toolCall("bash", networkCommand) === undefined);
-  check("the network grant is signed and bound to the exact command", /^# vinci-security-grant:[a-f0-9]{32}:network:/.test(networkCommand.command));
+  // #199: "Yes, this once" grants only one invocation; "Always allow installs here" persists per project.
+  const onceCommand = { command: "npm install lodash" };
+  nextSelection = "Yes, this once";
+  check("'Yes, this once' allows the confirmed build-tools command", await toolCall("bash", onceCommand) === undefined);
+  check("the once-only network grant is signed and bound to the exact command", /^# vinci-security-grant:[a-f0-9]{32}:network:/.test(onceCommand.command));
+  check("'Yes, this once' does not persist per-project build-tools approval", !guard.isBuildNetworkTrusted(ctx.cwd));
+  const followUpOncePrompts = selections.length;
+  nextSelection = "No, don't download";
+  const followUpAfterOnce = await toolCall("bash", { command: "pip install requests" });
+  check(
+    "after 'Yes, this once', a second build-tool network command in the same session prompts again",
+    followUpAfterOnce?.block === true && selections.length === followUpOncePrompts + 1,
+  );
+
+  const alwaysBuildCommand = { command: "npm install lodash" };
+  nextSelection = "Always allow installs here";
+  check("'Always allow installs here' allows the build-tools command", await toolCall("bash", alwaysBuildCommand) === undefined);
+  check("the per-project network grant signs this invocation", /^# vinci-security-grant:[a-f0-9]{32}:network:/.test(alwaysBuildCommand.command));
+  check("'Always allow installs here' persists build-tools approval for this project", guard.isBuildNetworkTrusted(ctx.cwd));
+
+  // Subsequent build-tools commands in the same project stay unprompted (even across session_start).
+  for (const handler of handlers.session_start ?? []) await handler({}, ctx);
+  const afterResetPrompts = selections.length;
+  const postResetInstall = { command: "pip install requests" };
+  check(
+    "per-project build-tools approval survives session_start and signs the next install without prompting",
+    (await toolCall("bash", postResetInstall)) === undefined &&
+      selections.length === afterResetPrompts &&
+      /^# vinci-security-grant:[a-f0-9]{32}:network:/.test(postResetInstall.command),
+  );
+
+  // Per-project isolation: another project still prompts, and non-toolchain network commands still prompt.
+  const otherBuildProject = join(runRoot, "other-build-project");
+  mkdirSync(otherBuildProject);
+  const otherProjectPrompts = selections.length;
+  nextSelection = "No, don't download";
+  const otherProjectInstall = await toolCall("bash", { command: "npm install lodash" }, { ...ctx, cwd: otherBuildProject });
+  check(
+    "per-project build-tools approval does not leak to another project",
+    otherProjectInstall?.block === true && selections.length === otherProjectPrompts + 1 && !guard.isBuildNetworkTrusted(otherBuildProject),
+  );
+  const rawNetPrompts = selections.length;
+  nextSelection = "No, don't";
+  check(
+    "per-project build-tools approval does not bypass non-toolchain network prompts",
+    (await toolCall("bash", { command: "curl https://example.com" }))?.block === true && selections.length === rawNetPrompts + 1,
+  );
+
+  // /allowed inspects and can clear per-project build-tools approval; leave it re-approved for benign-list checks below.
+  nextSelection = "↺ Clear all — ask me again next time";
+  await commands.allowed.handler("", ctx);
+  check("/allowed clears per-project build-tools approval", !guard.isBuildNetworkTrusted(ctx.cwd));
+  const afterClearPrompts = selections.length;
+  nextSelection = "Always allow installs here";
+  check(
+    "after clearing via /allowed, the next build-tools install prompts again",
+    (await toolCall("bash", { command: "npm install lodash" })) === undefined &&
+      selections.length === afterClearPrompts + 1 &&
+      guard.isBuildNetworkTrusted(ctx.cwd),
+  );
 
   for (const command of [
     "rm -rf /",
@@ -3539,6 +3605,10 @@ try {
 } finally {
   if (originalVinciHome === undefined) delete process.env.VINCI_HOME;
   else process.env.VINCI_HOME = originalVinciHome;
+  if (originalTrustFile === undefined) delete process.env.VINCI_TRUST_FILE;
+  else process.env.VINCI_TRUST_FILE = originalTrustFile;
+  if (originalBuildNetworkFile === undefined) delete process.env.VINCI_BUILD_NETWORK_FILE;
+  else process.env.VINCI_BUILD_NETWORK_FILE = originalBuildNetworkFile;
   rmSync(runRoot, { recursive: true, force: true });
 }
 

@@ -9,8 +9,17 @@ import { dirname, join, resolve } from "node:path";
 const here = dirname(fileURLToPath(import.meta.url));
 // Point the store at a throwaway file BEFORE importing (the module reads VINCI_TRUST_FILE per call).
 const store = join(tmpdir(), `vinci-trust-it-${process.pid}.json`);
+const buildStore = join(tmpdir(), `vinci-build-network-it-${process.pid}.json`);
 process.env.VINCI_TRUST_FILE = store;
-const { isTrusted, addTrust, clearTrust } = await import(resolve(here, "../extensions/vinci-guard.ts"));
+process.env.VINCI_BUILD_NETWORK_FILE = buildStore;
+const {
+  isTrusted,
+  addTrust,
+  clearTrust,
+  isBuildNetworkTrusted,
+  addBuildNetworkTrust,
+  clearBuildNetworkTrust,
+} = await import(resolve(here, "../extensions/vinci-guard.ts"));
 
 let pass = 0;
 const check = (name, cond) => { assert.ok(cond, name); console.log(`  ✓ ${name}`); pass++; };
@@ -19,6 +28,7 @@ const projA = "/Users/x/projA";
 const projB = "/Users/x/projB";
 try {
   check("nothing trusted initially", !isTrusted(projA, "npm publish"));
+  check("no build-tools network trusted initially", !isBuildNetworkTrusted(projA));
 
   addTrust(projA, "npm publish");
   check("after 'always allow', the exact command is trusted", isTrusted(projA, "npm publish"));
@@ -42,8 +52,18 @@ try {
   clearTrust(projA);
   check("clearing project A removes its trust", !isTrusted(projA, "npm publish"));
   check("clearing project A leaves project B intact", isTrusted(projB, "vercel deploy"));
+
+  // Per-project build-tools network store (#199).
+  check("addBuildNetworkTrust succeeds for project A", addBuildNetworkTrust(projA) === true);
+  check("project A has build-tools network trust", isBuildNetworkTrusted(projA));
+  check("build-tools network trust does NOT leak to project B", !isBuildNetworkTrusted(projB));
+  addBuildNetworkTrust(projB);
+  clearBuildNetworkTrust(projA);
+  check("clearing build-tools network trust for A removes A", !isBuildNetworkTrusted(projA));
+  check("clearing build-tools network trust for A leaves B intact", isBuildNetworkTrusted(projB));
 } finally {
   rmSync(store, { force: true });
+  rmSync(buildStore, { force: true });
 }
 
 console.log(`\ntrust-integration: ${pass}/${pass} checks passed (real graduated-trust store)`);

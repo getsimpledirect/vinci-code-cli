@@ -19,16 +19,21 @@ const guard = await loader.import(resolve(here, "../extensions/vinci-guard.ts"),
 const runRoot = mkdtempSync(join(tmpdir(), "vinci-guard-trust-order-"));
 const workspace = join(runRoot, "project");
 const trustPath = join(runRoot, "vinci-trust.json");
+const buildNetworkPath = join(runRoot, "vinci-build-network.json");
 const originalTrustFile = process.env.VINCI_TRUST_FILE;
+const originalBuildNetworkFile = process.env.VINCI_BUILD_NETWORK_FILE;
 const originalSecurityNonce = process.env.VINCI_SECURITY_NONCE;
 const NO = "No, don't";
 const YES = "Yes, run it";
 const ALWAYS = "Always allow this exact command in this project";
 const ALLOW = "Yes, allow it";
+const NO_BUILD = "No, don't download";
+const ONCE_BUILD = "Yes, this once";
+const ALWAYS_BUILD = "Always allow installs here";
 const REMEMBER_NOTICE = "Got it — I'll remember that exact command in this project (/allowed to undo).";
 const SAVE_FAILED_NOTICE = "Couldn't save that always-allow grant — I'll ask again next time.";
 
-function createHarness({ riskyChoice = ALWAYS, deniedTitle, selectAfterAlwaysError } = {}) {
+function createHarness({ riskyChoice = ALWAYS, buildChoice = ALWAYS_BUILD, deniedTitle, selectAfterAlwaysError } = {}) {
   const handlers = {};
   const dialogs = [];
   const notifications = [];
@@ -48,11 +53,14 @@ function createHarness({ riskyChoice = ALWAYS, deniedTitle, selectAfterAlwaysErr
       async select(title, options) {
         if (selectAfterAlwaysError && choseAlways) throw selectAfterAlwaysError;
         dialogs.push({ title, options: [...options] });
+        if (deniedTitle && title.startsWith(`${deniedTitle}\n\n`)) {
+          return options.includes(NO_BUILD) ? NO_BUILD : NO;
+        }
         if (options.includes(ALWAYS)) {
           choseAlways = riskyChoice === ALWAYS;
           return riskyChoice;
         }
-        if (deniedTitle && title.startsWith(`${deniedTitle}\n\n`)) return NO;
+        if (options.includes(ALWAYS_BUILD)) return buildChoice;
         assert.ok(options.includes(ALLOW), `unexpected dialog: ${title}`);
         return ALLOW;
       },
@@ -77,6 +85,10 @@ function createHarness({ riskyChoice = ALWAYS, deniedTitle, selectAfterAlwaysErr
 
 function trustSnapshot() {
   return existsSync(trustPath) ? readFileSync(trustPath) : undefined;
+}
+
+function buildNetworkSnapshot() {
+  return existsSync(buildNetworkPath) ? readFileSync(buildNetworkPath) : undefined;
 }
 
 function assertOnlyTrust(command) {
@@ -357,6 +369,55 @@ const rows = [
       assert.equal(second.dialogs.length, 1, "C7: failed write means the user is asked again next time");
     },
   },
+  {
+    name: "R7",
+    message: "later refusal after 'Always allow installs here' leaves build-network trust unchanged (#199)",
+    async run() {
+      const command = "npm install -g typescript";
+      const harness = createHarness({ buildChoice: ALWAYS_BUILD, deniedTitle: "Vinci — this changes your computer" });
+      const before = buildNetworkSnapshot();
+      const result = await harness.toolCall(command);
+      assert.equal(result?.block, true, "R7: declined system change must block");
+      assert.deepEqual(
+        harness.dialogs.map(({ title }) => title.split("\n\n")[0]),
+        [
+          "Vinci — let builds reach the internet?",
+          "Vinci — this changes your computer",
+        ],
+        "R7: must ask build-tools network then system change",
+      );
+      assert.deepEqual(harness.dialogs[0].options, [NO_BUILD, ONCE_BUILD, ALWAYS_BUILD], "R7: build-tools ask offers 3 options");
+      assert.deepEqual(harness.dialogs[1].options, [NO, YES, ALWAYS], "R7: system change offers risky options");
+      assert.deepEqual(buildNetworkSnapshot(), before, "R7: later refusal must not save build-network trust");
+      assert.equal(guard.isBuildNetworkTrusted(workspace), false, "R7: build-network trust stays false");
+    },
+  },
+  {
+    name: "C8",
+    message: "'Always allow installs here' persists only after allow and warns if unwritable (#199)",
+    async run() {
+      const first = createHarness({ buildChoice: ALWAYS_BUILD });
+      assert.notEqual((await first.toolCall("npm install"))?.block, true, "C8: allowed install runs");
+      assert.equal(first.dialogs.length, 1, "C8: asks once");
+      assert.equal(guard.isBuildNetworkTrusted(workspace), true, "C8: project build-network trust persisted");
+      assert.equal(existsSync(trustPath), false, "C8: build-network trust must not modify vinci-trust.json");
+
+      const second = createHarness({ buildChoice: ONCE_BUILD });
+      assert.notEqual((await second.toolCall("pip install requests"))?.block, true, "C8: subsequent build tool skips prompt");
+      assert.equal(second.dialogs.length, 0, "C8: persisted build-network trust skips dialog on fresh harness");
+
+      rmSync(buildNetworkPath, { force: true });
+      const blockingFile = join(runRoot, "blocking-build-network");
+      writeFileSync(blockingFile, "blocker");
+      process.env.VINCI_BUILD_NETWORK_FILE = join(blockingFile, "vinci-build-network.json");
+      const failing = createHarness({ buildChoice: ALWAYS_BUILD });
+      assert.notEqual((await failing.toolCall("npm install"))?.block, true, "C8: allowed choice still lets command run when store unwritable");
+      assert.ok(
+        failing.notifications.some(({ level }) => level === "warning"),
+        "C8: unwritable build-network store must emit a warning",
+      );
+    },
+  },
 ];
 
 let failed = false;
@@ -365,9 +426,11 @@ try {
     try {
       // Reset persistent and in-memory fixture state INSIDE each independently caught row.
       rmSync(trustPath, { force: true });
+      rmSync(buildNetworkPath, { force: true });
       rmSync(workspace, { recursive: true, force: true });
       mkdirSync(workspace);
       process.env.VINCI_TRUST_FILE = trustPath;
+      process.env.VINCI_BUILD_NETWORK_FILE = buildNetworkPath;
       if (originalSecurityNonce === undefined) delete process.env.VINCI_SECURITY_NONCE;
       else process.env.VINCI_SECURITY_NONCE = originalSecurityNonce;
       await row.run();
@@ -381,6 +444,8 @@ try {
 } finally {
   if (originalTrustFile === undefined) delete process.env.VINCI_TRUST_FILE;
   else process.env.VINCI_TRUST_FILE = originalTrustFile;
+  if (originalBuildNetworkFile === undefined) delete process.env.VINCI_BUILD_NETWORK_FILE;
+  else process.env.VINCI_BUILD_NETWORK_FILE = originalBuildNetworkFile;
   if (originalSecurityNonce === undefined) delete process.env.VINCI_SECURITY_NONCE;
   else process.env.VINCI_SECURITY_NONCE = originalSecurityNonce;
   rmSync(runRoot, { recursive: true, force: true });
