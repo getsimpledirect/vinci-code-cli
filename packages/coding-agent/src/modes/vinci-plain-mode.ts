@@ -19,6 +19,7 @@ import type { AgentSession } from "../core/agent-session.ts";
 import type { AgentSessionRuntime } from "../core/agent-session-runtime.ts";
 import { noOpUIContext } from "../core/extensions/runner.ts";
 import { FooterDataProvider } from "../core/footer-data-provider.ts";
+import { VinciPlainStreamHold } from "../core/vinci-stream-mask.ts";
 import { vinciStripControlText } from "../utils/ansi.ts";
 import { openBrowser } from "../utils/open-browser.ts";
 import { isSupportedSignInUrl } from "./interactive/components/login-dialog.ts";
@@ -214,9 +215,15 @@ export async function runVinciPlainMode(runtime: AgentSessionRuntime, options: P
 			setVinciPromptState(undefined);
 		}
 	};
+	const streamHold = new VinciPlainStreamHold();
+	const writeStreamedChunk = (chunk: string) => {
+		if (!chunk) return;
+		lines.write(chunk.endsWith("\n") ? chunk.slice(0, -1) : chunk);
+	};
 	const bind = async () => {
 		const session = runtime.session;
 		unsubscribeSession?.();
+		streamHold.reset();
 		await session.bindExtensions({
 			mode: "tui",
 			uiContext: {
@@ -260,15 +267,36 @@ export async function runVinciPlainMode(runtime: AgentSessionRuntime, options: P
 			onError: (error) => lines.write(`Error - ${vinciStripControlText(error.error)}`),
 		});
 		unsubscribeSession = session.subscribe((event) => {
-			if (
-				event.type === "message_end" &&
-				event.message.role === "assistant" &&
-				event.message.stopReason !== "error"
-			) {
+			if (event.type === "message_start" && event.message.role === "assistant") {
+				streamHold.reset();
+				showState();
+				return;
+			}
+			if (event.type === "message_update" && event.message.role === "assistant") {
+				showState();
 				const answer = event.message.content
 					.flatMap((part) => (part.type === "text" ? [part.text] : []))
 					.join("\n");
-				if (answer) lines.write(vinciStripControlText(answer));
+				if (answer) writeStreamedChunk(streamHold.push(answer));
+				return;
+			}
+			if (event.type === "message_end" && event.message.role === "assistant") {
+				if (event.message.stopReason !== "error") {
+					const answer = event.message.content
+						.flatMap((part) => (part.type === "text" ? [part.text] : []))
+						.join("\n");
+					if (answer) {
+						writeStreamedChunk(
+							streamHold.finish(answer, {
+								cut: event.message.stopReason === "aborted" || event.message.stopReason === "length",
+							}),
+						);
+					} else {
+						streamHold.reset();
+					}
+				} else {
+					streamHold.reset();
+				}
 			}
 			showState();
 		});

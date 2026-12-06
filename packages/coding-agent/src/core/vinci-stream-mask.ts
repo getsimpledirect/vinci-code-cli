@@ -90,9 +90,9 @@
 import { createHash } from "node:crypto";
 import { types } from "node:util";
 import { vinciCanonicalToolName } from "@earendil-works/pi-agent-core";
-import { vinciNormaliseMaskText } from "../utils/ansi.ts";
+import { vinciHasControlString, vinciNormaliseMaskText, vinciStripControlText } from "../utils/ansi.ts";
 import { sanitizeBinaryOutput } from "../utils/shell.ts";
-import { vinciHasUnclosedPrivateKey, vinciMaskJson, vinciMaskSecrets } from "./vinci-mask-secrets.ts";
+import { vinciHasUnclosedPrivateKey, vinciMaskEnabled, vinciMaskJson, vinciMaskSecrets } from "./vinci-mask-secrets.ts";
 
 /** The most streamed lines an unclosed `${` holds back. */
 const INTERPOLATION_HOLD_LINES = 20;
@@ -1771,6 +1771,278 @@ export function vinciLineMayChange(line: string, insideBlock: boolean): boolean 
 	if (insideBlock) return true;
 	const trimmed = line.trimEnd();
 	return trimmed === "" || /[A-Za-z0-9+/=_-]$/.test(trimmed);
+}
+
+const TRAILING_AUTH_COLON = /\bauthorization\s*:\s*$/i;
+const TRAILING_B64_TOKEN = /([A-Za-z0-9+/_-]+={0,2})$/;
+const PURE_HEX_LINE = /^[0-9a-fA-F][0-9a-fA-F \t]*$/;
+const TRAILING_HEX_SPACED = /(?:^|[^0-9a-fA-F \t])[ \t]*([0-9a-fA-F][0-9a-fA-F \t]{14,}[0-9a-fA-F])$/;
+const CONTROL_STRING_CLOSED_RE =
+	/(?:\x1b\]|\x9d)[\s\S]*?(?:\x1b\\|\x07|\x9c)|(?:\x1b[PX^_]|[\x90\x98\x9e\x9f])[\s\S]*?(?:\x1b\\|\x9c)/g;
+const CONTROL_STRING_OPEN_RE = /\x1b[PX\]^_]|[\x90\x98\x9d\x9e\x9f]/;
+const MAX_HELD_CONTROL_STRING_BYTES = 4096;
+
+function countHexDigits(text: string): number {
+	let count = 0;
+	for (let i = 0; i < text.length; i++) {
+		if (isHexDigit(text[i])) count++;
+	}
+	return count;
+}
+
+/**
+ * Whether `line` ends in a long encoded-looking token (base64/base64url/hex statistics) or is a
+ * hex-only run that a later line could complete into an encoded secret or END-only private key (#209).
+ */
+function looksEncodedLine(line: string): boolean {
+	const trimmed = line.trimEnd();
+	if (!trimmed) return false;
+	if (PURE_HEX_LINE.test(trimmed)) {
+		if (countHexDigits(trimmed) >= 12 && /[0-9]/.test(trimmed)) return true;
+	}
+	const hexTail = TRAILING_HEX_SPACED.exec(trimmed);
+	if (hexTail && countHexDigits(hexTail[1]) >= 16 && /[0-9]/.test(hexTail[1])) {
+		return true;
+	}
+	const match = TRAILING_B64_TOKEN.exec(trimmed);
+	if (!match) return false;
+	const token = match[1];
+	if (token.length < 16) return false;
+	if (/^[0-9a-fA-F]{16,}$/.test(token) && /[0-9]/.test(token)) return true;
+	let upper = 0;
+	let lower = 0;
+	let digits = 0;
+	let b64Sym = 0;
+	for (let i = 0; i < token.length; i++) {
+		const c = token.charCodeAt(i);
+		if (c >= 65 && c <= 90) upper++;
+		else if (c >= 97 && c <= 122) lower++;
+		else if (c >= 48 && c <= 57) digits++;
+		else if (c === 43 || c === 47 || c === 61) b64Sym++;
+	}
+	if (digits > 0 && (upper > 0 || lower > 0 || b64Sym > 0)) return true;
+	return upper > 0 && (b64Sym > 0 || upper >= token.length * 0.35) && !token.includes("_");
+}
+
+function isEncodedRunContinuation(line: string): boolean {
+	const trimmed = line.trimEnd();
+	if (trimmed === "") return true;
+	if (/^[A-Za-z0-9+/=_-]+$/.test(trimmed)) return true;
+	return PURE_HEX_LINE.test(trimmed);
+}
+
+/**
+ * Narrowed screen-reader hold predicate (#209): inside open blocks/encoded runs, holds all lines
+ * (fallback); outside open blocks, holds only encoded-looking runs and trailing secret keys/schemes
+ * so ordinary unpunctuated markdown headings, bullets, and code lines release immediately.
+ */
+export function vinciScreenReaderLineMayChange(line: string, insideBlock: boolean): boolean {
+	if (insideBlock) return true;
+	const trimmed = line.trimEnd();
+	if (trimmed === "") return false;
+	if (TRAILING_SCHEME_KEYWORD.test(trimmed) || TRAILING_POTENTIAL_KEY.test(trimmed)) return true;
+	if (TRAILING_AUTH_COLON.test(trimmed)) return true;
+	return looksEncodedLine(trimmed);
+}
+
+function isTrailingKeyOrSchemeUnsafe(text: string, pos: number, limit: number): boolean {
+	if (pos <= 0 || pos > limit || text[pos - 1] !== "\n") return false;
+	const lineStart = pos >= 2 ? text.lastIndexOf("\n", pos - 2) + 1 : 0;
+	const trimmed = text.slice(lineStart, pos - 1).trimEnd();
+	if (trimmed === "") return false;
+	const rawNext = firstNonWsIndex(text, pos);
+	const nextNonWs = rawNext >= limit ? -1 : rawNext;
+	if (TRAILING_SCHEME_KEYWORD.test(trimmed)) {
+		if (nextNonWs < 0) return true;
+		if (/\bauthorization$/i.test(trimmed) && text[nextNonWs] === ":") return true;
+		if (/\b(?:bearer|basic|token)$/i.test(trimmed) && /[A-Za-z0-9._\-+/=]/.test(text[nextNonWs])) return true;
+	}
+	if (TRAILING_AUTH_COLON.test(trimmed)) {
+		if (nextNonWs < 0 || /[A-Za-z0-9._\-+/=]/.test(text[nextNonWs])) return true;
+	}
+	if (TRAILING_POTENTIAL_KEY.test(trimmed)) {
+		if (nextNonWs < 0 || text[nextNonWs] === ":" || text[nextNonWs] === "=") return true;
+	}
+	return false;
+}
+
+function screenReaderHoldCut(text: string): number {
+	const lastNl = text.lastIndexOf("\n");
+	if (lastNl < 0) return 0;
+
+	let keyBlock = false;
+	let interpDepth = 0;
+	let interpRunStart = -1;
+	let inEncodedRun = false;
+	let lastSafeEnd = 0;
+	let lineIndex = 0;
+	let lineStart = 0;
+
+	while (lineStart <= lastNl) {
+		const nl = text.indexOf("\n", lineStart);
+		if (nl < 0) break;
+		const lineText = text.slice(lineStart, nl);
+		const pos = nl + 1;
+		const index = lineIndex++;
+
+		if (lineText.includes("PRIVATE KEY")) {
+			KEY_BLOCK_MARKER.lastIndex = 0;
+			for (let match = KEY_BLOCK_MARKER.exec(lineText); match !== null; match = KEY_BLOCK_MARKER.exec(lineText)) {
+				keyBlock = match[1] === "BEGIN";
+			}
+			if (!keyBlock && vinciHasUnclosedPrivateKey(text.slice(0, pos))) {
+				keyBlock = true;
+			}
+		}
+
+		interpDepth = interpolationDepth(lineText, interpDepth);
+		if (interpDepth > 0 && interpRunStart < 0) interpRunStart = index;
+		if (interpDepth > 0 && (lineText.trim() === "" || index - interpRunStart >= INTERPOLATION_HOLD_LINES)) {
+			interpDepth = interpolationDepth(lineText, 0);
+			interpRunStart = interpDepth > 0 ? index : -1;
+		}
+		if (interpDepth === 0) interpRunStart = -1;
+
+		let closesEncodedWithEnd = false;
+		if (!keyBlock && interpDepth === 0) {
+			if (looksEncodedLine(lineText)) {
+				inEncodedRun = true;
+			} else if (inEncodedRun) {
+				if (lineText.includes("PRIVATE KEY") && PRIVATE_KEY_END.test(lineText)) {
+					inEncodedRun = false;
+					closesEncodedWithEnd = true;
+				} else if (!isEncodedRunContinuation(lineText)) {
+					inEncodedRun = false;
+				}
+			}
+		}
+
+		const insideOpenBlock = keyBlock || interpDepth > 0 || inEncodedRun;
+		if (!insideOpenBlock) {
+			const trimmed = lineText.trimEnd();
+			const blankInHeldRun = trimmed === "" && lastSafeEnd < lineStart;
+			const keyUnsafe = !closesEncodedWithEnd && isTrailingKeyOrSchemeUnsafe(text, pos, text.length);
+			if (!blankInHeldRun && !keyUnsafe) {
+				lastSafeEnd = pos;
+			}
+		}
+
+		lineStart = pos;
+	}
+
+	let end = lastSafeEnd;
+	for (;;) {
+		let next = end;
+		const angle = vinciOpenAngleLine(text, next);
+		if (angle >= 0 && angle < next) next = angle;
+		const value = vinciOpenValueLine(text, next);
+		if (value >= 0 && value < next) next = value;
+		if (next < end) {
+			while (next > 0) {
+				const prevStart = next >= 2 ? text.lastIndexOf("\n", next - 2) + 1 : 0;
+				const prevTrimmed = text.slice(prevStart, next - 1).trimEnd();
+				if (prevTrimmed === "" || isTrailingKeyOrSchemeUnsafe(text, next, next)) {
+					next = prevStart;
+					continue;
+				}
+				break;
+			}
+		}
+		if (next === end) return end;
+		end = next;
+	}
+}
+
+function hasOpenControlString(raw: string): boolean {
+	if (!vinciHasControlString(raw)) return false;
+	const withoutClosed = raw.replace(CONTROL_STRING_CLOSED_RE, "");
+	const open = CONTROL_STRING_OPEN_RE.exec(withoutClosed);
+	return open !== null && withoutClosed.length - open.index <= MAX_HELD_CONTROL_STRING_BYTES;
+}
+
+function nthNewlineEnd(text: string, lineCount: number): number {
+	if (lineCount <= 0) return 0;
+	let at = -1;
+	for (let i = 0; i < lineCount; i++) {
+		at = text.indexOf("\n", at + 1);
+		if (at < 0) return 0;
+	}
+	return at + 1;
+}
+
+function countLines(text: string, end: number): number {
+	let count = 0;
+	for (let i = 0; i < end; i++) {
+		if (text.charCodeAt(i) === 10) count++;
+	}
+	return count;
+}
+
+/**
+ * Incremental streaming hold buffer for screen-reader / plain output (#209): flushes settled
+ * ordinary lines promptly without waiting for end-of-answer while holding open blocks,
+ * encoded-looking runs, and open secret constructs until they can be masked whole.
+ */
+export class VinciPlainStreamHold {
+	private emittedRawLength = 0;
+	private lastRaw = "";
+	private readonly mask: (text: string) => string;
+	private readonly shouldMask: () => boolean;
+
+	constructor(options: { mask?: (text: string) => string; shouldMask?: () => boolean } = {}) {
+		this.mask = options.mask ?? vinciMaskSecrets;
+		this.shouldMask = options.shouldMask ?? vinciMaskEnabled;
+	}
+
+	reset(): void {
+		this.emittedRawLength = 0;
+		this.lastRaw = "";
+	}
+
+	push(raw: string): string {
+		if (!raw || raw === this.lastRaw) return "";
+		if (!raw.startsWith(this.lastRaw)) {
+			// Non-prefix edit cannot un-emit already printed stdout; advance past the common prefix.
+			this.emittedRawLength = Math.min(this.emittedRawLength, raw.length);
+		}
+		this.lastRaw = raw;
+		const tailRaw = raw.slice(this.emittedRawLength);
+		if (!tailRaw || !tailRaw.includes("\n") || hasOpenControlString(tailRaw)) return "";
+
+		const tail = vinciNormaliseMaskText(tailRaw);
+		const cut = screenReaderHoldCut(tail);
+		if (cut <= 0) return "";
+
+		let rawCut: number;
+		if (tail === tailRaw) {
+			rawCut = cut;
+		} else if (!vinciHasControlString(tailRaw)) {
+			rawCut = nthNewlineEnd(tailRaw, countLines(tail, cut));
+		} else if (cut === tail.lastIndexOf("\n") + 1) {
+			rawCut = tailRaw.lastIndexOf("\n") + 1;
+		} else {
+			return "";
+		}
+		if (rawCut <= 0) return "";
+
+		this.emittedRawLength += rawCut;
+		const settled = tail.slice(0, cut);
+		const output = this.shouldMask() ? this.mask(settled) : settled;
+		return vinciStripControlText(output);
+	}
+
+	finish(raw: string, options: { cut?: boolean } = {}): string {
+		if (raw.length < this.emittedRawLength) this.emittedRawLength = 0;
+		const tailRaw = raw.slice(this.emittedRawLength);
+		this.reset();
+		if (!tailRaw) return "";
+		const tail = vinciNormaliseMaskText(tailRaw);
+		if (!this.shouldMask()) return vinciStripControlText(tail);
+		if (options.cut && vinciOpenAngleLine(tail) >= 0) {
+			return vinciStripControlText(cutForm(tail, this.mask));
+		}
+		return vinciStripControlText(this.mask(tail));
+	}
 }
 
 /**
