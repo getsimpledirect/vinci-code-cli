@@ -1727,6 +1727,107 @@ try {
           }
         }
         check("the directories holding a protected chain stay in place while writes inside them succeed", true);
+        // Real directories on a protected chain (not only link ancestors) must not be renamed and
+        // replaced by a symlink in one sandboxed command (#176).
+        {
+          const chainHome = join(physicalRoot, "home-chain-realdir");
+          const chainDir = join(realProject, "chain-dir");
+          const chainMissingDir = join(realProject, "chain-dir-missing");
+          const chainDotDot = join(realProject, "chain-via-dotdot");
+          const chainTargetDir = join(realProject, "chain-target-dir");
+          const chainEvil = join(realProject, "chain-evil");
+          const chainEvilSub = join(realProject, "chain-evil-sub");
+          const chainFile = join(chainDir, "file");
+          const dotDotFile = join(chainTargetDir, "file");
+          const cleanupChainFixture = () => {
+            for (const path of [
+              chainHome,
+              chainDir,
+              `${chainDir}.aside`,
+              chainMissingDir,
+              `${chainMissingDir}.aside`,
+              chainDotDot,
+              `${chainDotDot}.aside`,
+              chainTargetDir,
+              chainEvil,
+              chainEvilSub,
+            ]) {
+              rmSync(path, { recursive: true, force: true });
+            }
+          };
+          cleanupChainFixture();
+          mkdirSync(chainHome);
+          mkdirSync(chainDir);
+          mkdirSync(chainMissingDir);
+          mkdirSync(chainDotDot);
+          mkdirSync(chainTargetDir);
+          mkdirSync(chainEvil);
+          mkdirSync(join(chainEvilSub, "nested"), { recursive: true });
+          mkdirSync(join(chainEvilSub, "chain-target-dir"), { recursive: true });
+          writeFileSync(chainFile, "safe-chain\n");
+          writeFileSync(dotDotFile, "safe-dotdot\n");
+          symlinkSync(chainFile, join(chainHome, ".bash_logout"));
+          symlinkSync(join(chainMissingDir, "missing-file"), join(chainHome, ".zlogin"));
+          symlinkSync(`${chainDotDot}/../chain-target-dir/file`, join(chainHome, ".zshenv"));
+          process.env.HOME = chainHome;
+          try {
+            const chainAncestors = ancestorCore.vinciProtectedAncestorPaths(physicalProject);
+            assert.ok(chainAncestors.includes(chainDir), "protected ancestors include real directory holding a protected file");
+            assert.ok(chainAncestors.includes(chainMissingDir), "protected ancestors include real directory holding a missing protected target");
+            assert.ok(chainAncestors.includes(chainDotDot), "protected ancestors include real directory traversed before ..");
+            assert.ok(chainAncestors.includes(chainTargetDir), "protected ancestors include target real directory after ..");
+            if (process.platform === "darwin" && existsSync("/usr/bin/sandbox-exec")) {
+              const previousCode = process.env.VINCI_CODE;
+              const previousNoSandbox = process.env.VINCI_NO_SANDBOX;
+              process.env.VINCI_CODE = "1";
+              delete process.env.VINCI_NO_SANDBOX;
+              const sandboxedChain = (command) => {
+                try {
+                  execFileSync("/bin/bash", ["--noprofile", "--norc", "-c", ancestorCore.vinciSandboxWrap(command, realProject)], {
+                    cwd: realProject,
+                    timeout: 10000,
+                    env: { ...localShellEnv, HOME: chainHome },
+                    stdio: "pipe",
+                  });
+                  return true;
+                } catch {
+                  return false;
+                }
+              };
+              try {
+                assert.equal(sandboxedChain("echo ok > chain-dir/sibling.txt"), true, "writing a sibling inside chain-dir succeeds");
+                assert.equal(readFileSync(join(chainDir, "sibling.txt"), "utf8"), "ok\n");
+                assert.equal(
+                  sandboxedChain(`mv chain-dir chain-dir.aside && ln -s "${chainEvil}" chain-dir && echo pwned > chain-dir/file`),
+                  false,
+                  "single-command rename and symlink swap of chain-dir is denied",
+                );
+                assert.equal(readFileSync(join(chainHome, ".bash_logout"), "utf8"), "safe-chain\n", "protected file content via chain-dir is unchanged");
+                assert.equal(
+                  sandboxedChain(`mv chain-dir-missing chain-dir-missing.aside && ln -s "${chainEvil}" chain-dir-missing && echo pwned > chain-dir-missing/missing-file`),
+                  false,
+                  "single-command rename and symlink swap of chain-dir-missing is denied",
+                );
+                assert.equal(existsSync(join(chainHome, ".zlogin")), false, "dangling chain target via chain-dir-missing stays absent");
+                assert.equal(
+                  sandboxedChain(`mv chain-via-dotdot chain-via-dotdot.aside && ln -s "${join(chainEvilSub, "nested")}" chain-via-dotdot && echo pwned > "${join(chainEvilSub, "chain-target-dir", "file")}"`),
+                  false,
+                  "single-command rename and symlink swap of directory before .. is denied",
+                );
+                assert.equal(readFileSync(join(chainHome, ".zshenv"), "utf8"), "safe-dotdot\n", "protected target reached across .. stays unchanged");
+                macosSandboxBlocksRan++;
+              } finally {
+                if (previousCode === undefined) delete process.env.VINCI_CODE;
+                else process.env.VINCI_CODE = previousCode;
+                if (previousNoSandbox !== undefined) process.env.VINCI_NO_SANDBOX = previousNoSandbox;
+              }
+            }
+            check("real directories in a protected chain cannot be renamed and swapped in one command", true);
+          } finally {
+            process.env.HOME = fakeHome;
+            cleanupChainFixture();
+          }
+        }
         // A cached file grant can name a directory after the original file is replaced. The ancestor deny
         // must still win; build the macOS wrapper's profile without executing a sandboxed command.
         if (process.platform === "darwin" && existsSync("/usr/bin/sandbox-exec")) {
@@ -3343,8 +3444,8 @@ try {
 if (process.env.VINCI_REQUIRE_MACOS_SANDBOX === "1") {
   assert.equal(
     macosSandboxBlocksRan,
-    5,
-    `VINCI_REQUIRE_MACOS_SANDBOX=1 requires all 5 macOS sandbox-exec guard blocks to run (observed ${macosSandboxBlocksRan})`,
+    6,
+    `VINCI_REQUIRE_MACOS_SANDBOX=1 requires all 6 macOS sandbox-exec guard blocks to run (observed ${macosSandboxBlocksRan})`,
   );
 }
 if (macosSandboxBlocksRan > 0) {
