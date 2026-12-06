@@ -1783,12 +1783,29 @@ const CONTROL_STRING_OPEN_RE = /\x1b[PX\]^_]|[\x90\x98\x9d\x9e\x9f]/;
 const CONTROL_PRE_STRIP_RE = /(?:\x00|\p{Cf}|\u034f)/gu;
 const FAST_MASK_NORMALISE_RE = /(?:[\x00-\x08\x0b-\x1f\x7f-\x9f\p{Cf}]|\u034f)/u;
 
-function countHexDigits(text: string): number {
-	let count = 0;
-	for (let i = 0; i < text.length; i++) {
-		if (isHexDigit(text[i])) count++;
+function isHexBufferPrintableAscii(hex: string): boolean {
+	for (const phase of [0, 1]) {
+		let candidate = hex.slice(phase);
+		if (candidate.length % 2 === 1) candidate = candidate.slice(0, -1);
+		if (candidate.length < 8) continue;
+		let printable = true;
+		for (let i = 0; i < candidate.length; i += 2) {
+			const byte = Number.parseInt(candidate.slice(i, i + 2), 16);
+			if (!((byte >= 0x20 && byte <= 0x7e) || byte === 0x09 || byte === 0x0a || byte === 0x0d)) {
+				printable = false;
+				break;
+			}
+		}
+		if (printable) return true;
 	}
-	return count;
+	return false;
+}
+
+function isPlausibleHexRun(text: string): boolean {
+	const hex = text.replace(/[^0-9a-fA-F]/g, "");
+	if (hex.length < 8 || !/[0-9]/.test(hex)) return false;
+	if (/[a-fA-F]/.test(hex) || hex.length >= 12) return true;
+	return isHexBufferPrintableAscii(hex);
 }
 
 /**
@@ -1832,6 +1849,7 @@ function isSlashSeparatedPath(token: string, upperCount: number, digitCount: num
 function isEncodedBase64Token(token: string, minLength: number): boolean {
 	if (token.length < minLength) return false;
 	if (/^[0-9a-fA-F]{16,}$/.test(token) && /[0-9]/.test(token)) return true;
+	if (token.length >= 12 && decodesToPrintableAsciiBase64(token)) return true;
 	let upper = 0;
 	let lower = 0;
 	let digits = 0;
@@ -1844,7 +1862,6 @@ function isEncodedBase64Token(token: string, minLength: number): boolean {
 		else if (c === 43 || c === 47 || c === 61) b64Sym++;
 	}
 	if (isSlashSeparatedPath(token, upper, digits)) return false;
-	if (token.length >= 12 && decodesToPrintableAsciiBase64(token)) return true;
 	if (digits > 0 && (upper > 0 || lower > 0 || b64Sym > 0)) return true;
 	if (minLength <= 12) return upper >= token.length * 0.5;
 	return upper > 0 && !token.includes("_") && (b64Sym > 0 || upper >= token.length * 0.35);
@@ -1858,18 +1875,12 @@ function isEncodedBase64Token(token: string, minLength: number): boolean {
 function looksEncodedLine(line: string): boolean {
 	const trimmed = line.trim();
 	if (!trimmed) return false;
-	if (PURE_HEX_LINE.test(trimmed)) {
-		const hexDigits = countHexDigits(trimmed);
-		if (hexDigits >= 8 && /[0-9]/.test(trimmed) && (/[a-fA-F]/.test(trimmed) || hexDigits >= 12)) {
-			return true;
-		}
+	if (PURE_HEX_LINE.test(trimmed) && isPlausibleHexRun(trimmed)) {
+		return true;
 	}
 	const hexTail = TRAILING_HEX_SPACED.exec(trimmed);
-	if (hexTail) {
-		const hexDigits = countHexDigits(hexTail[1]);
-		if (hexDigits >= 8 && /[0-9]/.test(hexTail[1]) && (/[a-fA-F]/.test(hexTail[1]) || hexDigits >= 12)) {
-			return true;
-		}
+	if (hexTail && isPlausibleHexRun(hexTail[1])) {
+		return true;
 	}
 	if (/^[A-Za-z0-9+/]+={0,2}$/.test(trimmed) && isEncodedBase64Token(trimmed, 12)) {
 		return true;
@@ -1882,7 +1893,8 @@ function isEncodedRunContinuation(line: string): boolean {
 	const trimmed = line.trim();
 	if (trimmed === "") return true;
 	if (/^[A-Za-z0-9+/=_-]+$/.test(trimmed)) return true;
-	return PURE_HEX_LINE.test(trimmed);
+	if (PURE_HEX_LINE.test(trimmed)) return true;
+	return /^[A-Za-z0-9+/= \t]+$/.test(trimmed) && /[0-9+/=]/.test(trimmed);
 }
 
 /**

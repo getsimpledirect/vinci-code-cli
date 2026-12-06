@@ -276,6 +276,7 @@ describe("issue #209: screen-reader streaming hold buffer", () => {
 			"return nextValue",
 			"",
 			"deadbeefcafebabe",
+			"20261205",
 		]) {
 			expect(vinciScreenReaderLineMayChange(line, false), `outside block: ${JSON.stringify(line)}`).toBe(false);
 			expect(vinciScreenReaderLineMayChange(line, true), `inside block: ${JSON.stringify(line)}`).toBe(true);
@@ -287,10 +288,12 @@ describe("issue #209: screen-reader streaming hold buffer", () => {
 			"MIIEpAIBAAKC",
 			"aGhnaHBfaGhoaGhoaGho",
 			"aGE_aGhnaHBfaGhoaGho",
+			"ampqampqaGE/ampqampq",
 			"c2stYW50LTEyMzQ1Njc4OTAxMjM0NTY3",
 			"VE9LRU49YWJjZGVm",
 			"QUtJQVFRUVFRUVFRUVFRUVFRUVE",
 			"544f4b45",
+			"5041535357",
 			"736b2d616e742d3132333435",
 			"736b 2d61 6e74 2d31",
 			"prefix: 736b 2d61 6e74 2d31",
@@ -395,7 +398,38 @@ describe("issue #209: screen-reader streaming hold buffer", () => {
 		const mutatedOut = hold.push(mutated) + hold.finish(mutated);
 		expect(mutatedOut).not.toContain("supersecret123456");
 
-		// 9. Clobbered END inside BEGIN block keeps holding until real END.
+		// 9. Slash-containing base64 (ampqampqaGE/ampqampq) and 10-digit all-numeric ASCII hex (5041535357 = PASSW).
+		const slashB64 = Buffer.from("jjjjjjha?jjjjjjghp_jjjjjjjjjjjjjjjjjjjj").toString("base64");
+		const slashLine1 = `${slashB64.slice(0, 20)}\n`;
+		const slashFull = `${slashLine1}${slashB64.slice(20)}\nDone.\n`;
+		hold.reset();
+		expect(hold.push(slashLine1)).toBe("");
+		const slashOut = hold.push(slashFull) + hold.finish(slashFull);
+		expect(slashOut).not.toContain(slashB64.slice(0, 20));
+		expect(slashOut).toBe(vinciMaskSecrets(slashFull));
+
+		const numericHex = Buffer.from("PASSWORD=zq8v3kxw2p9m1234").toString("hex");
+		const numericHexLine1 = `${numericHex.slice(0, 10)}\n`;
+		const numericHexFull = `${numericHexLine1}${numericHex.slice(10)}\nDone.\n`;
+		hold.reset();
+		expect(hold.push(numericHexLine1)).toBe("");
+		const numericHexOut = hold.push(numericHexFull) + hold.finish(numericHexFull);
+		expect(numericHexOut).not.toContain(numericHex.slice(0, 10));
+		expect(numericHexOut).toBe(vinciMaskSecrets(numericHexFull));
+
+		// 10. END-only continuation with mid-line spaces stays held until END.
+		hold.reset();
+		const midSpaced1 = "MIIEpAIBAAKCAQEA1234567890abcdef\n";
+		const midSpaced2 = "ODkw MTIz NDU=\n";
+		const midSpacedEnd = "-----END PRIVATE KEY-----\n";
+		expect(hold.push(midSpaced1)).toBe("");
+		expect(hold.push(midSpaced1 + midSpaced2)).toBe("");
+		const midSpacedOut =
+			hold.push(midSpaced1 + midSpaced2 + midSpacedEnd) + hold.finish(midSpaced1 + midSpaced2 + midSpacedEnd);
+		expect(midSpacedOut).not.toContain("MIIEpAIBAAKCAQEA1234567890abcdef");
+		expect(midSpacedOut).toContain("‹redacted› -----END PRIVATE KEY-----");
+
+		// 11. Clobbered END inside BEGIN block keeps holding until real END.
 		hold.reset();
 		const clobberedSecret = "MIIEpAIBAAKCAQEA1234567890abcdef";
 		let acc = "-----BEGIN RSA PRIVATE KEY-----\n";
