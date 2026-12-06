@@ -1,11 +1,12 @@
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { getOverflowPatterns, isContextOverflow } from "@earendil-works/pi-ai";
 import { Container, Markdown, type MarkdownTheme, Spacer, Text } from "@earendil-works/pi-tui";
+import { vinciPlainPresentation } from "../../../../../../vinci/extensions/lib/cli-presentation.ts";
 import { formatVinciRecoveryMessage, getVinciRecoveryGuidance } from "../../../core/auth-guidance.ts";
 import { vinciMaskSecrets } from "../../../core/vinci-mask-secrets.ts";
 import { VinciIncrementalMasker } from "../../../core/vinci-stream-mask.ts";
 import { vinciStripControlText } from "../../../utils/ansi.ts";
-import { getMarkdownTheme, theme } from "../theme/theme.ts";
+import { getMarkdownTheme, isNoColorTheme, theme } from "../theme/theme.ts";
 
 // [vinci] raw provider error JSON (a 400/429/500, a socket error) alarms a non-programmer for nothing
 // ("spoiling the fun"). Under VINCI_CODE we replace the KNOWN, non-actionable-as-raw-text categories
@@ -192,6 +193,10 @@ export class AssistantMessageComponent extends Container {
 	override render(width: number): string[] {
 		const lines = super.render(width);
 		if (this.hasToolCalls || lines.length === 0) {
+			return lines;
+		}
+		// [vinci] Omit OSC 133 zone marks in plain/screen-reader presentation (#194).
+		if (isNoColorTheme() || (process.env.VINCI_CODE === "1" && vinciPlainPresentation())) {
 			return lines;
 		}
 

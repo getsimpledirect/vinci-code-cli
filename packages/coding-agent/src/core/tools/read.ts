@@ -145,8 +145,10 @@ function formatCompactReadCall(
 ): string {
 	const expandHint = theme.fg("dim", ` (${keyText("app.tools.expand")} to expand)`);
 	if (classification.kind === "skill") {
+		// [vinci] Omit raw SGR bold escapes when theme color mode is none (#194).
+		const skillLabel = theme.getColorMode() === "none" ? "[skill] " : `\x1b[1m[skill]\x1b[22m `;
 		return (
-			theme.fg("customMessageLabel", `\x1b[1m[skill]\x1b[22m `) +
+			theme.fg("customMessageLabel", skillLabel) +
 			theme.fg("customMessageText", classification.label) +
 			formatReadLineRange(args, theme) +
 			expandHint

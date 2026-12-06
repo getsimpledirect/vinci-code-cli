@@ -521,7 +521,9 @@ export class Editor implements Component, Focusable {
 		// Emit hardware cursor marker when focused so TUI can position the
 		// hardware cursor for IME candidate-window placement even while
 		// autocomplete (e.g. slash-command menu) is visible.
-		const emitCursorMarker = this.focused;
+		// [vinci] Omit cursor marker and inverse fake cursor in append-only/plain mode.
+		const plain = this.tui.appendOnly;
+		const emitCursorMarker = this.focused && !plain;
 
 		for (const layoutLine of visibleLines) {
 			let displayText = layoutLine.text;
@@ -529,7 +531,7 @@ export class Editor implements Component, Focusable {
 			let cursorInPadding = false;
 
 			// Add cursor if this line has it
-			if (layoutLine.hasCursor && layoutLine.cursorPos !== undefined) {
+			if (layoutLine.hasCursor && layoutLine.cursorPos !== undefined && !plain) {
 				const before = displayText.slice(0, layoutLine.cursorPos);
 				const after = displayText.slice(layoutLine.cursorPos);
 

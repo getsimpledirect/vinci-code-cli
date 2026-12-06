@@ -58,6 +58,7 @@ import {
 	runVinciWelcome,
 	type VinciWelcomeChoice,
 } from "../../../../../vinci/extensions/lib/cli-look.ts";
+import { vinciPlainPresentation } from "../../../../../vinci/extensions/lib/cli-presentation.ts";
 import { groupVinciModels } from "../../../../../vinci/extensions/lib/model-catalogue.ts";
 import { getVinciVersion } from "../../../../../vinci/extensions/lib/product-version.ts";
 import { setVinciConnection, setVinciPromptState } from "../../../../../vinci/extensions/lib/ui-state.ts";
@@ -418,9 +419,17 @@ export interface InteractiveModeOptions {
 	/** Force verbose startup (overrides quietStartup setting) */
 	verbose?: boolean;
 	vinciWelcome?: boolean;
+	/** [vinci] Force plain/append-only output without escape sequences or repaints (#194). */
+	plain?: boolean;
 }
 
 export class InteractiveMode {
+	private static restoreEditorComponent(self: InteractiveMode, editor: Component = self.editor as Component): void {
+		self.editorContainer.clear();
+		if (!self.plainMode && editor) {
+			self.editorContainer.addChild(editor);
+		}
+	}
 	private runtimeHost: AgentSessionRuntime;
 	private ui: TUI;
 	private loadedResourcesContainer: Container;
@@ -538,6 +547,7 @@ export class InteractiveMode {
 	private customHeader: (Component & { dispose?(): void }) | undefined = undefined;
 
 	private options: InteractiveModeOptions;
+	private readonly plainMode: boolean;
 	private readonly copyOnSelectEnvValue: string | undefined;
 	private autoTrustOnReloadCwd: string | undefined;
 	private themeController: InteractiveThemeController;
@@ -569,14 +579,16 @@ export class InteractiveMode {
 			await this.rebindCurrentSession({ renderBeforeBind: true });
 		});
 		this.version = VERSION;
+		this.plainMode = options.plain ?? (process.env.VINCI_CODE === "1" && vinciPlainPresentation());
 		const terminal = options.terminal ?? new ProcessTerminal();
-		const showHardwareCursor = this.settingsManager.getShowHardwareCursor();
+		const showHardwareCursor = this.plainMode ? false : this.settingsManager.getShowHardwareCursor();
 		const tuiMode = options.tuiMode ?? this.settingsManager.getTuiMode();
 		const copyOnSelect =
 			options.copyOnSelect ??
 			resolveCopyOnSelect(tuiMode, this.settingsManager.getCopyOnSelect(), this.copyOnSelectEnvValue);
-		this.ui =
-			tuiMode === "fullscreen"
+		this.ui = this.plainMode
+			? new TUI(terminal, false, { appendOnly: true })
+			: tuiMode === "fullscreen"
 				? new TuiAltScreen(terminal, showHardwareCursor, {
 						copyOnSelect,
 						// [vinci] Keep ported line semantics and modal input unchanged in plain pi.
@@ -676,6 +688,7 @@ export class InteractiveMode {
 			this.settingsManager,
 			(message) => this.showError(message),
 			() => this.updateEditorBorderColor(),
+			{ plain: this.plainMode },
 		);
 	}
 
@@ -926,13 +939,19 @@ export class InteractiveMode {
 		this.ui.addChild(this.loadedResourcesContainer);
 
 		this.ui.addChild(this.chatContainer);
-		this.ui.addChild(this.pendingMessagesContainer);
-		this.ui.addChild(this.statusContainer);
-		this.renderWidgets(); // Initialize with default spacer
-		this.ui.addChild(this.widgetContainerAbove);
-		this.ui.addChild(this.editorContainer);
-		this.ui.addChild(this.widgetContainerBelow);
-		this.ui.addChild(this.footer);
+		if (this.plainMode) {
+			// [vinci] Keep editorContainer mounted for dialogs/selectors, but empty at rest to avoid append-only shifts.
+			this.editorContainer.clear();
+			this.ui.addChild(this.editorContainer);
+		} else {
+			this.ui.addChild(this.pendingMessagesContainer);
+			this.ui.addChild(this.statusContainer);
+			this.renderWidgets(); // Initialize with default spacer
+			this.ui.addChild(this.widgetContainerAbove);
+			this.ui.addChild(this.editorContainer);
+			this.ui.addChild(this.widgetContainerBelow);
+			this.ui.addChild(this.footer);
+		}
 		this.ui.setFocus(this.editor);
 
 		this.setupKeyHandlers();
@@ -1017,7 +1036,7 @@ export class InteractiveMode {
 			this.headerContainer.addChild(new Spacer(1));
 		} else {
 			// Minimal header when silenced
-			this.builtInHeader = new Text("", 0, 0);
+			this.builtInHeader = new Text(this.plainMode ? "Ready" : "", 0, 0);
 			this.headerContainer.addChild(this.builtInHeader);
 		}
 		this.ui.requestRender();
@@ -1030,17 +1049,19 @@ export class InteractiveMode {
 		// Render initial messages AFTER showing loaded resources
 		this.renderInitialMessages();
 
-		// Set up theme file watcher
-		onThemeChange(() => {
-			this.ui.invalidate();
-			this.updateEditorBorderColor();
-			this.ui.requestRender();
-		});
+		if (!this.plainMode) {
+			// Set up theme file watcher
+			onThemeChange(() => {
+				this.ui.invalidate();
+				this.updateEditorBorderColor();
+				this.ui.requestRender();
+			});
 
-		// Set up git branch watcher (uses provider instead of footer)
-		this.footerDataProvider.onBranchChange(() => {
-			this.ui.requestRender();
-		});
+			// Set up git branch watcher (uses provider instead of footer)
+			this.footerDataProvider.onBranchChange(() => {
+				this.ui.requestRender();
+			});
+		}
 
 		// Initialize available provider count for footer display
 		await this.updateAvailableProviderCount();
@@ -1050,6 +1071,7 @@ export class InteractiveMode {
 	 * Update terminal title with session name and cwd.
 	 */
 	private updateTerminalTitle(): void {
+		if (this.plainMode) return;
 		const cwdBasename = path.basename(this.sessionManager.getCwd());
 		const sessionName = this.sessionManager.getSessionName();
 		if (sessionName) {
@@ -1880,8 +1902,10 @@ export class InteractiveMode {
 						return { cancelled: true };
 					}
 
-					this.chatContainer.clear();
-					this.renderInitialMessages();
+					if (!this.plainMode) {
+						this.chatContainer.clear();
+						this.renderInitialMessages();
+					}
 					if (result.editorText && !this.editor.getText().trim()) {
 						this.editor.setText(result.editorText);
 					}
@@ -2054,6 +2078,10 @@ export class InteractiveMode {
 	}
 
 	private showStatusIndicator(indicator: StatusIndicator): void {
+		if (this.plainMode) {
+			indicator.dispose();
+			return;
+		}
 		this.activeStatusIndicator?.dispose();
 		this.activeStatusIndicator = indicator;
 		this.statusContainer.clear();
@@ -2403,7 +2431,9 @@ export class InteractiveMode {
 			setWidget: (key, content, options) => this.setExtensionWidget(key, content, options),
 			setFooter: (factory) => this.setExtensionFooter(factory),
 			setHeader: (factory) => this.setExtensionHeader(factory),
-			setTitle: (title) => this.ui.terminal.setTitle(title),
+			setTitle: (title) => {
+				if (!this.plainMode) this.ui.terminal.setTitle(title);
+			},
 			custom: (factory, options) => this.showExtensionCustom(factory, options),
 			// [vinci] Let raw-input extensions yield overlay and editor-replacing modal focus.
 			isOverlayActive: () =>
@@ -2508,8 +2538,7 @@ export class InteractiveMode {
 	 */
 	private hideExtensionSelector(): void {
 		this.extensionSelector?.dispose();
-		this.editorContainer.clear();
-		this.editorContainer.addChild(this.editor);
+		InteractiveMode.restoreEditorComponent(this);
 		this.extensionSelector = undefined;
 		this.ui.setFocus(this.editor);
 		this.ui.requestRender();
@@ -2604,8 +2633,7 @@ export class InteractiveMode {
 	 */
 	private hideExtensionInput(): void {
 		this.extensionInput?.dispose();
-		this.editorContainer.clear();
-		this.editorContainer.addChild(this.editor);
+		InteractiveMode.restoreEditorComponent(this);
 		this.extensionInput = undefined;
 		this.ui.setFocus(this.editor);
 		this.ui.requestRender();
@@ -2644,8 +2672,7 @@ export class InteractiveMode {
 	 * Hide the extension editor.
 	 */
 	private hideExtensionEditor(): void {
-		this.editorContainer.clear();
-		this.editorContainer.addChild(this.editor);
+		InteractiveMode.restoreEditorComponent(this);
 		this.extensionEditor = undefined;
 		this.ui.setFocus(this.editor);
 		this.ui.requestRender();
@@ -2716,7 +2743,9 @@ export class InteractiveMode {
 			this.editor = this.defaultEditor;
 		}
 
-		this.editorContainer.addChild(this.editor as Component);
+		if (!this.plainMode) {
+			this.editorContainer.addChild(this.editor as Component);
+		}
 		this.ui.setFocus(this.editor as Component);
 		this.ui.requestRender();
 	}
@@ -2759,8 +2788,7 @@ export class InteractiveMode {
 		}
 
 		const restoreEditor = () => {
-			this.editorContainer.clear();
-			this.editorContainer.addChild(this.editor);
+			InteractiveMode.restoreEditorComponent(this);
 			this.editor.setText(savedText);
 			this.ui.setFocus(this.editor);
 			this.ui.requestRender();
@@ -3179,7 +3207,7 @@ export class InteractiveMode {
 		switch (event.type) {
 			case "agent_start":
 				this.pendingTools.clear();
-				if (this.settingsManager.getShowTerminalProgress()) {
+				if (!this.plainMode && this.settingsManager.getShowTerminalProgress()) {
 					this.ui.terminal.setProgress(true);
 				}
 				// Restore main escape handler if retry handler is still active
@@ -3234,58 +3262,69 @@ export class InteractiveMode {
 					this.updatePendingMessagesDisplay();
 					this.ui.requestRender();
 				} else if (event.message.role === "assistant") {
-					this.streamingComponent = new AssistantMessageComponent(
-						undefined,
-						this.hideThinkingBlock,
-						this.getMarkdownThemeWithSettings(),
-						this.hiddenThinkingLabel,
-						this.outputPad,
-					);
 					this.streamingMessage = event.message;
-					this.chatContainer.addChild(this.streamingComponent);
-					this.streamingComponent.updateContent(this.streamingMessage);
-					this.ui.requestRender();
+					if (!this.plainMode) {
+						this.streamingComponent = new AssistantMessageComponent(
+							undefined,
+							this.hideThinkingBlock,
+							this.getMarkdownThemeWithSettings(),
+							this.hiddenThinkingLabel,
+							this.outputPad,
+						);
+						this.chatContainer.addChild(this.streamingComponent);
+						this.streamingComponent.updateContent(this.streamingMessage);
+						this.ui.requestRender();
+					}
 				}
 				break;
 
 			case "message_update":
-				if (this.streamingComponent && event.message.role === "assistant") {
-					this.streamingMessage = event.message;
-					this.streamingComponent.updateContent(this.streamingMessage);
+				if (event.message.role === "assistant") {
+					if (this.plainMode) {
+						this.streamingMessage = event.message;
+						break;
+					}
+					if (this.streamingComponent) {
+						this.streamingMessage = event.message;
+						this.streamingComponent.updateContent(this.streamingMessage);
 
-					for (const content of this.streamingMessage.content) {
-						if (content.type === "toolCall") {
-							if (!this.pendingTools.has(content.id)) {
-								const component = new ToolExecutionComponent(
-									content.name,
-									content.id,
-									content.arguments,
-									{
-										showImages: this.settingsManager.getShowImages(),
-										imageWidthCells: this.settingsManager.getImageWidthCells(),
-									},
-									this.getRegisteredToolDefinition(content.name),
-									this.ui,
-									this.sessionManager.getCwd(),
-								);
-								component.setExpanded(this.toolOutputExpanded);
-								this.chatContainer.addChild(component);
-								this.pendingTools.set(content.id, component);
-							} else {
-								const component = this.pendingTools.get(content.id);
-								if (component) {
-									component.updateArgs(content.arguments);
+						for (const content of this.streamingMessage.content) {
+							if (content.type === "toolCall") {
+								if (!this.pendingTools.has(content.id)) {
+									const component = new ToolExecutionComponent(
+										content.name,
+										content.id,
+										content.arguments,
+										{
+											showImages: this.settingsManager.getShowImages(),
+											imageWidthCells: this.settingsManager.getImageWidthCells(),
+										},
+										this.getRegisteredToolDefinition(content.name),
+										this.ui,
+										this.sessionManager.getCwd(),
+									);
+									component.setExpanded(this.toolOutputExpanded);
+									this.chatContainer.addChild(component);
+									this.pendingTools.set(content.id, component);
+								} else {
+									const component = this.pendingTools.get(content.id);
+									if (component) {
+										component.updateArgs(content.arguments);
+									}
 								}
 							}
 						}
+						this.ui.requestRender();
 					}
-					this.ui.requestRender();
 				}
 				break;
 
 			case "message_end":
 				if (event.message.role === "user") break;
-				if (this.streamingComponent && event.message.role === "assistant") {
+				if (
+					(this.streamingComponent || (this.plainMode && this.streamingMessage)) &&
+					event.message.role === "assistant"
+				) {
 					this.streamingMessage = event.message;
 					let errorMessage: string | undefined;
 					if (this.streamingMessage.stopReason === "aborted") {
@@ -3296,7 +3335,18 @@ export class InteractiveMode {
 								: "Operation aborted";
 						this.streamingMessage.errorMessage = errorMessage;
 					}
-					this.streamingComponent.updateContent(this.streamingMessage);
+					if (this.plainMode) {
+						const settledComponent = new AssistantMessageComponent(
+							this.streamingMessage,
+							this.hideThinkingBlock,
+							this.getMarkdownThemeWithSettings(),
+							this.hiddenThinkingLabel,
+							this.outputPad,
+						);
+						this.chatContainer.addChild(settledComponent);
+					} else {
+						this.streamingComponent!.updateContent(this.streamingMessage);
+					}
 
 					if (this.streamingMessage.stopReason === "aborted" || this.streamingMessage.stopReason === "error") {
 						if (!errorMessage) {
@@ -3307,6 +3357,9 @@ export class InteractiveMode {
 								content: [{ type: "text", text: errorMessage }],
 								isError: true,
 							});
+							if (this.plainMode) {
+								this.chatContainer.addChild(component);
+							}
 						}
 						this.pendingTools.clear();
 					} else {
@@ -3338,11 +3391,15 @@ export class InteractiveMode {
 						this.sessionManager.getCwd(),
 					);
 					component.setExpanded(this.toolOutputExpanded);
-					this.chatContainer.addChild(component);
+					if (!this.plainMode) {
+						this.chatContainer.addChild(component);
+					}
 					this.pendingTools.set(event.toolCallId, component);
 				}
 				component.markExecutionStarted();
-				this.ui.requestRender();
+				if (!this.plainMode) {
+					this.ui.requestRender();
+				}
 				break;
 			}
 
@@ -3350,7 +3407,9 @@ export class InteractiveMode {
 				const component = this.pendingTools.get(event.toolCallId);
 				if (component) {
 					component.updateResult({ ...event.partialResult, isError: false }, true);
-					this.ui.requestRender();
+					if (!this.plainMode) {
+						this.ui.requestRender();
+					}
 				}
 				break;
 			}
@@ -3359,6 +3418,9 @@ export class InteractiveMode {
 				const component = this.pendingTools.get(event.toolCallId);
 				if (component) {
 					component.updateResult({ ...event.result, isError: event.isError });
+					if (this.plainMode) {
+						this.chatContainer.addChild(component);
+					}
 					this.pendingTools.delete(event.toolCallId);
 					this.ui.requestRender();
 				}
@@ -3366,7 +3428,7 @@ export class InteractiveMode {
 			}
 
 			case "agent_end":
-				if (this.settingsManager.getShowTerminalProgress()) {
+				if (!this.plainMode && this.settingsManager.getShowTerminalProgress()) {
 					this.ui.terminal.setProgress(false);
 				}
 				this.clearStatusIndicator("working");
@@ -3383,7 +3445,7 @@ export class InteractiveMode {
 				break;
 
 			case "compaction_start": {
-				if (this.settingsManager.getShowTerminalProgress()) {
+				if (!this.plainMode && this.settingsManager.getShowTerminalProgress()) {
 					this.ui.terminal.setProgress(true);
 				}
 				// Keep editor active; submissions are queued during compaction.
@@ -3397,7 +3459,7 @@ export class InteractiveMode {
 			}
 
 			case "compaction_end": {
-				if (this.settingsManager.getShowTerminalProgress()) {
+				if (!this.plainMode && this.settingsManager.getShowTerminalProgress()) {
 					this.ui.terminal.setProgress(false);
 				}
 				if (this.autoCompactionEscapeHandler) {
@@ -3412,8 +3474,10 @@ export class InteractiveMode {
 						this.showStatus("Auto-compaction cancelled");
 					}
 				} else if (event.result) {
-					this.chatContainer.clear();
-					this.rebuildChatFromMessages();
+					if (!this.plainMode) {
+						this.chatContainer.clear();
+						this.rebuildChatFromMessages();
+					}
 					this.addMessageToChat(
 						createCompactionSummaryMessage(
 							event.result.summary,
@@ -3486,7 +3550,13 @@ export class InteractiveMode {
 		const last = children.length > 0 ? children[children.length - 1] : undefined;
 		const secondLast = children.length > 1 ? children[children.length - 2] : undefined;
 
-		if (last && secondLast && last === this.lastStatusText && secondLast === this.lastStatusSpacer) {
+		if (
+			!this.plainMode &&
+			last &&
+			secondLast &&
+			last === this.lastStatusText &&
+			secondLast === this.lastStatusSpacer
+		) {
 			this.lastStatusText.setText(theme.fg("dim", message));
 			this.ui.requestRender();
 			return;
@@ -3870,7 +3940,8 @@ export class InteractiveMode {
 
 		const resumeCommand = formatResumeCommand(this.sessionManager);
 		if (resumeCommand) {
-			process.stdout.write(`${chalk.dim("To resume this session:")} ${resumeCommand}\n`);
+			const prefix = this.plainMode ? "To resume this session:" : chalk.dim("To resume this session:");
+			process.stdout.write(`${prefix} ${resumeCommand}\n`);
 		}
 
 		process.exit(0);
@@ -4183,15 +4254,17 @@ export class InteractiveMode {
 		this.hideThinkingBlock = !this.hideThinkingBlock;
 		this.settingsManager.setHideThinkingBlock(this.hideThinkingBlock);
 
-		// Rebuild chat from session messages
-		this.chatContainer.clear();
-		this.rebuildChatFromMessages();
+		if (!this.plainMode) {
+			// Rebuild chat from session messages
+			this.chatContainer.clear();
+			this.rebuildChatFromMessages();
 
-		// If streaming, re-add the streaming component with updated visibility and re-render
-		if (this.streamingComponent && this.streamingMessage) {
-			this.streamingComponent.setHideThinkingBlock(this.hideThinkingBlock);
-			this.streamingComponent.updateContent(this.streamingMessage);
-			this.chatContainer.addChild(this.streamingComponent);
+			// If streaming, re-add the streaming component with updated visibility and re-render
+			if (this.streamingComponent && this.streamingMessage) {
+				this.streamingComponent.setHideThinkingBlock(this.hideThinkingBlock);
+				this.streamingComponent.updateContent(this.streamingMessage);
+				this.chatContainer.addChild(this.streamingComponent);
+			}
 		}
 
 		this.showStatus(`Thinking blocks: ${this.hideThinkingBlock ? "hidden" : "visible"}`);
@@ -4512,8 +4585,7 @@ export class InteractiveMode {
 	 */
 	private showSelector(create: (done: () => void) => { component: Component; focus: Component }): void {
 		const done = () => {
-			this.editorContainer.clear();
-			this.editorContainer.addChild(this.editor);
+			InteractiveMode.restoreEditorComponent(this);
 			this.ui.setFocus(this.editor);
 		};
 		const { component, focus } = create(done);
@@ -4646,13 +4718,15 @@ export class InteractiveMode {
 					onHideThinkingBlockChange: (hidden) => {
 						this.hideThinkingBlock = hidden;
 						this.settingsManager.setHideThinkingBlock(hidden);
-						for (const child of this.chatContainer.children) {
-							if (child instanceof AssistantMessageComponent) {
-								child.setHideThinkingBlock(hidden);
+						if (!this.plainMode) {
+							for (const child of this.chatContainer.children) {
+								if (child instanceof AssistantMessageComponent) {
+									child.setHideThinkingBlock(hidden);
+								}
 							}
+							this.chatContainer.clear();
+							this.rebuildChatFromMessages();
 						}
-						this.chatContainer.clear();
-						this.rebuildChatFromMessages();
 					},
 					onCollapseChangelogChange: (collapsed) => {
 						this.settingsManager.setCollapseChangelog(collapsed);
@@ -5132,8 +5206,10 @@ export class InteractiveMode {
 						}
 
 						// Update UI
-						this.chatContainer.clear();
-						this.renderInitialMessages();
+						if (!this.plainMode) {
+							this.chatContainer.clear();
+							this.renderInitialMessages();
+						}
 						if (result.editorText && !this.editor.getText().trim()) {
 							this.editor.setText(result.editorText);
 						}
@@ -5504,8 +5580,7 @@ export class InteractiveMode {
 
 	private showBedrockSetupDialog(providerId: string, providerName: string): void {
 		const restoreEditor = () => {
-			this.editorContainer.clear();
-			this.editorContainer.addChild(this.editor);
+			InteractiveMode.restoreEditorComponent(this);
 			this.ui.setFocus(this.editor);
 			this.ui.requestRender();
 		};
@@ -5549,8 +5624,7 @@ export class InteractiveMode {
 		this.ui.requestRender();
 
 		const restoreEditor = () => {
-			this.editorContainer.clear();
-			this.editorContainer.addChild(this.editor);
+			InteractiveMode.restoreEditorComponent(this);
 			this.ui.setFocus(this.editor);
 			this.ui.requestRender();
 		};
@@ -5643,8 +5717,7 @@ export class InteractiveMode {
 
 		// Restore editor helper
 		const restoreEditor = () => {
-			this.editorContainer.clear();
-			this.editorContainer.addChild(this.editor);
+			InteractiveMode.restoreEditorComponent(this);
 			this.ui.setFocus(this.editor);
 			this.ui.requestRender();
 		};
@@ -5750,8 +5823,7 @@ export class InteractiveMode {
 		await new Promise((resolve) => process.nextTick(resolve));
 
 		const dismissReloadBox = (editor: Component) => {
-			this.editorContainer.clear();
-			this.editorContainer.addChild(editor);
+			InteractiveMode.restoreEditorComponent(this, editor);
 			this.ui.setFocus(editor);
 			this.ui.requestRender();
 		};
@@ -5764,7 +5836,9 @@ export class InteractiveMode {
 			}
 			this.hideThinkingBlock = this.settingsManager.getHideThinkingBlock();
 			this.outputPad = this.settingsManager.getOutputPad();
-			this.rebuildChatFromMessages();
+			if (!this.plainMode) {
+				this.rebuildChatFromMessages();
+			}
 			chatRestoredBeforeSessionStart = true;
 		};
 
@@ -5945,8 +6019,7 @@ export class InteractiveMode {
 
 		const restoreEditor = () => {
 			loader.dispose();
-			this.editorContainer.clear();
-			this.editorContainer.addChild(this.editor);
+			InteractiveMode.restoreEditorComponent(this);
 			this.ui.setFocus(this.editor);
 			try {
 				fs.unlinkSync(tmpFile);
@@ -6416,6 +6489,32 @@ ${hotkeys}`;
 
 		// Normal execution path (possibly with custom operations)
 		const isDeferred = this.session.isStreaming;
+		if (this.plainMode) {
+			// [vinci] Append settled bash output once without spinner/chunk repaints (#194).
+			const component = new BashExecutionComponent(command, this.ui, excludeFromContext);
+			try {
+				const result = await this.session.executeBash(
+					command,
+					(chunk) => {
+						component.appendOutput(chunk);
+					},
+					{ excludeFromContext, operations: eventResult?.operations },
+				);
+				component.setComplete(
+					result.exitCode,
+					result.cancelled,
+					result.truncated ? ({ truncated: true, content: result.output } as TruncationResult) : undefined,
+					result.fullOutputPath,
+				);
+				this.chatContainer.addChild(component);
+			} catch (error) {
+				component.setComplete(undefined, false);
+				this.chatContainer.addChild(component);
+				this.showError(`Bash command failed: ${error instanceof Error ? error.message : "Unknown error"}`);
+			}
+			this.ui.requestRender();
+			return;
+		}
 		this.bashComponent = new BashExecutionComponent(command, this.ui, excludeFromContext);
 
 		if (isDeferred) {
@@ -6472,7 +6571,7 @@ ${hotkeys}`;
 	stop(): void {
 		// [vinci] A stopped session must not keep the disclosure expiry timer alive.
 		if (process.env.VINCI_CODE === "1") clearTimeout(this.copyDisclosureTimer);
-		if (this.settingsManager.getShowTerminalProgress()) {
+		if (!this.plainMode && this.settingsManager.getShowTerminalProgress()) {
 			this.ui.terminal.setProgress(false);
 		}
 		this.clearStatusIndicator();

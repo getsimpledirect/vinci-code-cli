@@ -1,6 +1,6 @@
 import { Box, Markdown, type MarkdownTheme, Spacer, Text } from "@earendil-works/pi-tui";
 import type { BranchSummaryMessage } from "../../../core/messages.ts";
-import { getMarkdownTheme, theme } from "../theme/theme.ts";
+import { getMarkdownTheme, isNoColorTheme, theme } from "../theme/theme.ts";
 import { keyText } from "./keybinding-hints.ts";
 
 /**
@@ -32,7 +32,9 @@ export class BranchSummaryMessageComponent extends Box {
 	private updateDisplay(): void {
 		this.clear();
 
-		const label = theme.fg("customMessageLabel", `\x1b[1m[branch]\x1b[22m`);
+		// [vinci] Avoid raw SGR bold escapes when theme color mode is none (#194).
+		const labelText = isNoColorTheme() ? "[branch]" : `\x1b[1m[branch]\x1b[22m`;
+		const label = theme.fg("customMessageLabel", labelText);
 		this.addChild(new Text(label, 0, 0));
 		this.addChild(new Spacer(1));
 

@@ -144,7 +144,7 @@ async function signIn(
 				onAuth: ({ url, instructions }) => {
 					showUrl(url);
 					openBrowser(url);
-					if (instructions) lines.write(instructions);
+					if (instructions) lines.write(vinciStripControlText(instructions));
 					if (usesCallback) {
 						manualCode = ask("Paste redirect URL, or finish sign-in in your browser:");
 						void manualCode.catch(() => {});
@@ -152,17 +152,17 @@ async function signIn(
 				},
 				onDeviceCode: ({ verificationUri, userCode }) => {
 					showUrl(verificationUri);
-					lines.write(`Enter code: ${userCode}`);
+					lines.write(`Enter code: ${vinciStripControlText(userCode)}`);
 				},
-				onProgress: (message) => lines.write(message),
+				onProgress: (message) => lines.write(vinciStripControlText(message)),
 				onPrompt: async ({ message }) => {
-					const answer = await lines.ask(`${message} `, { signal, secret: true });
+					const answer = await lines.ask(`${vinciStripControlText(message)} `, { signal, secret: true });
 					if (answer === undefined) throw new Error("Login cancelled");
 					return answer;
 				},
 				onSelect: async ({ message, options }) => {
-					lines.write(message);
-					return (await lines.select(options, (option) => option.label, signal))?.id;
+					lines.write(vinciStripControlText(message));
+					return (await lines.select(options, (option) => vinciStripControlText(option.label), signal))?.id;
 				},
 				onManualCodeInput: () => manualCode ?? ask("Paste redirect URL:"),
 			});
@@ -183,7 +183,7 @@ async function signIn(
 		);
 	} catch (error) {
 		const reason = signal.aborted ? "Sign-in cancelled" : error instanceof Error ? error.message : String(error);
-		lines.write(`${reason}. Run /login to start again.`);
+		lines.write(`${vinciStripControlText(reason)}. Run /login to start again.`);
 	} finally {
 		controller.abort();
 		restoreInterrupt();
@@ -223,15 +223,24 @@ export async function runVinciPlainMode(runtime: AgentSessionRuntime, options: P
 				...noOpUIContext,
 				select: (title, entries, opts) =>
 					withPrompt(opts?.vinciReviewContext ? "approval" : "input", () => {
-						lines.write(title);
-						return lines.select(entries, (entry) => entry, opts?.signal);
+						lines.write(vinciStripControlText(title));
+						return lines.select(entries, (entry) => vinciStripControlText(entry), opts?.signal);
 					}),
 				confirm: (title, message, opts) =>
 					withPrompt("approval", async () =>
-						/^(?:y|yes)$/i.test((await lines.ask(`${title}\n${message} [y/N] `, opts))?.trim() ?? ""),
+						/^(?:y|yes)$/i.test(
+							(
+								await lines.ask(
+									`${vinciStripControlText(title)}\n${vinciStripControlText(message)} [y/N] `,
+									opts,
+								)
+							)?.trim() ?? "",
+						),
 					),
-				input: (title, _placeholder, opts) => withPrompt("input", () => lines.ask(`${title} `, opts)),
-				editor: (title, prefill) => withPrompt("input", async () => (await lines.ask(`${title} `)) || prefill),
+				input: (title, _placeholder, opts) =>
+					withPrompt("input", () => lines.ask(`${vinciStripControlText(title)} `, opts)),
+				editor: (title, prefill) =>
+					withPrompt("input", async () => (await lines.ask(`${vinciStripControlText(title)} `)) || prefill),
 				notify: (message) => lines.write(vinciStripControlText(message)),
 				setStatus: () => {},
 				custom: async () => {
@@ -248,7 +257,7 @@ export async function runVinciPlainMode(runtime: AgentSessionRuntime, options: P
 				reload: () => session.reload(),
 			},
 			shutdownHandler: () => lines.close(),
-			onError: (error) => lines.write(`Error - ${error.error}`),
+			onError: (error) => lines.write(`Error - ${vinciStripControlText(error.error)}`),
 		});
 		unsubscribeSession = session.subscribe((event) => {
 			if (
@@ -259,7 +268,7 @@ export async function runVinciPlainMode(runtime: AgentSessionRuntime, options: P
 				const answer = event.message.content
 					.flatMap((part) => (part.type === "text" ? [part.text] : []))
 					.join("\n");
-				if (answer) lines.write(answer);
+				if (answer) lines.write(vinciStripControlText(answer));
 			}
 			showState();
 		});
@@ -296,7 +305,7 @@ export async function runVinciPlainMode(runtime: AgentSessionRuntime, options: P
 		try {
 			await runtime.session.prompt(text, { images });
 		} catch (error) {
-			lines.write(`Error - ${error instanceof Error ? error.message : error}`);
+			lines.write(`Error - ${vinciStripControlText(error instanceof Error ? error.message : String(error))}`);
 		}
 		showState();
 	};

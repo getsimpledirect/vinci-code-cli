@@ -6,6 +6,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { performance } from "node:perf_hooks";
+import { stripVTControlCharacters } from "node:util";
 import { isKeyRelease, matchesKey } from "./keys.ts";
 import type { Terminal } from "./terminal.ts";
 import {
@@ -17,6 +18,10 @@ import {
 } from "./terminal-colors.ts";
 import { deleteKittyImage, getCapabilities, isImageLine, setCellDimensions } from "./terminal-image.ts";
 import { extractSegments, normalizeTerminalOutput, sliceByColumn, sliceWithWidth, visibleWidth } from "./utils.ts";
+
+const APPEND_CONTROL_STRING_RE =
+	/(?:\x1b\]|\x9d)[\s\S]*?(?:\x1b\\|\x07|\x9c|$)|(?:\x1b[PX^_]|[\x90\x98\x9e\x9f])[\s\S]*?(?:\x1b\\|\x07|\x9c|$)/g;
+const APPEND_CSI_RE = /(?:\x1b\[|\x9b)[\x30-\x3f]*[\x20-\x2f]*(?:[\x40-\x7e]|$)/g;
 
 const KITTY_SEQUENCE_PREFIX = "\x1b_G";
 
@@ -296,11 +301,17 @@ export interface TuiStopOptions {
 	preserveScreen?: boolean;
 }
 
+export interface TuiOptions {
+	/** [vinci] Append-only plain mode: omit escape sequences, cursor control, and repaints. */
+	appendOnly?: boolean;
+}
+
 /**
  * TUI - Main class for managing terminal UI with differential rendering
  */
 export class TUI extends Container {
 	readonly mode: TuiMode = "regular";
+	readonly appendOnly: boolean;
 	public terminal: Terminal;
 	private previousLines: string[] = [];
 	private previousKittyImageIds = new Set<number>();
@@ -333,9 +344,10 @@ export class TUI extends Container {
 	private overlayStack: OverlayStackEntry[] = [];
 	private overlayFocusRestore: OverlayFocusRestoreState = { status: "inactive" };
 
-	constructor(terminal: Terminal, showHardwareCursor?: boolean) {
+	constructor(terminal: Terminal, showHardwareCursor?: boolean, options?: TuiOptions) {
 		super();
 		this.terminal = terminal;
+		this.appendOnly = options?.appendOnly === true;
 		if (showHardwareCursor !== undefined) {
 			this.showHardwareCursor = showHardwareCursor;
 		}
@@ -353,7 +365,9 @@ export class TUI extends Container {
 		if (this.showHardwareCursor === enabled) return;
 		this.showHardwareCursor = enabled;
 		if (!enabled) {
-			this.terminal.hideCursor();
+			if (!this.appendOnly) {
+				this.terminal.hideCursor();
+			}
 		}
 		this.requestRender();
 	}
@@ -515,7 +529,9 @@ export class TUI extends Container {
 		if (!options?.nonCapturing && this.isOverlayVisible(entry)) {
 			this.setFocus(component);
 		}
-		this.terminal.hideCursor();
+		if (!this.appendOnly) {
+			this.terminal.hideCursor();
+		}
 		this.requestRender();
 
 		// Return handle for controlling this overlay
@@ -531,7 +547,7 @@ export class TUI extends Container {
 						const topVisible = this.getTopmostVisibleOverlay();
 						this.setFocus(topVisible?.component ?? entry.preFocus);
 					}
-					if (this.overlayStack.length === 0) this.terminal.hideCursor();
+					if (this.overlayStack.length === 0 && !this.appendOnly) this.terminal.hideCursor();
 					this.requestRender();
 				}
 			},
@@ -609,7 +625,7 @@ export class TUI extends Container {
 			const topVisible = this.getTopmostVisibleOverlay();
 			this.setFocus(topVisible?.component ?? overlay.preFocus);
 		}
-		if (this.overlayStack.length === 0) this.terminal.hideCursor();
+		if (this.overlayStack.length === 0 && !this.appendOnly) this.terminal.hideCursor();
 		this.requestRender();
 	}
 
@@ -657,12 +673,15 @@ export class TUI extends Container {
 		this.terminal.start(
 			(data) => this.handleInput(data),
 			() => this.requestRender(),
+			this.appendOnly ? { plain: true } : undefined,
 		);
-		this.terminal.hideCursor();
-		if (this.terminalColorSchemeNotificationsEnabled) {
-			this.terminal.write("\x1b[?2031h");
+		if (!this.appendOnly) {
+			this.terminal.hideCursor();
+			if (this.terminalColorSchemeNotificationsEnabled) {
+				this.terminal.write("\x1b[?2031h");
+			}
+			this.queryCellSize();
 		}
-		this.queryCellSize();
 		this.requestRender();
 	}
 
@@ -689,12 +708,15 @@ export class TUI extends Container {
 			return;
 		}
 		this.terminalColorSchemeNotificationsEnabled = enabled;
-		if (!this.stopped) {
+		if (!this.stopped && !this.appendOnly) {
 			this.terminal.write(enabled ? "\x1b[?2031h" : "\x1b[?2031l");
 		}
 	}
 
 	private queryCellSize(): void {
+		if (this.appendOnly) {
+			return;
+		}
 		// Only query if terminal supports images (cell size is only used for image rendering)
 		if (!getCapabilities().images) {
 			return;
@@ -706,12 +728,14 @@ export class TUI extends Container {
 
 	stop(options: TuiStopOptions = {}): void {
 		this.stopRendering();
-		if (this.terminalColorSchemeNotificationsEnabled) {
-			this.terminal.write("\x1b[?2031l");
-		}
-		this.beforeTerminalStop(options);
+		if (!this.appendOnly) {
+			if (this.terminalColorSchemeNotificationsEnabled) {
+				this.terminal.write("\x1b[?2031l");
+			}
+			this.beforeTerminalStop(options);
 
-		this.terminal.showCursor();
+			this.terminal.showCursor();
+		}
 		this.terminal.stop();
 		this.afterTerminalStop(options);
 	}
@@ -762,7 +786,10 @@ export class TUI extends Container {
 
 	requestRender(force = false): void {
 		if (force) {
-			this.resetRenderState();
+			// [vinci] Never discard previousLines in append-only mode, or forced renders would repaint history.
+			if (!this.appendOnly) {
+				this.resetRenderState();
+			}
 			if (this.renderTimer) {
 				clearTimeout(this.renderTimer);
 				this.renderTimer = undefined;
@@ -1078,12 +1105,25 @@ export class TUI extends Container {
 		if (this.overlayStack.length === 0) return lines;
 		const result = [...lines];
 
+		const visibleEntries = this.overlayStack.filter((e) => this.isOverlayVisible(e));
+		visibleEntries.sort((a, b) => a.focusOrder - b.focusOrder);
+
+		if (this.appendOnly) {
+			for (const entry of visibleEntries) {
+				const { width, maxHeight } = this.resolveOverlayLayout(entry.options, 0, termWidth, termHeight);
+				let overlayLines = entry.component.render(width);
+				if (maxHeight !== undefined && overlayLines.length > maxHeight) {
+					overlayLines = overlayLines.slice(0, maxHeight);
+				}
+				result.push(...overlayLines);
+			}
+			return result;
+		}
+
 		// Pre-render all visible overlays and calculate positions
 		const rendered: { overlayLines: string[]; row: number; col: number; w: number }[] = [];
 		let minLinesNeeded = result.length;
 
-		const visibleEntries = this.overlayStack.filter((e) => this.isOverlayVisible(e));
-		visibleEntries.sort((a, b) => a.focusOrder - b.focusOrder);
 		for (const entry of visibleEntries) {
 			const { component, options } = entry;
 
@@ -1138,6 +1178,16 @@ export class TUI extends Container {
 	private static readonly SEGMENT_RESET = "\x1b[0m\x1b]8;;\x07";
 
 	protected applyLineResets(lines: string[]): string[] {
+		if (this.appendOnly) {
+			for (let i = 0; i < lines.length; i++) {
+				const normalized = normalizeTerminalOutput(lines[i] ?? "");
+				const stripped = stripVTControlCharacters(
+					normalized.replace(APPEND_CONTROL_STRING_RE, "").replace(APPEND_CSI_RE, ""),
+				);
+				lines[i] = stripped.replace(/[\x1b\x07]/g, "");
+			}
+			return lines;
+		}
 		const reset = TUI.SEGMENT_RESET;
 		for (let i = 0; i < lines.length; i++) {
 			const line = lines[i];
@@ -1257,6 +1307,10 @@ export class TUI extends Container {
 
 	protected doRender(): void {
 		if (this.stopped) return;
+		if (this.appendOnly) {
+			this.doAppendOnlyRender();
+			return;
+		}
 		const width = this.terminal.columns;
 		const height = this.terminal.rows;
 		const widthChanged = this.previousWidth !== 0 && this.previousWidth !== width;
@@ -1623,6 +1677,58 @@ export class TUI extends Container {
 		this.previousHeight = height;
 	}
 
+	/** [vinci] Append-only rendering path: write each new line once, with no cursor control or resize repaints. */
+	private doAppendOnlyRender(): void {
+		const width = this.terminal.columns;
+		const height = this.terminal.rows;
+		const widthChanged = this.previousWidth !== 0 && this.previousWidth !== width;
+		const heightChanged = this.previousHeight !== 0 && this.previousHeight !== height;
+
+		const renderPreparedLines = (targetWidth: number, targetHeight: number): string[] => {
+			let lines = this.render(targetWidth);
+			if (this.overlayStack.length > 0) {
+				lines = this.compositeOverlays(lines, targetWidth, targetHeight);
+			}
+			this.extractCursorPosition(lines, targetHeight);
+			return this.applyLineResets(lines);
+		};
+
+		const emitDiff = (baseline: readonly string[], candidate: readonly string[]): void => {
+			let prefix = 0;
+			const maxPrefix = Math.min(baseline.length, candidate.length);
+			while (prefix < maxPrefix && baseline[prefix] === candidate[prefix]) {
+				prefix++;
+			}
+			if (prefix < candidate.length) {
+				const toWrite: string[] = [];
+				for (let i = prefix; i < candidate.length; i++) {
+					if (i >= baseline.length || candidate[i] !== baseline[i]) {
+						toWrite.push(candidate[i]!);
+					}
+				}
+				if (toWrite.length > 0) {
+					this.terminal.write(`${toWrite.join("\r\n")}\r\n`);
+				}
+			}
+		};
+
+		const newLines = renderPreparedLines(width, height);
+		if (this.previousLines.length > 0 && (widthChanged || heightChanged)) {
+			// Compare at previous dimensions so a resize alone emits zero bytes, while any new lines added in the same pass still emit.
+			const atPreviousDimensions = renderPreparedLines(this.previousWidth, this.previousHeight);
+			emitDiff(this.previousLines, atPreviousDimensions);
+			this.previousLines = newLines;
+			this.previousWidth = width;
+			this.previousHeight = height;
+			return;
+		}
+
+		emitDiff(this.previousLines, newLines);
+		this.previousLines = newLines;
+		this.previousWidth = width;
+		this.previousHeight = height;
+	}
+
 	/**
 	 * Position the hardware cursor for IME candidate window.
 	 * @param cursorPos The cursor position extracted from rendered output, or null
@@ -1630,7 +1736,9 @@ export class TUI extends Container {
 	 */
 	private positionHardwareCursor(cursorPos: { row: number; col: number } | null, totalLines: number): void {
 		if (!cursorPos || totalLines <= 0) {
-			this.terminal.hideCursor();
+			if (!this.appendOnly) {
+				this.terminal.hideCursor();
+			}
 			return;
 		}
 
@@ -1657,7 +1765,9 @@ export class TUI extends Container {
 		if (this.showHardwareCursor) {
 			this.terminal.showCursor();
 		} else {
-			this.terminal.hideCursor();
+			if (!this.appendOnly) {
+				this.terminal.hideCursor();
+			}
 		}
 	}
 
@@ -1667,6 +1777,9 @@ export class TUI extends Container {
 	 * @returns Promise containing the parsed RGB color, or undefined if it times out or fails to parse.
 	 */
 	queryTerminalBackgroundColor({ timeoutMs }: { timeoutMs: number }): Promise<RgbColor | undefined> {
+		if (this.appendOnly) {
+			return Promise.resolve(undefined);
+		}
 		return new Promise((resolve) => {
 			const query: PendingOsc11BackgroundQuery = {
 				settled: false,
@@ -1695,6 +1808,9 @@ export class TUI extends Container {
 	 * `CSI ? 997 ; 1 n` for dark or `CSI ? 997 ; 2 n` for light.
 	 */
 	queryTerminalColorScheme({ timeoutMs }: { timeoutMs: number }): Promise<TerminalColorScheme | undefined> {
+		if (this.appendOnly) {
+			return Promise.resolve(undefined);
+		}
 		return new Promise((resolve) => {
 			let settled = false;
 			let timer: NodeJS.Timeout | undefined;

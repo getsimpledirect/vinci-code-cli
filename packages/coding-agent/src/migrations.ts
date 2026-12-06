@@ -5,6 +5,7 @@
 import chalk from "chalk";
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "fs";
 import { dirname, join } from "path";
+import { vinciPlainPresentation } from "../../../vinci/extensions/lib/cli-presentation.ts";
 import { CONFIG_DIR_NAME, getAgentDir, getBinDir } from "./config.ts";
 import { migrateKeybindingsConfig } from "./core/keybindings.ts";
 
@@ -277,13 +278,18 @@ function migrateExtensionSystem(cwd: string): string[] {
 export async function showDeprecationWarnings(warnings: string[]): Promise<void> {
 	if (warnings.length === 0) return;
 
+	// [vinci] Omit chalk SGR styling in plain/screen-reader mode (#194).
+	const plain = process.env.VINCI_CODE === "1" && vinciPlainPresentation();
+	const warnStyle = (text: string) => (plain ? text : chalk.yellow(text));
+	const dimStyle = (text: string) => (plain ? text : chalk.dim(text));
+
 	for (const warning of warnings) {
-		console.log(chalk.yellow(`Warning: ${warning}`));
+		console.log(warnStyle(`Warning: ${warning}`));
 	}
-	console.log(chalk.yellow(`\nMove your extensions to the extensions/ directory.`));
-	console.log(chalk.yellow(`Migration guide: ${MIGRATION_GUIDE_URL}`));
-	console.log(chalk.yellow(`Documentation: ${EXTENSIONS_DOC_URL}`));
-	console.log(chalk.dim(`\nPress any key to continue...`));
+	console.log(warnStyle(`\nMove your extensions to the extensions/ directory.`));
+	console.log(warnStyle(`Migration guide: ${MIGRATION_GUIDE_URL}`));
+	console.log(warnStyle(`Documentation: ${EXTENSIONS_DOC_URL}`));
+	console.log(dimStyle(`\nPress any key to continue...`));
 
 	await new Promise<void>((resolve) => {
 		process.stdin.setRawMode?.(true);
