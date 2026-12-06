@@ -828,6 +828,15 @@ export const theme: Theme = new Proxy({} as Theme, {
 	},
 });
 
+/**
+ * Safely check whether the initialized global theme uses color mode `"none"` without throwing
+ * in standalone component renders/tests that have not called `initTheme()`.
+ */
+export function isNoColorTheme(): boolean {
+	const t = (globalThis as Record<symbol, Theme | undefined>)[THEME_KEY];
+	return t?.getColorMode() === "none";
+}
+
 function setGlobalTheme(t: Theme): void {
 	(globalThis as Record<symbol, Theme>)[THEME_KEY] = t;
 	(globalThis as Record<symbol, Theme>)[THEME_KEY_OLD] = t;

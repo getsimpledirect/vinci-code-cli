@@ -1,6 +1,6 @@
 import { Box, Markdown, type MarkdownTheme, Text } from "@earendil-works/pi-tui";
 import type { ParsedSkillBlock } from "../../../core/agent-session.ts";
-import { getMarkdownTheme, theme } from "../theme/theme.ts";
+import { getMarkdownTheme, isNoColorTheme, theme } from "../theme/theme.ts";
 import { keyText } from "./keybinding-hints.ts";
 
 /**
@@ -34,7 +34,7 @@ export class SkillInvocationMessageComponent extends Box {
 		this.clear();
 
 		// [vinci] Avoid raw SGR bold escapes when theme color mode is none (#194).
-		const plain = theme.getColorMode() === "none";
+		const plain = isNoColorTheme();
 		if (this.expanded) {
 			// Expanded: label + skill name header + full content
 			const label = theme.fg("customMessageLabel", plain ? "[skill]" : `\x1b[1m[skill]\x1b[22m`);

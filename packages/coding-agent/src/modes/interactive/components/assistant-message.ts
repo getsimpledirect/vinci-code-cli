@@ -6,7 +6,7 @@ import { formatVinciRecoveryMessage, getVinciRecoveryGuidance } from "../../../c
 import { vinciMaskSecrets } from "../../../core/vinci-mask-secrets.ts";
 import { VinciIncrementalMasker } from "../../../core/vinci-stream-mask.ts";
 import { vinciStripControlText } from "../../../utils/ansi.ts";
-import { getMarkdownTheme, theme } from "../theme/theme.ts";
+import { getMarkdownTheme, isNoColorTheme, theme } from "../theme/theme.ts";
 
 // [vinci] raw provider error JSON (a 400/429/500, a socket error) alarms a non-programmer for nothing
 // ("spoiling the fun"). Under VINCI_CODE we replace the KNOWN, non-actionable-as-raw-text categories
@@ -196,7 +196,7 @@ export class AssistantMessageComponent extends Container {
 			return lines;
 		}
 		// [vinci] Omit OSC 133 zone marks in plain/screen-reader presentation (#194).
-		if (theme.getColorMode() === "none" || (process.env.VINCI_CODE === "1" && vinciPlainPresentation())) {
+		if (isNoColorTheme() || (process.env.VINCI_CODE === "1" && vinciPlainPresentation())) {
 			return lines;
 		}
 
