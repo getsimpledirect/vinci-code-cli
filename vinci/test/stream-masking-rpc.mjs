@@ -1812,7 +1812,7 @@ test("stream event census: every AgentEvent, AgentSessionEvent, and JSON/RPC str
 	);
 	assert.match(
 		printClean,
-		/if \(vinciMaskEnabled\(\)\) \{\s*for \(const out of streamMask\.process\(event\)\) writeJsonEvent\(out\);\s*\} else \{\s*writeRawStdout\(`\$\{JSON\.stringify\(event\)\}\\n`\);/,
+		/if \(vinciMaskEnabled\(\)\) \{\s*for \(const out of streamMask\.process\((event|outputEvent)\)\) writeJsonEvent\(out\);\s*\} else \{\s*writeRawStdout\(`\$\{JSON\.stringify\(\1\)\}\\n`\);/,
 		"print-mode json subscriber masks via streamMask.process + writeJsonEvent when masking is on",
 	);
 	assert.match(
