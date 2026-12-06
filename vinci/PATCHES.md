@@ -556,6 +556,13 @@ Malformed completed tool calls are the diagnostic exception: `agent-session.ts` 
 `argumentsError` before emitting or persisting it, also masking the validation error returned to
 the model. Valid tool arguments remain unchanged for execution and persistence.
 
+Plain / screen-reader interactive mode (`modes/vinci-plain-mode.ts`) streams assistant text
+incrementally via `VinciPlainStreamHold` and `vinciScreenReaderLineMayChange` in
+`core/vinci-stream-mask.ts` (#209): ordinary unpunctuated markdown headings, bullets, and code
+lines release promptly without waiting for end-of-answer, while open `BEGIN`/`END` blocks,
+open `${...}` / `<...>` / secret-assignment constructs, trailing secret key/scheme lines, and
+encoded-looking (base64/base64url/hex) runs stay held until closed and masked.
+
 ## 14. Auto-resume the recent session on interactive relaunch
 
 `main.ts` → the session-resolution path. Under `VINCI_CODE=1`, a *genuinely interactive* relaunch
