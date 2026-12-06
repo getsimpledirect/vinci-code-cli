@@ -168,10 +168,11 @@ function protectedWritePaths(path: string): string[] {
 
 const MAX_PROTECTED_SYMLINK_HOPS = 40;
 
-/** The walk behind protectedWritePaths: its protected paths, and every link it visited (in order), replaceable or not. */
-function protectedWalk(path: string): { paths: string[]; links: string[] } {
+/** The walk behind protectedWritePaths: its protected paths, every link it visited (in order), and every non-link directory component traversed. */
+function protectedWalk(path: string): { paths: string[]; links: string[]; dirs: string[] } {
 	const out = new Set<string>();
 	const chainLinks: string[] = [];
+	const chainDirs: string[] = [];
 	let pending = unresolvedAbsolute(path)
 		.split(sep)
 		.filter((part) => part !== "");
@@ -196,7 +197,7 @@ function protectedWalk(path: string): { paths: string[]; links: string[] } {
 		} catch (error) {
 			out.add(next);
 			if ((error as NodeJS.ErrnoException).code === "ENOENT") out.add(resolve(next, ...pending));
-			return { paths: [...out], links: chainLinks };
+			return { paths: [...out], links: chainLinks, dirs: chainDirs };
 		}
 		if (isLink) {
 			if (userCanReplace(next)) out.add(next);
@@ -204,16 +205,17 @@ function protectedWalk(path: string): { paths: string[]; links: string[] } {
 			// while a directory above it can still be renamed aside.
 			chainLinks.push(next);
 			// The OS refuses to resolve more than 32 (macOS) or 40 (Linux) links (ELOOP), so a chain past 40 cannot be written through.
-			if (++links > MAX_PROTECTED_SYMLINK_HOPS) return { paths: [...out], links: chainLinks };
+			if (++links > MAX_PROTECTED_SYMLINK_HOPS) return { paths: [...out], links: chainLinks, dirs: chainDirs };
 			const destination = readlinkSync(next);
 			pending = [...destination.split(sep).filter((piece) => piece !== ""), ...pending];
 			if (isAbsolute(destination)) current = sep;
 			continue;
 		}
 		current = realOrSelf(next);
+		if (pending.length > 0) chainDirs.push(current);
 	}
 	out.add(current);
-	return { paths: [...out], links: chainLinks };
+	return { paths: [...out], links: chainLinks, dirs: chainDirs };
 }
 
 /**
@@ -431,22 +433,32 @@ export function vinciSensitiveNoWrite(_cwd: string): string[] {
 }
 
 /**
- * [vinci] Directories that hold a protected chain: every physical ancestor of each link the protected walk
- * visits, whether or not this user can replace the link (a protected entry that is itself a link included), up to but not including the filesystem root,
- * that this user could replace. The macOS seatbelt profile denies writes to each directory itself, so renaming,
- * removing or re-moding it is refused while creating and editing entries inside it stays allowed. Kept out of
- * vinciSensitiveNoWrite, which protects whole subtrees. macOS seatbelt only; bubblewrap does not use this list.
- * Cost: in the sandbox, renaming such a directory, including a project root that holds part of a protected chain,
- * is refused. Fail closed like the walk: a directory whose ownership cannot be read is included.
+ * [vinci] Directories that hold a protected chain: every physical ancestor of each link or target path
+ * and every intermediate directory component the protected walk visits (whether or not this user can
+ * replace the link, and including directories traversed before `..`), up to but not including the
+ * filesystem root, that this user could replace. The macOS seatbelt profile denies writes to each
+ * directory itself, so renaming, removing or re-moding it is refused while creating and editing
+ * entries inside it stays allowed. Kept out of vinciSensitiveNoWrite, which protects whole subtrees.
+ * macOS seatbelt only; bubblewrap does not use this list.
+ * Cost: in the sandbox, renaming such a directory, including a project root that holds part of a
+ * protected chain, is refused. Fail closed like the walk: a directory whose ownership cannot be
+ * read is included.
  */
 export function vinciProtectedAncestorPaths(_cwd: string): string[] {
 	const out = new Set<string>();
-	for (const entry of protectedEntryPaths()) {
-		for (const link of protectedWalk(entry).links) {
-			for (let directory = dirname(link); directory !== dirname(directory); directory = dirname(directory)) {
-				if (userCanReplace(directory)) out.add(directory);
-			}
+	const checked = new Set<string>();
+	const addAncestors = (directory: string) => {
+		for (let current = directory; current !== dirname(current); current = dirname(current)) {
+			if (checked.has(current)) break;
+			checked.add(current);
+			if (userCanReplace(current)) out.add(current);
 		}
+	};
+	for (const entry of protectedEntryPaths()) {
+		const walk = protectedWalk(entry);
+		for (const link of walk.links) addAncestors(dirname(link));
+		for (const dir of walk.dirs) addAncestors(dir);
+		for (const path of walk.paths) addAncestors(dirname(path));
 	}
 	return [...out];
 }
