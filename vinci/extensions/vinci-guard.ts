@@ -145,34 +145,14 @@ function isRecursiveForceRm(cmd: string): boolean {
   return recursiveForceRmTargets(cmd).length > 0;
 }
 
-/** Index of the first character at or after `index` that is not part of a line continuation. */
-function afterContinuations(command: string, index: number): number {
-  while (command[index] === "\\") {
-    if (command[index + 1] === "\n") index += 2;
-    else break;
-  }
-  return index;
-}
-
-/** Split a shell line at executable control operators, without splitting quoted data.
- *  `keepWriteRedirects` (write detection only) keeps the `|` of `>|`, the `&` of `&>`/`&>>` and the
- *  `&` of a descriptor duplication (`>&2`, `2>&1`) inside the segment: they are redirection
- *  operators, not a pipe or a background `&`, and splitting them cut `echo x >| out.txt` into
- *  `echo x >` and `out.txt`, hiding the write. Only an unquoted, unescaped `>` counts, so `\>|` is
- *  still a literal `>` followed by a real pipe. */
-function shellSegments(command: string, keepWriteRedirects = false): string[] {
+/** Split a shell line at executable control operators, without splitting quoted data. */
+function shellSegments(command: string): string[] {
   const segments: string[] = [];
   let current = "";
   let quote: "'" | '"' | "`" | null = null;
-  let afterRedirect = false; // the previous character was an unquoted, unescaped `>` (or `<`, for `&` only)
-  let afterInputRedirect = false;
 
   for (let i = 0; i < command.length; i++) {
     const ch = command[i];
-    const redirectBefore: boolean = afterRedirect;
-    const inputRedirectBefore: boolean = afterInputRedirect;
-    afterRedirect = false;
-    afterInputRedirect = false;
     if (quote) {
       current += ch;
       if (quote !== "'" && ch === "\\" && i + 1 < command.length) {
@@ -187,23 +167,8 @@ function shellSegments(command: string, keepWriteRedirects = false): string[] {
       current += ch;
       continue;
     }
-    // Comments are not skipped: this split is not a full shell parser, and a `#` that only looks
-    // like a comment (inside `${v:-; #}`, after `\ `) could hide a real write. A write operator in
-    // comment text is therefore classified as a write, as the existing `>` check already does.
     if (ch === "\\" && i + 1 < command.length) {
-      // Write detection joins a line continuation (`\<newline>`, not `\<CR><LF>`) as bash does; a `\\`
-      // pair is consumed here first, so an escaped backslash before a newline still ends the line.
-      if (keepWriteRedirects && command[i + 1] === "\n") {
-        i += 1;
-        afterRedirect = redirectBefore;
-        afterInputRedirect = inputRedirectBefore;
-        continue;
-      }
       current += ch + command[++i];
-      continue;
-    }
-    if (keepWriteRedirects && ((ch === "|" && redirectBefore) || (ch === "&" && (redirectBefore || inputRedirectBefore || command[afterContinuations(command, i + 1)] === ">")))) {
-      current += ch;
       continue;
     }
     if (ch === ";" || ch === "\n" || ch === "|" || ch === "&") {
@@ -213,8 +178,6 @@ function shellSegments(command: string, keepWriteRedirects = false): string[] {
       continue;
     }
     current += ch;
-    afterRedirect = ch === ">";
-    afterInputRedirect = ch === "<"; // `<&0` duplicates a descriptor; its `&` is not a separator
   }
   if (current.trim()) segments.push(current.trim());
   return segments;
@@ -259,33 +222,43 @@ function shellWords(segment: string): string[] {
   return words;
 }
 
+function extractRmTargetsFromWords(rawWords: string[], invocations: string[][]): void {
+  const words = unwrapExecutableWords(rawWords);
+  if (words === null) return;
+  if ((words[0]?.split("/").pop() ?? "").toLowerCase() !== "rm") return;
+
+  let recursive = false;
+  let force = false;
+  let parseOptions = true;
+  const targets: string[] = [];
+  for (const word of words.slice(1)) {
+    if (parseOptions && word === "--") {
+      parseOptions = false;
+    } else if (parseOptions && word.startsWith("--")) {
+      recursive ||= word === "--recursive";
+      force ||= word === "--force";
+    } else if (parseOptions && /^-[^-]/.test(word)) {
+      recursive ||= /r/i.test(word.slice(1));
+      force ||= /f/i.test(word.slice(1));
+    } else {
+      targets.push(word);
+    }
+  }
+  if (recursive && force) invocations.push(targets);
+}
+
 /** Non-flag operands for each rm invocation carrying both recursive and force flags. */
 function recursiveForceRmTargets(command: string): string[][] {
   const invocations: string[][] = [];
-  for (const segment of shellSegments(command)) {
-    const words = unwrapExecutableWords(shellWords(commandBody(segment)));
-    if (words === null) continue;
-    if ((words[0]?.split("/").pop() ?? "").toLowerCase() !== "rm") continue;
-
-    let recursive = false;
-    let force = false;
-    let parseOptions = true;
-    const targets: string[] = [];
-    for (const word of words.slice(1)) {
-      if (parseOptions && word === "--") {
-        parseOptions = false;
-      } else if (parseOptions && word.startsWith("--")) {
-        recursive ||= word === "--recursive";
-        force ||= word === "--force";
-      } else if (parseOptions && /^-[^-]/.test(word)) {
-        recursive ||= /r/i.test(word.slice(1));
-        force ||= /f/i.test(word.slice(1));
-      } else {
-        targets.push(word);
+  visitShellCommands(
+    command,
+    (part) => extractRmTargetsFromWords(part.words, invocations),
+    (fallback) => {
+      for (const segment of shellSegments(fallback)) {
+        extractRmTargetsFromWords(shellWords(commandBody(segment)), invocations);
       }
-    }
-    if (recursive && force) invocations.push(targets);
-  }
+    },
+  );
   return invocations;
 }
 
@@ -357,9 +330,24 @@ function deliveredCommandDestructive(input: string[], depth = 0): boolean {
   if (/^(?:sh|bash|zsh|dash)$/.test(commandWord)) {
     const flag = words.findIndex((word, index) => index > 0 && /^-[^-]*c/.test(word));
     if (flag !== -1 && words[flag + 1] !== undefined) {
-      return shellSegments(words[flag + 1]).some((segment) =>
-        deliveredCommandDestructive(shellWords(commandBody(segment)), depth + 1),
+      let destructive = false;
+      visitShellCommands(
+        words[flag + 1],
+        (part) => {
+          if (!destructive && deliveredCommandDestructive(part.words, depth + 1)) destructive = true;
+        },
+        (fallback) => {
+          if (
+            shellSegments(fallback).some((segment) =>
+              deliveredCommandDestructive(shellWords(commandBody(segment)), depth + 1),
+            )
+          ) {
+            destructive = true;
+          }
+        },
+        depth + 1,
       );
+      return destructive;
     }
   }
   if (commandWord === "find") {
@@ -459,10 +447,8 @@ function xargsTrailingCommand(words: string[]): string[] | null {
   return trailing.length > 0 ? trailing : null;
 }
 
-/** A destructive delete delivered through another tool's argv, with a description for the confirm
- *  dialog — or null when the segment is not one. Exported for the integration tests. */
-export function segmentDestructiveDelivery(segment: string): string | null {
-  const words = unwrapExecutableWords(shellWords(commandBody(segment)));
+function wordsDestructiveDelivery(rawWords: string[]): string | null {
+  const words = unwrapExecutableWords(rawWords);
   if (words === null) return "opaque executable delivery (requires review)";
   const word = (words[0]?.split("/").pop() ?? "").toLowerCase();
   if (word === "find") {
@@ -484,13 +470,48 @@ export function segmentDestructiveDelivery(segment: string): string | null {
   return null;
 }
 
-/** The destructive-delivery description for the first matching segment of a command, or null. */
-export function destructiveDeliveryWhy(command: string): string | null {
-  for (const segment of shellSegments(command)) {
-    const why = segmentDestructiveDelivery(segment);
-    if (why !== null) return why;
+/** A destructive delete delivered through another tool's argv, with a description for the confirm
+ *  dialog — or null when the segment is not one. Exported for the integration tests. */
+export function segmentDestructiveDelivery(segment: string): string | null {
+  const tokens = shellWriteTokens(segment, 0);
+  if (tokens.ok) {
+    for (const part of tokens.commands) {
+      const why = wordsDestructiveDelivery(part.words);
+      if (why !== null) return why;
+    }
+    return null;
   }
-  return null;
+  return wordsDestructiveDelivery(shellWords(commandBody(segment)));
+}
+
+/** The destructive-delivery description for the first matching command, or null. */
+export function destructiveDeliveryWhy(command: string): string | null {
+  let found: string | null = null;
+  visitShellCommands(
+    command,
+    (part) => {
+      if (found === null) found = wordsDestructiveDelivery(part.words);
+    },
+    (fallback) => {
+      if (found !== null) return;
+      for (const segment of shellSegments(fallback)) {
+        const why = wordsDestructiveDelivery(shellWords(commandBody(segment)));
+        if (why !== null) {
+          found = why;
+          break;
+        }
+      }
+    },
+  );
+  return found;
+}
+
+function extractFindRootTargetsFromWords(rawWords: string[], invocations: string[][]): void {
+  const words = unwrapExecutableWords(rawWords);
+  const parsed = words === null ? null : parseFindDestructive(words);
+  if (!parsed) return;
+  if (!parsed.delete && !parsed.execPayloads.some((payload) => deliveredCommandDestructive(payload))) return;
+  invocations.push(parsed.roots);
 }
 
 /** Search roots of every find invocation whose own action destroys what it walks (-delete or a
@@ -498,33 +519,23 @@ export function destructiveDeliveryWhy(command: string): string | null {
  *  ROOT_TARGET hard block as `rm -rf /` and `rm -rf ~`. */
 export function destructiveFindRootTargets(command: string): string[][] {
   const invocations: string[][] = [];
-  for (const segment of shellSegments(command)) {
-    const words = unwrapExecutableWords(shellWords(commandBody(segment)));
-    const parsed = words === null ? null : parseFindDestructive(words);
-    if (!parsed) continue;
-    if (!parsed.delete && !parsed.execPayloads.some((payload) => deliveredCommandDestructive(payload))) continue;
-    invocations.push(parsed.roots);
-  }
+  visitShellCommands(
+    command,
+    (part) => extractFindRootTargetsFromWords(part.words, invocations),
+    (fallback) => {
+      for (const segment of shellSegments(fallback)) {
+        extractFindRootTargetsFromWords(shellWords(commandBody(segment)), invocations);
+      }
+    },
+  );
   return invocations;
 }
 
 const COMMAND_PREFIX = /^(?:(?:[A-Za-z_][A-Za-z0-9_]*=(?:[^\s]+|"[^"]*"|'[^']*'))\s+)*(?:sudo\s+)?(?:command\s+)?/i;
-const FILE_REDIRECT = /(?<![0-9&>])>>?(?!\s*(?:\/dev\/null\b|&)|\()\s*\S/;
-// The clobber form `>|` (also `2>|`) and stdout+stderr `&>`/`&>>`, matched as whole operators so
-// `>| /dev/null` and `&>> /dev/null` stay allowed like `> /dev/null`; `&>&2` duplicates, not writes.
-// It runs on text whose escaped characters are masked (see clobberOrBothRedirectWrite), so `\&>` is
-// a literal `&` and `\\&>` a real `&>`, without a lookbehind.
-const CLOBBER_OR_BOTH_REDIRECT = /(?:>\||&>>?(?![>|]))(?!\s*(?:\/dev\/null\b|&))\s*\S/;
 
 function commandBody(segment: string): string {
   return segment.replace(COMMAND_PREFIX, "").trim();
 }
-
-/** Words that run the rest of the segment as the command while the OUTER shell still performs its
- * redirects, so `exec echo x > f` writes f exactly like `echo x > f`. Each may carry dash options
- * and (env) assignments before the command word. */
-const WRITER_WRAPPER = /^(?:builtin|exec|eval|command|sudo|env|nohup|time|xargs)(?=\s)/i;
-const WRAPPER_ARGUMENT = /^\s+(?:-\S*|[A-Za-z_][A-Za-z0-9_]*=(?:[^\s"']+|"[^"]*"|'[^']*'))(?=\s)/;
 const NESTED_SHELL = /^(?:[^\s]*\/)?(?:sh|bash|zsh|dash|ksh|fish)$/i;
 const FISH_SHELL = /^(?:[^\s]*\/)?fish$/i;
 const FISH_LONG_OPTIONS = [
@@ -545,7 +556,6 @@ const FISH_LONG_OPTIONS = [
   "--profile-startup",
 ] as const;
 const FISH_LONG_VALUED = new Set(["--debug", "--debug-output", "--debug-stack-frames", "--features", "--profile", "--profile-startup"]);
-const MAX_WRITER_DEPTH = 4;
 /** Wrapper options that take the NEXT word as their value. */
 const WRAPPER_VALUED: Record<string, RegExp> = {
   exec: /^-a$/,
@@ -554,28 +564,6 @@ const WRAPPER_VALUED: Record<string, RegExp> = {
   xargs: /^(?:-[IndLPsEa]|--(?:max-args|max-lines|max-procs|max-chars|delimiter|arg-file))$/,
 };
 const wrapperTakesValue = (wrapper: string, option: string) => WRAPPER_VALUED[wrapper.toLowerCase()]?.test(option) ?? false;
-const LEADING_ASSIGNMENTS = /^(?:(?:[A-Za-z_][A-Za-z0-9_]*=(?:[^\s]+|"[^"]*"|'[^']*'))\s+)*/;
-
-/** The segment body with leading wrapper words (and their options) peeled, raw text kept so the
- * redirect checks still see the redirect. Only for the shell-write routing checks. `command -v`/`-V`
- * only looks a name up, so it runs no writer: its body is "". With `peelXargs` false an `xargs`
- * stays in place: in-place `xargs sed -i` keeps its existing classification. */
-function writerBody(segment: string, peelXargs = true): string {
-  let body = segment.trim().replace(LEADING_ASSIGNMENTS, "");
-  for (let depth = 0; depth < 8; depth++) {
-    const wrapper = WRITER_WRAPPER.exec(body);
-    if (!wrapper || (!peelXargs && /^xargs$/i.test(wrapper[0]))) break;
-    let rest = body.slice(wrapper[0].length);
-    for (let argument = WRAPPER_ARGUMENT.exec(rest); argument; argument = WRAPPER_ARGUMENT.exec(rest)) {
-      const option = argument[0].trim();
-      if (/^command$/i.test(wrapper[0]) && /^-p*[vV][pvV]*$/.test(option)) return "";
-      rest = rest.slice(argument[0].length);
-      if (wrapperTakesValue(wrapper[0], option)) rest = rest.replace(/^\s+\S+(?=\s)/, "");
-    }
-    body = rest.trim().replace(LEADING_ASSIGNMENTS, "");
-  }
-  return body;
-}
 
 /** Resolve GNU `getopt_long` exact or unambiguous prefix option names for `fish`. */
 function resolveFishLongOption(name: string): string | undefined {
@@ -688,117 +676,19 @@ function extractNestedShellTexts(words: readonly string[]): string[] {
   return [];
 }
 
-/** The command texts a segment hands to another shell parser: `sh -c '<text>'`, `fish -C ... -c ...`,
- * or `eval` arguments after wrapper peeling. */
-function nestedShellTexts(segment: string): string[] {
-  return extractNestedShellTexts(shellWords(segment));
-}
-
 /**
  * Shell content writers are less reliable than the structured write/edit tools: they bypass file
  * previews, overwrite protection, and edit validation. The model is never allowed to use them.
  */
 export function isShellFileWrite(command: string): boolean {
-  return shellFileWriteAt(command, 0);
-}
-
-/** Replace completed single-quoted, double-quoted, ANSI-C ($'...') and backslash-escaped spans with
- *  inert placeholders so regex redirect checks ignore quoted/escaped operators. Unterminated quotes
- *  leave their tail unmasked (fail closed). Joins backslash-newline continuations outside single
- *  quotes. Linear in `text.length`. */
-function maskQuotedShellText(text: string): string {
-  const out: string[] = [];
-  let index = 0;
-  while (index < text.length) {
-    const ch = text[index];
-    if (ch === "\\" && index + 1 < text.length) {
-      if (text[index + 1] === "\n") {
-        index += 2;
-        continue;
-      }
-      out.push("__");
-      index += 2;
-      continue;
-    }
-    if (ch === "$" && text[index + 1] === "'") {
-      let end = index + 2;
-      while (end < text.length && text[end] !== "'") {
-        end += text[end] === "\\" && end + 1 < text.length ? 2 : 1;
-      }
-      if (end >= text.length) {
-        out.push(text.slice(index));
-        break;
-      }
-      out.push("$'_'");
-      index = end + 1;
-      continue;
-    }
-    if (ch === "'") {
-      const end = text.indexOf("'", index + 1);
-      if (end === -1) {
-        out.push(text.slice(index));
-        break;
-      }
-      out.push("'_'");
-      index = end + 1;
-      continue;
-    }
-    if (ch === '"') {
-      let end = index + 1;
-      while (end < text.length && text[end] !== '"') {
-        end += text[end] === "\\" && end + 1 < text.length ? 2 : 1;
-      }
-      if (end >= text.length) {
-        out.push(text.slice(index));
-        break;
-      }
-      out.push('"_"');
-      index = end + 1;
-      continue;
-    }
-    out.push(ch);
-    index++;
-  }
-  return out.join("");
-}
-
-function shellFileWriteAt(command: string, depth: number): boolean {
-  if (depth > MAX_WRITER_DEPTH) return false;
-  return shellSegments(command).some((segment) => {
-    if (nestedShellTexts(segment).some((nested) => shellFileWriteAt(nested, depth + 1))) return true;
-    const body = writerBody(segment);
-    const unquoted = maskQuotedShellText(body);
-    if (/^(?:echo|printf)\b/i.test(body) && FILE_REDIRECT.test(unquoted)) return true;
-    if (/^tee\b(?:\s+-[A-Za-z]+)*\s+(?!-)(?!\/dev\/null\b)\S+/i.test(body)) return true;
-    if (/^cat\b[^\n]*<<-?\s*\S+/i.test(body) && FILE_REDIRECT.test(unquoted)) return true;
-    // perl: `[A-HJ-Za-hj-z]*` is disjoint from `i`, so matching is linear even on a long `-ii…i0`
-    // word, while keeping the case-insensitive word boundary so `-I2026` / `-Mlib2` are not refused
-    // and pre-#168 main behavior on `-I.` / `-MIO::File` is preserved.
-    // sed in place: -i alone, inside a short-option cluster (-Ei), with a glued backup suffix (-ibak), or the long
-    // option or any GNU prefix of it (--in-place, --in).
-    if (/^(?:sed\b[^\n]*[ \t](?:-[A-HJ-Za-hj-z]*i|--i)|perl\b[^\n]*[ \t]-[A-HJ-Za-hj-z]*i[A-Za-z]*\b)/i.test(writerBody(segment, false))) return true;
-    return false;
-  }) || clobberOrBothRedirectWrite(command) || tokenWrite(command);
-}
-
-/** `>|`, `N>|`, `&>` and `&>>` writes, which the split above cuts off from their targets (it reads
- *  their `|` as a pipe and their `&` as a background operator). A second pass that only ADDS these
- *  operators, so every other classification stays exactly as above. Its split also joins line
- *  continuations: `echo x &\<newline>> out.txt` is the same write. */
-function clobberOrBothRedirectWrite(command: string): boolean {
-  return shellSegments(command, true).some((segment) => {
-    const body = writerBody(segment);
-    if (!/^(?:echo|printf|tee)\b/i.test(body) && !/^cat\b[^\n]*<<-?\s*\S+/i.test(body)) return false;
-    // Mask quoted and escaped spans linearly so quoted operators do not trigger writes.
-    return CLOBBER_OR_BOTH_REDIRECT.test(maskQuotedShellText(body));
-  });
+  return tokenWrite(command);
 }
 
 const TOKEN_MAX_DEPTH = 32;
 const TOKEN_MAX_LENGTH = 262144;
 const TOKEN_JOIN_CONTINUATIONS = true;
 const TOKEN_NEST_START = /^(?:\$\(\(|\$\(|\$\{|`)/;
-const TOKEN_REDIRECT = /^(?:&>>|&>|<<<|<<-|<<|<&|<|>>|>\||>&|>)/;
+const TOKEN_REDIRECT = /^(?:&>>|&>&|&>|<<<|<<-|<<|<&|<|>>|>\||>&|>)/;
 const COMPOUND_INTRODUCERS = new Set(["{", "!", "if", "then", "elif", "else", "do", "while", "until", "coproc"]);
 
 /** Look ahead by at most three logical characters, joining only backslash + LF pairs. */
@@ -978,11 +868,25 @@ function extractHeredocSubstitutions(
   return { ok: true, bounded: false, nested };
 }
 
+interface ShellRedirectToken {
+  op: string;
+  target: string;
+  heredocBody?: string;
+}
+
+interface ShellCommandTokens {
+  words: string[];
+  redirects: ShellRedirectToken[];
+  nested: string[];
+  rawText: string;
+  danglingRedirect?: boolean;
+}
+
 /** Heredoc bodies are data unless the delimiter is unquoted (when `$(...)` and backticks expand). */
 function tokenHeredocEnd(
   command: string,
   index: number,
-  heredocs: Array<{ delimiter: string; stripTabs: boolean; quoted: boolean }>,
+  heredocs: Array<{ delimiter: string; stripTabs: boolean; quoted: boolean; redirect?: ShellRedirectToken }>,
   depth?: number,
   nestedOut?: string[],
 ): { index: number; ok: boolean; bounded: boolean } {
@@ -995,10 +899,12 @@ function tokenHeredocEnd(
       index = newline === -1 ? command.length : newline + 1;
       const candidate = heredoc.stripTabs ? line.replace(/^\t+/, "") : line;
       if (candidate === heredoc.delimiter) break;
-      if (!heredoc.quoted && nestedOut !== undefined) bodyLines.push(candidate);
+      bodyLines.push(candidate);
     }
+    const body = bodyLines.join("\n");
+    if (heredoc.redirect) heredoc.redirect.heredocBody = body;
     if (!heredoc.quoted && nestedOut !== undefined && depth !== undefined && bodyLines.length > 0) {
-      const res = extractHeredocSubstitutions(bodyLines.join("\n"), depth);
+      const res = extractHeredocSubstitutions(body, depth);
       if (!res.ok) return { index, ok: false, bounded: res.bounded };
       nestedOut.push(...res.nested);
     }
@@ -1006,15 +912,15 @@ function tokenHeredocEnd(
   return { index, ok: true, bounded: false };
 }
 
-/** A bounded word/operator scan used only to add shell-write refusals. */
+/** A bounded word/operator scan shared by write detection and tokenizer-backed command checks. */
 function shellWriteTokens(command: string, depth: number): {
   ok: boolean;
   bounded: boolean;
-  commands: Array<{ words: string[]; redirects: Array<{ op: string; target: string }>; nested: string[] }>;
+  commands: ShellCommandTokens[];
 } {
-  const commands: Array<{ words: string[]; redirects: Array<{ op: string; target: string }>; nested: string[] }> = [];
+  const commands: ShellCommandTokens[] = [];
   if (command.length > TOKEN_MAX_LENGTH || depth > TOKEN_MAX_DEPTH) return { ok: false, bounded: true, commands };
-  let current: (typeof commands)[number] = { words: [], redirects: [], nested: [] };
+  let current: ShellCommandTokens = { words: [], redirects: [], nested: [], rawText: "" };
   const frames: Array<{
     close: string;
     start: number;
@@ -1026,7 +932,7 @@ function shellWriteTokens(command: string, depth: number): {
     delimiter: { parts: string[]; started: boolean; stripTabs: boolean; quoted: boolean } | undefined;
     heredocs: Array<{ delimiter: string; stripTabs: boolean; quoted: boolean }>;
   }> = [];
-  const heredocs: Array<{ delimiter: string; stripTabs: boolean; quoted: boolean }> = [];
+  const heredocs: Array<{ delimiter: string; stripTabs: boolean; quoted: boolean; redirect?: ShellRedirectToken }> = [];
   let quote: "'" | '"' | null = null;
   let word: string[] = [];
   let started = false;
@@ -1034,6 +940,11 @@ function shellWriteTokens(command: string, depth: number): {
   let wordQuoted = false;
   let wordParenDepth = 0;
   let redirect: string | undefined;
+  let rawSpans: string[] = [];
+  let spanStart = 0;
+  const flushSpan = (end: number): void => {
+    if (end > spanStart) rawSpans.push(command.slice(spanStart, end));
+  };
   const finishWord = (): void => {
     if (!started) return;
     const value = word.join("");
@@ -1043,8 +954,11 @@ function shellWriteTokens(command: string, depth: number): {
     descriptor = true;
     wordQuoted = false;
     if (redirect !== undefined) {
-      current.redirects.push({ op: redirect, target: value });
-      if (redirect === "<<" || redirect === "<<-") heredocs.push({ delimiter: value, stripTabs: redirect === "<<-", quoted });
+      const entry: ShellRedirectToken = { op: redirect, target: value };
+      current.redirects.push(entry);
+      if (redirect === "<<" || redirect === "<<-") {
+        heredocs.push({ delimiter: value, stripTabs: redirect === "<<-", quoted, redirect: entry });
+      }
       redirect = undefined;
     } else if (
       current.redirects.length === 0 &&
@@ -1057,10 +971,18 @@ function shellWriteTokens(command: string, depth: number): {
       current.words.push(value);
     }
   };
-  const finishCommand = (): void => {
+  const finishCommand = (endIndex: number, nextStart = endIndex): void => {
     finishWord();
-    if (current.words.length || current.redirects.length || current.nested.length) commands.push(current);
-    current = { words: [], redirects: [], nested: [] };
+    flushSpan(endIndex);
+    spanStart = nextStart;
+    const rawText = rawSpans.join("").trim();
+    rawSpans = [];
+    if (redirect !== undefined) current.danglingRedirect = true;
+    if (current.words.length || current.redirects.length || current.nested.length || current.danglingRedirect) {
+      current.rawText = rawText;
+      commands.push(current);
+    }
+    current = { words: [], redirects: [], nested: [], rawText: "" };
     redirect = undefined;
     wordParenDepth = 0;
   };
@@ -1119,8 +1041,10 @@ function shellWriteTokens(command: string, depth: number): {
       continue;
     }
     if (ch === "#" && activeQuote === null && (frame ? (frame.close === ")" || frame.close === "`") && frame.wordStart : !started)) {
+      if (!frame) flushSpan(index);
       const newline = command.indexOf("\n", index);
       index = newline === -1 ? command.length : newline;
+      if (!frame) spanStart = index;
       continue;
     }
     if (frame && activeQuote === null && ch === frame.close[0] && frame.parens === 0) {
@@ -1278,15 +1202,19 @@ function shellWriteTokens(command: string, depth: number): {
     }
     if (ch === " " || ch === "\t" || ch === "\n") {
       finishWord();
-      index++;
       if (ch === "\n") {
-        finishCommand();
+        const lineEnd = index;
+        index++;
+        finishCommand(lineEnd, index);
         if (heredocs.length > 0) {
           const res = tokenHeredocEnd(command, index, heredocs, depth, current.nested);
           if (!res.ok) return { ok: false, bounded: res.bounded, commands };
           index = res.index;
+          spanStart = index;
           heredocs.length = 0;
         }
+      } else {
+        index++;
       }
       continue;
     }
@@ -1308,6 +1236,7 @@ function shellWriteTokens(command: string, depth: number): {
       const ahead = tokenLookahead(command, index);
       const op = TOKEN_REDIRECT.exec(ahead.text)?.[0];
       if (op !== undefined) {
+        if (redirect !== undefined && !started) return { ok: false, bounded: false, commands };
         // A leading descriptor number stays on a `>` operator: only stdout (none or 1) or `&>` writes content.
         const fd = started && descriptor && redirect === undefined && op.startsWith(">") ? word.join("") : "";
         if (started && descriptor && redirect === undefined) { word = []; started = false; descriptor = true; wordQuoted = false; }
@@ -1331,7 +1260,7 @@ function shellWriteTokens(command: string, depth: number): {
           index = ahead.ends[1];
           continue;
         }
-        finishCommand();
+        finishCommand(index, index + 1);
         index++;
         continue;
       }
@@ -1349,14 +1278,15 @@ function shellWriteTokens(command: string, depth: number): {
         index++;
         continue;
       }
-      finishCommand();
+      finishCommand(index, index + 1);
       index++;
       continue;
     }
     if (ch === ";" || ch === "&" || ch === "|") {
-      finishCommand();
       const ahead = tokenLookahead(command, index);
-      index = ahead.ends[(ch === "&" || ch === "|") && ahead.text[1] === ch ? 1 : 0];
+      const next = ahead.ends[(ch === "&" || ch === "|") && ahead.text[1] === ch ? 1 : 0];
+      finishCommand(index, next);
+      index = next;
       continue;
     }
     word.push(ch);
@@ -1365,8 +1295,43 @@ function shellWriteTokens(command: string, depth: number): {
     index++;
   }
   if (quote !== null || frames.length > 0) return { ok: false, bounded: false, commands };
-  finishCommand();
+  finishCommand(command.length);
   return { ok: true, bounded: false, commands };
+}
+
+/** Visit every tokenized command (including substitutions and nested shell texts) up to TOKEN_MAX_DEPTH. */
+function visitShellCommands(
+  command: string,
+  onCommand: (part: ShellCommandTokens) => void,
+  onFallback: (fallbackCommand: string) => void,
+  depth = 0,
+  seen = new Map<number, Set<string>>(),
+): void {
+  if (depth > TOKEN_MAX_DEPTH) {
+    onFallback(command);
+    return;
+  }
+  let levelSeen = seen.get(depth);
+  if (levelSeen === undefined) {
+    levelSeen = new Set();
+    seen.set(depth, levelSeen);
+  }
+  if (levelSeen.has(command)) return;
+  levelSeen.add(command);
+  const tokens = shellWriteTokens(command, depth);
+  if (!tokens.ok) {
+    onFallback(command);
+    return;
+  }
+  for (const part of tokens.commands) {
+    onCommand(part);
+    for (const nested of part.nested) {
+      visitShellCommands(nested, onCommand, onFallback, depth + 1, seen);
+    }
+    for (const nestedShell of extractNestedShellTexts(part.words)) {
+      visitShellCommands(nestedShell, onCommand, onFallback, depth + 1, seen);
+    }
+  }
 }
 
 /** Apply writerBody's wrapper grammar to words without reparsing quoted or escaped operators. */
@@ -1479,15 +1444,26 @@ function tokenWriteAt(command: string, depth: number, cache: Map<number, Map<str
     const fileRedirect = part.redirects.some((redirect) => {
       if (redirect.target === "/dev/null") return false;
       // `>&N` duplicates, `>&N-` moves and `>&-` closes a descriptor; any other target is a file.
-      if (/^1?>&$/.test(redirect.op)) return !/^(?:\d+-?|-)$/.test(redirect.target);
-      return /^(?:1?(?:>|>>|>\|)|&>|&>>)$/.test(redirect.op);
+      if (/^(?:1?>&|&>&)$/.test(redirect.op)) return !/^(?:\d+-?|-)$/.test(redirect.target);
+      return /^(?:1?(?:>|>>)|(?:\d*)>\|)|&>|&>>$/.test(redirect.op);
     });
-    if (/^(?:echo|printf)$/i.test(words[0] ?? "") && fileRedirect) return true;
+    if (/^(?:echo|printf|tee)$/i.test(words[0] ?? "") && fileRedirect) return true;
     if (/^cat$/i.test(words[0] ?? "") && part.redirects.some((redirect) => /^<<-?$/.test(redirect.op)) && fileRedirect) return true;
-    if (/^tee$/i.test(words[0] ?? "") && words.slice(1).some((word) => !word.startsWith("-") && word !== "/dev/null")) return true;
+    if (/^tee$/i.test(words[0] ?? "")) {
+      let parseOptions = true;
+      for (const word of words.slice(1)) {
+        if (parseOptions && word === "--") {
+          parseOptions = false;
+          continue;
+        }
+        if (parseOptions && word.startsWith("-")) continue;
+        if (word !== "/dev/null") return true;
+      }
+    }
     const inPlace = tokenWriterWords(part.words, false);
-    return (/^sed$/i.test(inPlace[0] ?? "") && sedHasInPlace(inPlace)) ||
-      (/^perl$/i.test(inPlace[0] ?? "") && perlHasInPlace(inPlace));
+    const inPlaceCommand = inPlace[0]?.split("/").pop() ?? "";
+    return (/^sed\b/i.test(inPlaceCommand) && sedHasInPlace(inPlace)) ||
+      (/^perl\b/i.test(inPlaceCommand) && perlHasInPlace(inPlace));
   });
   results.set(command, result);
   return result;
@@ -1503,18 +1479,20 @@ const SAFE_TARGET_TEXT = /^[A-Za-z0-9._\/+@%=,: -]+$/;
 
 /** A command is plain when its whole raw text is one simple command whose redirect destination
  * cannot be obscured: no quotes, escapes, globs, expansions, or other special characters; one
- * segment; no comment, heredoc, or fd redirects; no wrapper or nested-shell executable; and no
+ * command; no comment, heredoc, or fd redirects; no wrapper or nested-shell executable; and no
  * leading VAR= assignment. Wording only; it never decides whether to block. */
 function isPlainShellCommand(command: string): boolean {
-  const segments = shellSegments(command);
-  // Any raw |, & or ; (even one the split drops, like a trailing pipe) and any tab or other
+  // Any raw |, & or ; (even one a splitter drops, like a trailing pipe) and any tab or other
   // non-printable character make the command not plain.
-  if (segments.length !== 1 || /['"\\*?\[\]{}~()<|&;]|[^\x20-\x7e]|[#`$]|\d>/.test(command)) return false;
+  if (/['"\\*?\[\]{}~()<|&;]|[^\x20-\x7e]|[#`$]|\d>/.test(command)) return false;
+  const tokens = shellWriteTokens(command, 0);
+  if (!tokens.ok || tokens.commands.length !== 1) return false;
+  const [part] = tokens.commands;
   // The executable must be a plain word on its own: `perl>out.txt -pi ...` hides the interpreter
   // behind an attached redirect. This also rejects a leading VAR= assignment, which can preload
   // code before the visible command runs.
-  if (!/^[A-Za-z0-9._\/+-]+$/.test(shellWords(segments[0])[0] ?? "")) return false;
-  const executable = shellWords(segments[0])[0].split("/").pop() ?? "";
+  if (part.nested.length > 0 || part.danglingRedirect || !/^[A-Za-z0-9._\/+-]+(?:$|\s)/.test(command.trimStart()) || !/^[A-Za-z0-9._\/+-]+$/.test(part.words[0] ?? "")) return false;
+  const executable = part.words[0].split("/").pop() ?? "";
   // A nested shell (`bash -c '...'`) hides its own cd and wrappers from this check.
   return !/^(?:builtin|command|exec|env|cd|pushd|popd|eval|sudo|xargs|bash|sh|zsh|dash|ksh|fish)$/.test(executable);
 }
@@ -1523,29 +1501,19 @@ function isSafeTargetText(text: string): boolean {
   return SAFE_TARGET_TEXT.test(text) && redactSecrets(text) === text;
 }
 
-/** Shared wording gate for shell and interpreter writers; it never decides whether to block. */
-function shellWriteCommandBody(command: string): string | null {
-  if (!isPlainShellCommand(command)) return null;
-  return commandBody(shellSegments(command)[0]);
-}
-
 function shellWriteTargets(command: string): string[] {
-  const body = shellWriteCommandBody(command);
-  if (body === null) return [""];
+  if (!isPlainShellCommand(command)) return [""];
+  const tokens = shellWriteTokens(command, 0);
+  const part = tokens.commands[0];
+  if (!tokens.ok || !part) return [""];
   // An interpreter's inline code can write anywhere, so a redirect after one names nothing.
-  const executable = shellWords(body)[0]?.split("/").pop() ?? "";
+  const executable = part.words[0]?.split("/").pop() ?? "";
   // Any executable NAMED like an interpreter (perl5.34, perl-5.34, perl.pl, python3.13t) counts.
   if (/^(?:python|pypy|node|ruby|perl)/i.test(executable)) return [""];
-  const tokenPattern = /(?:'[^']*'|"(?:[^"\\]|\\.)*"|\\.|[^ \t'"\\<>])+|>>?|</g;
-  if (body.replace(tokenPattern, "").trim()) return [""];
-  const tokens = body.match(tokenPattern) ?? [];
   const rawTargets: string[] = [];
-  for (let index = 0; index < tokens.length; index++) {
-    if (!/^>>?$/.test(tokens[index])) continue;
-    // A redirect without a plain word after it is a syntax error: the shell opens nothing at all.
-    const next = tokens[index + 1];
-    if (next === undefined || /^[<>]/.test(next)) return [""];
-    rawTargets.push(next);
+  for (const redirect of part.redirects) {
+    if (!/^>>?$/.test(redirect.op)) return [""];
+    rawTargets.push(redirect.target);
   }
   // tee's operands count only when the executable is tee itself, spelled exactly (case-sensitive
   // filesystems have no TEE).
@@ -1553,12 +1521,7 @@ function shellWriteTargets(command: string): string[] {
     // tee may take options anywhere in its argv (GNU permutes them, even after a redirect), and an
     // unknown one or --help means it opens no file. Name its operands only when every other word
     // is -a or -i (or both), wherever it appears.
-    for (let index = 1; index < tokens.length; index++) {
-      const token = tokens[index];
-      if (/^>>?$/.test(token)) {
-        index++;
-        continue;
-      }
+    for (const token of part.words.slice(1)) {
       if (/^-[ai]+$/.test(token)) continue;
       if (!PLAIN_TARGET.test(token) || token.startsWith("-")) return [""];
       rawTargets.push(token);
@@ -1687,15 +1650,11 @@ function inlineWriteTargets(payload: string, kind: InterpreterKind): string[] {
   return targets;
 }
 
-/** The inline payload of an interpreter one-liner segment — the word after -c (python) or
- *  -e/--eval (node/ruby/perl), or the heredoc body a `<< MARKER` introduces — or null when this
- *  segment is not an interpreter one-liner. */
-function interpreterInlinePayload(
-  segment: string,
-  command: string,
+function interpreterInlinePayloadFromWords(
+  rawWords: string[],
+  heredocBody?: string,
 ): { kind: InterpreterKind; payload: string } | null {
-  const body = commandBody(segment);
-  const words = unwrapExecutableWords(shellWords(body));
+  const words = unwrapExecutableWords(rawWords);
   if (words === null) return null;
   const word = (words[0]?.split("/").pop() ?? "").toLowerCase();
   const kind: InterpreterKind | null =
@@ -1710,6 +1669,7 @@ function interpreterInlinePayload(
             : null;
   if (kind === null) return null;
   // The inline payload: the word after -c (python) or -e/--eval (node/ruby/perl).
+  let sawScriptFile = false;
   for (let index = 1; index < words.length; index++) {
     const word = words[index];
     if (word === "--") break;
@@ -1722,11 +1682,34 @@ function interpreterInlinePayload(
     }
     const valued = kind === "python" ? /^-[WX]$/ : kind === "node" ? /^(?:-r|--require|--import|--input-type)$/ : /^(?:-r|-I|-F)$/;
     if (valued.test(word)) index++;
-    else if (!word.startsWith("-") || word === "-") break; // script files and their argv are not inline payloads
+    else if (!word.startsWith("-") || word === "-") {
+      if (word !== "-") sawScriptFile = true;
+      break; // script files and their argv are not inline payloads
+    }
   }
-  // Heredoc form (python -<<): the script sits in the lines after the marker, which
-  // shellSegments splits into separate segments — so the payload is recovered from the original
-  // command text, up to the marker line.
+  if (!sawScriptFile && heredocBody !== undefined) return { kind, payload: heredocBody };
+  return null;
+}
+
+/** Legacy fallback when a command fails tokenization (e.g., unterminated quotes). */
+function interpreterInlinePayloadFallback(
+  segment: string,
+  command: string,
+): { kind: InterpreterKind; payload: string } | null {
+  const body = commandBody(segment);
+  const words = shellWords(body);
+  const inline = interpreterInlinePayloadFromWords(words);
+  if (inline !== null) return inline;
+  const unwrapped = unwrapExecutableWords(words);
+  if (unwrapped === null) return null;
+  const word = (unwrapped[0]?.split("/").pop() ?? "").toLowerCase();
+  const kind: InterpreterKind | null =
+    /^python\d*(?:\.\d+)?$/.test(word) || /^pypy\d*$/.test(word)
+      ? "python"
+      : word === "node" || word === "ruby" || word === "perl"
+        ? word
+        : null;
+  if (kind === null) return null;
   const marker = /<<-?\s*(?:'([A-Za-z_]\w*)'|"([A-Za-z_]\w*)"|([A-Za-z_]\w*))\s*$/.exec(body);
   if (marker) {
     const at = command.indexOf(segment);
@@ -1743,9 +1726,7 @@ function interpreterInlinePayload(
   return null;
 }
 
-/** Every recognized inline write target, with "" for an unresolved target and [] when none was
- * recognized. This is a conservative heuristic over known idioms, not a proof about arbitrary code. */
-export function interpreterWriteTargets(command: string, depth = 0): string[] {
+function interpreterWriteTargetsFallback(command: string, depth: number): string[] {
   if (depth >= 8) return [""];
   const targets: string[] = [];
   const changesCwd = shellSegments(command).some((segment) =>
@@ -1757,10 +1738,40 @@ export function interpreterWriteTargets(command: string, depth = 0): string[] {
       const flag = words.findIndex((word, index) => index > 0 && /^-[^-]*c/.test(word));
       if (flag !== -1 && words[flag + 1] !== undefined) targets.push(...interpreterWriteTargets(words[flag + 1], depth + 1));
     }
-    const inline = interpreterInlinePayload(segment, command);
+    const inline = interpreterInlinePayloadFallback(segment, command);
     if (inline === null) continue;
     targets.push(...inlineWriteTargets(inline.payload, inline.kind));
   }
+  return targets.map((target) => changesCwd && !isAbsolute(target) ? "" : target);
+}
+
+/** Every recognized inline write target, with "" for an unresolved target and [] when none was
+ * recognized. This is a conservative heuristic over known idioms, not a proof about arbitrary code. */
+export function interpreterWriteTargets(command: string, depth = 0): string[] {
+  if (depth >= 8) return [""];
+  const targets: string[] = [];
+  let changesCwd = false;
+  visitShellCommands(
+    command,
+    (part) => {
+      const unwrapped = unwrapExecutableWords(part.words);
+      const commandWord = (unwrapped?.[0]?.split("/").pop() ?? "").toLowerCase();
+      if (
+        /^(?:cd|pushd|popd)$/.test(commandWord) ||
+        part.words.some((word) => /^--chdir(?:=|$)/.test(word)) ||
+        part.words.some((word, index) => index > 0 && word === "-C" && (part.words[index - 1]?.split("/").pop() ?? "") === "env")
+      ) {
+        changesCwd = true;
+      }
+      const heredocBody = part.redirects.find((redirect) => /^<<-?$/.test(redirect.op) && redirect.heredocBody !== undefined)?.heredocBody;
+      const inline = interpreterInlinePayloadFromWords(part.words, heredocBody);
+      if (inline !== null) targets.push(...inlineWriteTargets(inline.payload, inline.kind));
+    },
+    (fallback) => {
+      targets.push(...interpreterWriteTargetsFallback(fallback, depth));
+    },
+    depth,
+  );
   return targets.map((target) => changesCwd && !isAbsolute(target) ? "" : target);
 }
 
@@ -1816,12 +1827,38 @@ function consumerWritePath(path: string, cwd: string): string | null {
 
 /** Ignore literal echo/printf payloads when classifying risk; they are data, not executed commands. */
 export function shellRiskText(command: string): string {
-  return shellSegments(command)
-    .filter((segment) => {
-      const body = commandBody(segment);
-      return !/^(?:echo|printf)\b/i.test(body) || /\$\(|`/.test(body);
-    })
-    .join("\n");
+  const tokens = shellWriteTokens(command, 0);
+  if (!tokens.ok) {
+    return shellSegments(command)
+      .filter((segment) => {
+        const body = commandBody(segment);
+        return !/^(?:echo|printf)\b/i.test(body) || /\$\(|`/.test(body);
+      })
+      .join("\n");
+  }
+  const parts: string[] = [];
+  for (const part of tokens.commands) {
+    let start = 0;
+    while (/^[A-Za-z_]\w*=/.test(part.words[start] ?? "")) start++;
+    while (/^(?:sudo|command)$/i.test(part.words[start] ?? "")) start++;
+    const head = part.words[start] ?? "";
+    const isEcho = /^(?:echo|printf)$/i.test(head);
+    if (!isEcho || part.nested.length > 0) {
+      if (part.rawText) {
+        parts.push(part.rawText);
+        for (const redirect of part.redirects) {
+          if (/^<<-?$/.test(redirect.op) && redirect.target) parts.push(redirect.target);
+        }
+      }
+    }
+    if (part.nested.length > 0) {
+      for (const nested of part.nested) {
+        const nestedRisk = shellRiskText(nested);
+        if (nestedRisk) parts.push(nestedRisk);
+      }
+    }
+  }
+  return parts.join("\n");
 }
 
 /** Git index/history changes are deliberate checkpoints, not a routine implementation detail. */

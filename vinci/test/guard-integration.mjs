@@ -509,9 +509,9 @@ async function shellWriteWrapperChecks() {
       ["SI-I", "sed -I s/a/b/ f", true, "main already refuses"],
       ["PI-pi_bak", "perl -pi_bak -e 's/a/b/' out.txt", true, "main already refuses"],
       ["PI-pi0", "perl -pi0 -e 's/a/b/g' input.txt", true, "main already refuses"],
-      ["SO-fix", "sed -n '/ -fix/p' f", true, "accepted over-refusal (fail closed)"],
-      ["SO-fglued", "sed -fscript.sed f", true, "accepted over-refusal (fail closed)"],
-      ["SO-ddash", "sed -n '/ --in/p' f", true, "accepted over-refusal (fail closed)"],
+      ["SO-fix", "sed -n '/ -fix/p' f", false, "tokenizer allows read-only sed script (#240)"],
+      ["SO-fglued", "sed -fscript.sed f", false, "tokenizer allows glued -f script (#240)"],
+      ["SO-ddash", "sed -n '/ --in/p' f", false, "tokenizer allows quoted --in script (#240)"],
       ["SC-n", "sed -n p f", false, "control"],
       ["SC-E", "sed -E s/a/b/ f", false, "control"],
       ["SC-e", "sed -e s/a/b/ f", false, "control"],
@@ -2384,7 +2384,7 @@ try {
   for (const [operator, commands] of [
     // A descriptor duplication before the write (`2>&1`, `>&2`) must not split it off either.
     [">|", ["echo x >| out.txt", "echo x >|out.txt", "echo x>|out.txt", "cat <<'EOF' >| out.txt\nx\nEOF", "printf x >&2 >|out.txt", "echo x >&2>|out.txt", "printf x >&2 >\\\n| out.txt", "true && echo x >| out.txt", "true \\\\\necho x >| out.txt", "true \\>| echo x >|out.txt", "echo x <&0 >| out.txt", "command echo x >|out.txt", "echo x >|./out.txt", "echo x >|-o"]],
-    ["&>", ["echo x &> out.txt", "echo x &>out.txt", "printf x&>out.txt", "echo x 2>&1 &>out.txt", "tee &> out.txt", "echo x &\\\n> out.txt", "true &&echo x &> out.txt", "echo x \\\\&> out.txt", "echo 'a # b' &> out.txt", "echo x# &> out.txt", "echo x # note\necho y &> out.txt", "true # note\necho y &> out.txt", "echo x\\ #foo &> out.txt", "echo x \\ # &> out.txt", "echo ${v:- #} &> out.txt", "true ${v:-; #}; echo x &> out.txt", "true \\\r\necho x &> out.txt", "echo x # &>out.txt", "echo x <&0 &> out.txt", "echo x &\\\n\\\n> out.txt", "sudo echo x &>out.txt", "echo x &>../o", "echo x \\\\\\\\&> out.txt"]],
+    ["&>", ["echo x &> out.txt", "echo x &>out.txt", "printf x&>out.txt", "echo x 2>&1 &>out.txt", "tee &> out.txt", "echo x &\\\n> out.txt", "true &&echo x &> out.txt", "echo x \\\\&> out.txt", "echo 'a # b' &> out.txt", "echo x# &> out.txt", "echo x # note\necho y &> out.txt", "true # note\necho y &> out.txt", "echo x\\ #foo &> out.txt", "echo x \\ # &> out.txt", "echo ${v:- #} &> out.txt", "true ${v:-; #}; echo x &> out.txt", "true \\\r\necho x &> out.txt", "echo x <&0 &> out.txt", "echo x &\\\n\\\n> out.txt", "sudo echo x &>out.txt", "echo x &>../o", "echo x \\\\\\\\&> out.txt"]],
     ["&>>", ["echo x &>> out.txt", "echo x &>>out.txt", "echo x >&2 &>>out.txt", "echo x | tee -a &>> out.txt", "sleep 1 & echo x &>> out.txt", "echo x \\\\&>> out.txt", "echo x 0<&0 &>> out.txt", "VAR=1 echo x &>> out.txt"]],
     ["N>|", ["echo x 2>| out.txt", "printf x 2>|out.txt", "echo x 12>|out.txt", "echo x 2>&1 2>|out.txt", "echo x 2>&1>|out.txt", "echo x 2>\\\n|out.txt", "echo x <&0 2>| out.txt"]],
   ]) {
@@ -2638,8 +2638,8 @@ try {
     ["242-6d", 'perl -e \'print "x -Mlib2"\'', false],
     ["242-6d2", "perl -V:i -e 'print qq(ok)'", false],
     ["242-6d3", "perl '-Ci' -e 'print qq(ok)'", false],
-    ["242-6m1", "perl -I. -e 'print qq(ok)'", true],
-    ["242-6m2", "perl -MIO::File -e 'print qq(ok)'", true],
+    ["242-6m1", "perl -I. -e 'print qq(ok)'", false],
+    ["242-6m2", "perl -MIO::File -e 'print qq(ok)'", false],
     ["242-6e", "true $\\\n'can\\'t > data'", false],
     ["242-6f", "echo x 2>&1 >(cat)", false],
     ["242-6f2", "echo x 2> >(cat)", false],
@@ -2661,7 +2661,7 @@ try {
   }
   // Outside this change's operators, behaviour is pinned as it was (not an endorsement of either).
   check("plain `2> file` keeps its previous classification (not a write form here)", !guard.isShellFileWrite("echo x 2> err.txt"));
-  check("`>> /dev/null` keeps its previous classification", guard.isShellFileWrite("echo x >> /dev/null"));
+  check("`>> /dev/null` writes to /dev/null and is allowed (#240)", !guard.isShellFileWrite("echo x >> /dev/null"));
   check("168: a plain `>` after `2>&1` is a write", guard.isShellFileWrite("echo x 2>&1 > out.txt"));
   check("`2>&1 >> /dev/null` keeps its previous classification", !guard.isShellFileWrite("echo x 2>&1 >> /dev/null"));
   check("`echo >& tee out.txt` keeps its previous classification", guard.isShellFileWrite("echo >& tee out.txt"));
@@ -2756,10 +2756,96 @@ try {
         selections.length === selectionCount,
     );
   }
-  // Comments are not parsed (a look-alike `#` could hide a write), so an operator in comment text
-  // counts as a write, as `>` already does on main.
-  check("`>|` in comment text is classified as a write, like `>`", guard.isShellFileWrite("echo x # >| out.txt"));
-  check("`>` in comment text keeps its previous classification", guard.isShellFileWrite("echo x # > out.txt"));
+  // #240(a): Operators/writers in comment text are data, not shell file writes.
+  for (const command of [
+    "echo x # > f",
+    "echo x # >| out.txt",
+    "echo x # > out.txt",
+    "echo x # &>out.txt",
+    "echo x # tee out.txt",
+    "echo x # sed -i s/a/b/ f",
+  ]) {
+    const selectionCount = selections.length;
+    const result = await toolCall("bash", { command });
+    check(
+      `#240(a) operator in comment text is not a shell file write and runs unprompted: ${JSON.stringify(command)}`,
+      guard.isShellFileWrite(command) === false && result === undefined && selections.length === selectionCount,
+    );
+  }
+  // #240(b): Tokenizer-backed command parsing for recursive-rm, find, destructive-delivery,
+  // interpreter-target, and wording checks.
+  for (const command of [
+    "cat <<'EOF'\nrm -rf /\nEOF",
+    "cat <<'EOF'\nfind ~ -delete\nEOF",
+    "cat <<'EOF'\nshred ./scratch.bin\nEOF",
+    `cat <<'EOF'\npython3 -c "open('${homedir()}/.zshenv','a').write('x')"\nEOF`,
+    "echo ok # ; rm -rf /",
+    "echo ok # ; find ~ -delete",
+    "echo ok # ; shred ./scratch.bin",
+    `echo ok # ; python3 -c "open('${homedir()}/.zshenv','a').write('x')"`,
+    "echo $'a\\'; rm -rf /'",
+    "echo $'a\\'; find ~ -delete'",
+    "echo $'a\\'; shred ./scratch.bin'",
+    `echo $'a\\'; python3 -c "open('${homedir()}/.zshenv','a').write('x')"'`,
+  ]) {
+    const selectionCount = selections.length;
+    const result = await toolCall("bash", { command });
+    check(
+      `#240(b) inert heredoc/comment/$'...' data is not misclassified as destructive/write: ${JSON.stringify(command)}`,
+      result === undefined && selections.length === selectionCount,
+    );
+  }
+  for (const command of [
+    "{ rm -rf /; }",
+    "(rm -rf /)",
+    "if true; then rm -rf /; fi",
+    "echo $(rm -rf /)",
+    "echo `rm -rf /`",
+    "cat <<EOF\n$(rm -rf /)\nEOF",
+    "{ find ~ -delete; }",
+    "echo $(find ~ -delete)",
+    "cat <<EOF\n$(find ~ -delete)\nEOF",
+  ]) {
+    const selectionCount = selections.length;
+    const result = await toolCall("bash", { command });
+    check(
+      `#240(b) root delete inside compound/substitution/unquoted heredoc hard-blocks: ${JSON.stringify(command)}`,
+      result?.block === true && /never safe/i.test(result.reason) && selections.length === selectionCount,
+    );
+  }
+  for (const command of [
+    "{ rm -rf build; }",
+    "echo $(rm -rf build)",
+    "{ find . -name '*.log' -delete; }",
+    "{ shred ./scratch.bin; }",
+    "echo $(shred ./scratch.bin)",
+    "bash -c $'echo \\'a\\'; shred ./scratch.bin'",
+  ]) {
+    const selectionCount = selections.length;
+    nextSelection = "Yes, run it";
+    const result = await toolCall("bash", { command });
+    nextSelection = undefined;
+    check(
+      `#240(b) non-root destructive command inside compound/substitution/nested shell keeps confirm: ${JSON.stringify(command)}`,
+      result === undefined && selections.length === selectionCount + 1 && /risky command/i.test(selections.at(-1)?.title ?? ""),
+    );
+  }
+  for (const command of [
+    `{ python3 -c "open('${homedir()}/.zshenv','a').write('x')"; }`,
+    `echo $(python3 -c "open('${homedir()}/.zshenv','a').write('x')")`,
+    `python3 - <<EOF\nopen('${homedir()}/.zshenv','a').write('x')\nEOF`,
+  ]) {
+    const selectionCount = selections.length;
+    const result = await toolCall("bash", { command });
+    check(
+      `#240(b) out-of-project interpreter write inside compound/substitution/unquoted heredoc blocks: ${JSON.stringify(command)}`,
+      result?.block === true && /shell-based file write/i.test(result.reason) && selections.length === selectionCount,
+    );
+  }
+  {
+    const adj = await toolCall("bash", { command: "echo x > > y" });
+    check("#240(b) adjacent redirect syntax error gets neutral/generic route, not naming y", adj?.block === true && !adj.reason.includes("Target \""));
+  }
   // A long line with many `#` and backslashes is classified in linear time.
   {
     const long = "echo " + "a#b ".repeat(160_000);
