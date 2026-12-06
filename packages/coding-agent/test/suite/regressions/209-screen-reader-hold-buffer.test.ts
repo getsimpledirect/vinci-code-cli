@@ -268,6 +268,7 @@ describe("issue #209: screen-reader streaming hold buffer", () => {
 			"## Next Steps",
 			"- Fix the screen-reader hold buffer",
 			"* Update packages/coding-agent/src/core/vinci-stream-mask",
+			"- Check src/components/ButtonGroup",
 			"1. Verify build and tests",
 			"const handler = getScreenReaderHoldBuffer",
 			"const MAX_RETRY_ATTEMPTS_COUNT = DEFAULT_LIMIT",
@@ -283,12 +284,17 @@ describe("issue #209: screen-reader streaming hold buffer", () => {
 		// Encoded-looking runs and trailing secret keys/schemes are held even outside BEGIN...END.
 		for (const line of [
 			"MIIEpAIBAAKCAQEA1234567890abcdef",
+			"MIIEpAIBAAKC",
+			"aGhnaHBfaGhoaGhoaGho",
+			"aGE_aGhnaHBfaGhoaGho",
 			"c2stYW50LTEyMzQ1Njc4OTAxMjM0NTY3",
 			"VE9LRU49YWJjZGVm",
 			"QUtJQVFRUVFRUVFRUVFRUVFRUVE",
+			"544f4b45",
 			"736b2d616e742d3132333435",
 			"736b 2d61 6e74 2d31",
 			"prefix: 736b 2d61 6e74 2d31",
+			"hex: 54 4f 4b 45 4e 3d",
 			"password",
 			'"key"',
 			"Bearer",
@@ -298,7 +304,7 @@ describe("issue #209: screen-reader streaming hold buffer", () => {
 		}
 	});
 
-	it("VinciPlainStreamHold holds clobbered END inside BEGIN block, spaced hex runs, and blank lines inside open holds", () => {
+	it("VinciPlainStreamHold handles review edge cases: ZWSP OSC, multi-line OSC, low-upper/url base64, short hex, indented END-only, cut finish, non-prefix edit", () => {
 		const hold = new VinciPlainStreamHold({ shouldMask: () => true });
 
 		// 1. Blank lines outside open holds release promptly after ordinary headings.
@@ -306,7 +312,90 @@ describe("issue #209: screen-reader streaming hold buffer", () => {
 		expect(hold.push("# Heading\n\n")).toBe("\n");
 		expect(hold.finish("# Heading\n\n- Tail bullet\n")).toBe("- Tail bullet\n");
 
-		// 2. Clobbered END inside BEGIN block keeps holding until real END.
+		// 2. Zero-width interleaved open control string across newline does not corrupt or leak password=.
+		hold.reset();
+		const zwspChunk1 = "# Ok\npassword=\x1b\u200b]0;noise\n";
+		const zwspChunk2 = `${zwspChunk1}\x07supersecret123456\nDone.\n`;
+		const zwspOut1 = hold.push(zwspChunk1);
+		expect(zwspOut1).not.toContain("password=");
+		const zwspOut = zwspOut1 + hold.push(zwspChunk2) + hold.finish(zwspChunk2);
+		expect(zwspOut).not.toContain("supersecret123456");
+		expect(zwspOut).toBe("# Ok\npassword=supe…‹redacted›\nDone.\n");
+
+		// 3. Closed multi-line OSC spanning newline does not leak OSC body or corrupt subsequent lines.
+		hold.reset();
+		const oscChunk1 = "# Ok\n\x1b]0;foo\nbar\x07";
+		const oscChunk2 = `${oscChunk1}Done.\n`;
+		const oscOut = hold.push(oscChunk1) + hold.push(oscChunk2) + hold.finish(oscChunk2);
+		expect(oscOut).toBe("# Ok\nDone.\n");
+
+		// 4. Low-uppercase base64 (<35% upper, 0 digits) and base64url with '_' (0 digits).
+		const lowUpperB64 = Buffer.from("hhghp_hhhhhhhhhhhhhhhhhhhh").toString("base64");
+		const lowUpperSplit = `${lowUpperB64.slice(0, 20)}\n`;
+		const lowUpperFull = `${lowUpperSplit}${lowUpperB64.slice(20)}\nDone.\n`;
+		hold.reset();
+		expect(hold.push(lowUpperSplit)).toBe("");
+		const lowUpperOut = hold.push(lowUpperFull) + hold.finish(lowUpperFull);
+		expect(lowUpperOut).not.toContain(lowUpperB64.slice(0, 20));
+		expect(lowUpperOut).toBe(vinciMaskSecrets(lowUpperFull));
+
+		const b64UrlNoDigits = Buffer.from("ha?hhghp_hhhhhhhhhhhhhhhhhhhh").toString("base64url");
+		const b64UrlSplit = `${b64UrlNoDigits.slice(0, 20)}\n`;
+		const b64UrlFull = `${b64UrlSplit}${b64UrlNoDigits.slice(20)}\nDone.\n`;
+		hold.reset();
+		expect(hold.push(b64UrlSplit)).toBe("");
+		const b64UrlOut = hold.push(b64UrlFull) + hold.finish(b64UrlFull);
+		expect(b64UrlOut).not.toContain(b64UrlNoDigits.slice(0, 20));
+		expect(b64UrlOut).toBe(vinciMaskSecrets(b64UrlFull));
+
+		// 5. Short 8-hex-digit first line and 12-hex-digit prefixed spaced hex.
+		const hexFullSecret = Buffer.from("TOKEN=zq8v3kxw2p9m1234").toString("hex");
+		const hexLine1 = `${hexFullSecret.slice(0, 8)}\n`;
+		const hexRest = `${hexFullSecret.slice(8)}\nDone.\n`;
+		hold.reset();
+		expect(hold.push(hexLine1)).toBe("");
+		const shortHexOut = hold.push(hexLine1 + hexRest) + hold.finish(hexLine1 + hexRest);
+		expect(shortHexOut).not.toContain(hexFullSecret.slice(0, 8));
+		expect(shortHexOut).toBe(vinciMaskSecrets(hexLine1 + hexRest));
+
+		const spacedPairs = hexFullSecret.match(/.{2}/g)!.join(" ");
+		const spacedLine1 = `hex: ${spacedPairs.slice(0, 17)}\n`;
+		const spacedRest = `${spacedPairs.slice(18)}\nDone.\n`;
+		hold.reset();
+		expect(hold.push(spacedLine1)).toBe("");
+		const spacedPrefixOut = hold.push(spacedLine1 + spacedRest) + hold.finish(spacedLine1 + spacedRest);
+		expect(spacedPrefixOut).not.toContain("54 4f 4b");
+		expect(spacedPrefixOut).toBe(vinciMaskSecrets(spacedLine1 + spacedRest));
+
+		// 6. END-only private key with shorter 12-char initial line and indented continuation line.
+		hold.reset();
+		const shortFirst = "MIIEpAIBAAKC\n";
+		const indentedCont = "  ODkwMTIzNDU=\n";
+		const endLine = "-----END PRIVATE KEY-----\n";
+		expect(hold.push(shortFirst)).toBe("");
+		expect(hold.push(shortFirst + indentedCont)).toBe("");
+		const indentedEndOut =
+			hold.push(shortFirst + indentedCont + endLine) + hold.finish(shortFirst + indentedCont + endLine);
+		expect(indentedEndOut).not.toContain("MIIEpAIBAAKC");
+		expect(indentedEndOut).not.toContain("ODkwMTIzNDU=");
+		expect(indentedEndOut).toContain("‹redacted› -----END PRIVATE KEY-----");
+
+		// 7. Cut finish ({ cut: true }) masks held END-only key body / cut secret runs with placeholder.
+		hold.reset();
+		const cutInput = "Intro\nMIIEpAIBAAKCAQEA1234567890abcdef\nODkwMTIzNDU=";
+		expect(hold.push(cutInput)).toBe("Intro\n");
+		const cutRest = hold.finish(cutInput, { cut: true });
+		expect(cutRest).toBe("‹redacted›");
+		expect(cutRest).not.toContain("MIIEpAIBAAKCAQEA1234567890abcdef");
+
+		// 8. Non-prefix edit before emitted boundary masks mutated suffix safely.
+		hold.reset();
+		expect(hold.push("# Heading\n")).toBe("# Heading\n");
+		const mutated = "password=supersecret123456\n";
+		const mutatedOut = hold.push(mutated) + hold.finish(mutated);
+		expect(mutatedOut).not.toContain("supersecret123456");
+
+		// 9. Clobbered END inside BEGIN block keeps holding until real END.
 		hold.reset();
 		const clobberedSecret = "MIIEpAIBAAKCAQEA1234567890abcdef";
 		let acc = "-----BEGIN RSA PRIVATE KEY-----\n";

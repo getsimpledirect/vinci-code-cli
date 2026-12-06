@@ -1775,12 +1775,13 @@ export function vinciLineMayChange(line: string, insideBlock: boolean): boolean 
 
 const TRAILING_AUTH_COLON = /\bauthorization\s*:\s*$/i;
 const TRAILING_B64_TOKEN = /([A-Za-z0-9+/_-]+={0,2})$/;
-const PURE_HEX_LINE = /^[0-9a-fA-F][0-9a-fA-F \t]*$/;
-const TRAILING_HEX_SPACED = /(?:^|[^0-9a-fA-F \t])[ \t]*([0-9a-fA-F][0-9a-fA-F \t]{14,}[0-9a-fA-F])$/;
+const PURE_HEX_LINE = /^[ \t]*[0-9a-fA-F][0-9a-fA-F \t]*$/;
+const TRAILING_HEX_SPACED = /(?:^|[^0-9a-fA-F \t])[ \t]*([0-9a-fA-F](?:[0-9a-fA-F \t]*[0-9a-fA-F])?)$/;
 const CONTROL_STRING_CLOSED_RE =
 	/(?:\x1b\]|\x9d)[\s\S]*?(?:\x1b\\|\x07|\x9c)|(?:\x1b[PX^_]|[\x90\x98\x9e\x9f])[\s\S]*?(?:\x1b\\|\x9c)/g;
 const CONTROL_STRING_OPEN_RE = /\x1b[PX\]^_]|[\x90\x98\x9d\x9e\x9f]/;
-const MAX_HELD_CONTROL_STRING_BYTES = 4096;
+const CONTROL_PRE_STRIP_RE = /(?:\x00|\p{Cf}|\u034f)/gu;
+const FAST_MASK_NORMALISE_RE = /(?:[\x00-\x08\x0b-\x1f\x7f-\x9f\p{Cf}]|\u034f)/u;
 
 function countHexDigits(text: string): number {
 	let count = 0;
@@ -1791,23 +1792,45 @@ function countHexDigits(text: string): number {
 }
 
 /**
- * Whether `line` ends in a long encoded-looking token (base64/base64url/hex statistics) or is a
- * hex-only run that a later line could complete into an encoded secret or END-only private key (#209).
+ * Whether `token` (in base64/base64url alphabet) decodes at any alignment offset to a printable
+ * ASCII/Latin-1 span (>= 9 bytes), matching `maskEncodedSecrets` ASCII secret encodings while
+ * rejecting ordinary camelCase/PascalCase identifiers and file paths.
  */
-function looksEncodedLine(line: string): boolean {
-	const trimmed = line.trimEnd();
-	if (!trimmed) return false;
-	if (PURE_HEX_LINE.test(trimmed)) {
-		if (countHexDigits(trimmed) >= 12 && /[0-9]/.test(trimmed)) return true;
+function decodesToPrintableAsciiBase64(token: string): boolean {
+	const normalized = token.replace(/-/g, "+").replace(/_/g, "/").replace(/=+$/, "");
+	for (let offset = 0; offset < 4; offset++) {
+		const slice = normalized.slice(offset);
+		if (slice.length < 12) break;
+		const aligned = slice.slice(0, slice.length - (slice.length % 4));
+		if (aligned.length < 12) continue;
+		try {
+			const buf = Buffer.from(aligned, "base64");
+			if (buf.length < 9) continue;
+			let printable = true;
+			for (let i = 0; i < buf.length; i++) {
+				const b = buf[i]!;
+				if (!((b >= 0x20 && b <= 0x7e) || b === 0x09 || b === 0x0a || b === 0x0d)) {
+					printable = false;
+					break;
+				}
+			}
+			if (printable) return true;
+		} catch {
+			// Not decodable at this alignment.
+		}
 	}
-	const hexTail = TRAILING_HEX_SPACED.exec(trimmed);
-	if (hexTail && countHexDigits(hexTail[1]) >= 16 && /[0-9]/.test(hexTail[1])) {
-		return true;
-	}
-	const match = TRAILING_B64_TOKEN.exec(trimmed);
-	if (!match) return false;
-	const token = match[1];
-	if (token.length < 16) return false;
+	return false;
+}
+
+function isSlashSeparatedPath(token: string, upperCount: number, digitCount: number): boolean {
+	if (!token.includes("/") || token.includes("+") || token.endsWith("=") || digitCount > 0) return false;
+	const segments = token.split("/");
+	if (segments.length < 2) return false;
+	return upperCount < token.length * 0.25;
+}
+
+function isEncodedBase64Token(token: string, minLength: number): boolean {
+	if (token.length < minLength) return false;
 	if (/^[0-9a-fA-F]{16,}$/.test(token) && /[0-9]/.test(token)) return true;
 	let upper = 0;
 	let lower = 0;
@@ -1820,12 +1843,43 @@ function looksEncodedLine(line: string): boolean {
 		else if (c >= 48 && c <= 57) digits++;
 		else if (c === 43 || c === 47 || c === 61) b64Sym++;
 	}
+	if (isSlashSeparatedPath(token, upper, digits)) return false;
+	if (token.length >= 12 && decodesToPrintableAsciiBase64(token)) return true;
 	if (digits > 0 && (upper > 0 || lower > 0 || b64Sym > 0)) return true;
-	return upper > 0 && (b64Sym > 0 || upper >= token.length * 0.35) && !token.includes("_");
+	if (minLength <= 12) return upper >= token.length * 0.5;
+	return upper > 0 && !token.includes("_") && (b64Sym > 0 || upper >= token.length * 0.35);
+}
+
+/**
+ * Whether `line` ends in a long encoded-looking token (base64/base64url/hex statistics) or is a
+ * hex-only / standalone PEM-like run that a later line could complete into an encoded secret or
+ * END-only private key (#209).
+ */
+function looksEncodedLine(line: string): boolean {
+	const trimmed = line.trim();
+	if (!trimmed) return false;
+	if (PURE_HEX_LINE.test(trimmed)) {
+		const hexDigits = countHexDigits(trimmed);
+		if (hexDigits >= 8 && /[0-9]/.test(trimmed) && (/[a-fA-F]/.test(trimmed) || hexDigits >= 12)) {
+			return true;
+		}
+	}
+	const hexTail = TRAILING_HEX_SPACED.exec(trimmed);
+	if (hexTail) {
+		const hexDigits = countHexDigits(hexTail[1]);
+		if (hexDigits >= 8 && /[0-9]/.test(hexTail[1]) && (/[a-fA-F]/.test(hexTail[1]) || hexDigits >= 12)) {
+			return true;
+		}
+	}
+	if (/^[A-Za-z0-9+/]+={0,2}$/.test(trimmed) && isEncodedBase64Token(trimmed, 12)) {
+		return true;
+	}
+	const match = TRAILING_B64_TOKEN.exec(trimmed);
+	return match ? isEncodedBase64Token(match[1], 16) : false;
 }
 
 function isEncodedRunContinuation(line: string): boolean {
-	const trimmed = line.trimEnd();
+	const trimmed = line.trim();
 	if (trimmed === "") return true;
 	if (/^[A-Za-z0-9+/=_-]+$/.test(trimmed)) return true;
 	return PURE_HEX_LINE.test(trimmed);
@@ -1955,27 +2009,16 @@ function screenReaderHoldCut(text: string): number {
 
 function hasOpenControlString(raw: string): boolean {
 	if (!vinciHasControlString(raw)) return false;
-	const withoutClosed = raw.replace(CONTROL_STRING_CLOSED_RE, "");
-	const open = CONTROL_STRING_OPEN_RE.exec(withoutClosed);
-	return open !== null && withoutClosed.length - open.index <= MAX_HELD_CONTROL_STRING_BYTES;
+	const preStripped = raw.replace(CONTROL_PRE_STRIP_RE, "");
+	const withoutClosed = preStripped.replace(CONTROL_STRING_CLOSED_RE, "");
+	return CONTROL_STRING_OPEN_RE.test(withoutClosed);
 }
 
-function nthNewlineEnd(text: string, lineCount: number): number {
-	if (lineCount <= 0) return 0;
-	let at = -1;
-	for (let i = 0; i < lineCount; i++) {
-		at = text.indexOf("\n", at + 1);
-		if (at < 0) return 0;
-	}
-	return at + 1;
-}
-
-function countLines(text: string, end: number): number {
-	let count = 0;
-	for (let i = 0; i < end; i++) {
-		if (text.charCodeAt(i) === 10) count++;
-	}
-	return count;
+function commonPrefixLength(a: string, b: string): number {
+	const limit = Math.min(a.length, b.length);
+	let i = 0;
+	while (i < limit && a.charCodeAt(i) === b.charCodeAt(i)) i++;
+	return i;
 }
 
 /**
@@ -1985,6 +2028,8 @@ function countLines(text: string, end: number): number {
  */
 export class VinciPlainStreamHold {
 	private emittedRawLength = 0;
+	private emittedNorm = "";
+	private normMode = false;
 	private lastRaw = "";
 	private readonly mask: (text: string) => string;
 	private readonly shouldMask: () => boolean;
@@ -1996,50 +2041,75 @@ export class VinciPlainStreamHold {
 
 	reset(): void {
 		this.emittedRawLength = 0;
+		this.emittedNorm = "";
+		this.normMode = false;
 		this.lastRaw = "";
 	}
 
 	push(raw: string): string {
 		if (!raw || raw === this.lastRaw) return "";
-		if (!raw.startsWith(this.lastRaw)) {
-			// Non-prefix edit cannot un-emit already printed stdout; advance past the common prefix.
-			this.emittedRawLength = Math.min(this.emittedRawLength, raw.length);
-		}
+		const isExt = raw.startsWith(this.lastRaw);
+		const delta = isExt ? raw.slice(this.lastRaw.length) : raw;
 		this.lastRaw = raw;
-		const tailRaw = raw.slice(this.emittedRawLength);
-		if (!tailRaw || !tailRaw.includes("\n") || hasOpenControlString(tailRaw)) return "";
 
-		const tail = vinciNormaliseMaskText(tailRaw);
+		if (!this.normMode && isExt && !FAST_MASK_NORMALISE_RE.test(delta)) {
+			const tail = raw.slice(this.emittedRawLength);
+			if (!tail.includes("\n")) return "";
+			const cut = screenReaderHoldCut(tail);
+			if (cut <= 0) return "";
+			this.emittedRawLength += cut;
+			const settled = tail.slice(0, cut);
+			const output = this.shouldMask() ? this.mask(settled) : settled;
+			return vinciStripControlText(output);
+		}
+
+		if (hasOpenControlString(raw)) return "";
+
+		if (!this.normMode) {
+			this.emittedNorm = raw.slice(0, this.emittedRawLength);
+			this.normMode = true;
+		}
+
+		const norm = vinciNormaliseMaskText(raw);
+		if (!norm.startsWith(this.emittedNorm)) {
+			// Non-prefix edit: preserve only the verified common prefix so mutated text is re-evaluated.
+			this.emittedNorm = norm.slice(0, commonPrefixLength(this.emittedNorm, norm));
+		}
+
+		const tail = norm.slice(this.emittedNorm.length);
+		if (!tail.includes("\n")) return "";
 		const cut = screenReaderHoldCut(tail);
 		if (cut <= 0) return "";
 
-		let rawCut: number;
-		if (tail === tailRaw) {
-			rawCut = cut;
-		} else if (!vinciHasControlString(tailRaw)) {
-			rawCut = nthNewlineEnd(tailRaw, countLines(tail, cut));
-		} else if (cut === tail.lastIndexOf("\n") + 1) {
-			rawCut = tailRaw.lastIndexOf("\n") + 1;
-		} else {
-			return "";
-		}
-		if (rawCut <= 0) return "";
-
-		this.emittedRawLength += rawCut;
 		const settled = tail.slice(0, cut);
+		this.emittedNorm += settled;
 		const output = this.shouldMask() ? this.mask(settled) : settled;
 		return vinciStripControlText(output);
 	}
 
 	finish(raw: string, options: { cut?: boolean } = {}): string {
-		if (raw.length < this.emittedRawLength) this.emittedRawLength = 0;
-		const tailRaw = raw.slice(this.emittedRawLength);
+		let tail = "";
+		if (!raw) {
+			this.reset();
+			return "";
+		}
+		if (!this.normMode && raw.startsWith(this.lastRaw)) {
+			tail = vinciNormaliseMaskText(raw.slice(this.emittedRawLength));
+		} else {
+			if (!this.normMode) this.emittedNorm = raw.slice(0, this.emittedRawLength);
+			const norm = vinciNormaliseMaskText(raw);
+			const emittedLen = norm.startsWith(this.emittedNorm)
+				? this.emittedNorm.length
+				: commonPrefixLength(this.emittedNorm, norm);
+			tail = norm.slice(emittedLen);
+		}
 		this.reset();
-		if (!tailRaw) return "";
-		const tail = vinciNormaliseMaskText(tailRaw);
+		if (!tail) return "";
 		if (!this.shouldMask()) return vinciStripControlText(tail);
-		if (options.cut && vinciOpenAngleLine(tail) >= 0) {
-			return vinciStripControlText(cutForm(tail, this.mask));
+		if (options.cut) {
+			const headEnd = screenReaderHoldCut(tail);
+			const head = headEnd > 0 ? this.mask(tail.slice(0, headEnd)) : "";
+			return vinciStripControlText(headEnd < tail.length ? `${head}${UNPARSED_ARGUMENTS}` : head);
 		}
 		return vinciStripControlText(this.mask(tail));
 	}
