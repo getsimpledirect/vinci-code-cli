@@ -473,15 +473,7 @@ function wordsDestructiveDelivery(rawWords: string[]): string | null {
 /** A destructive delete delivered through another tool's argv, with a description for the confirm
  *  dialog — or null when the segment is not one. Exported for the integration tests. */
 export function segmentDestructiveDelivery(segment: string): string | null {
-  const tokens = shellWriteTokens(segment, 0);
-  if (tokens.ok) {
-    for (const part of tokens.commands) {
-      const why = wordsDestructiveDelivery(part.words);
-      if (why !== null) return why;
-    }
-    return null;
-  }
-  return wordsDestructiveDelivery(shellWords(commandBody(segment)));
+  return destructiveDeliveryWhy(segment);
 }
 
 /** The destructive-delivery description for the first matching command, or null. */
@@ -886,27 +878,33 @@ interface ShellCommandTokens {
 function tokenHeredocEnd(
   command: string,
   index: number,
-  heredocs: Array<{ delimiter: string; stripTabs: boolean; quoted: boolean; redirect?: ShellRedirectToken }>,
+  heredocs: Array<{ delimiter: string; stripTabs: boolean; quoted: boolean; redirect?: ShellRedirectToken; owner?: ShellCommandTokens }>,
   depth?: number,
   nestedOut?: string[],
 ): { index: number; ok: boolean; bounded: boolean } {
   for (const heredoc of heredocs) {
     const bodyLines: string[] = [];
+    let closed = false;
     while (index < command.length) {
       const newline = command.indexOf("\n", index);
       const end = newline === -1 ? command.length : newline;
       const line = command.slice(index, end);
       index = newline === -1 ? command.length : newline + 1;
       const candidate = heredoc.stripTabs ? line.replace(/^\t+/, "") : line;
-      if (candidate === heredoc.delimiter) break;
+      if (candidate === heredoc.delimiter) {
+        closed = true;
+        break;
+      }
       bodyLines.push(candidate);
     }
+    if (!closed) return { index, ok: false, bounded: false };
     const body = bodyLines.join("\n");
     if (heredoc.redirect) heredoc.redirect.heredocBody = body;
-    if (!heredoc.quoted && nestedOut !== undefined && depth !== undefined && bodyLines.length > 0) {
+    const targetNested = heredoc.owner?.nested ?? nestedOut;
+    if (!heredoc.quoted && targetNested !== undefined && depth !== undefined && bodyLines.length > 0) {
       const res = extractHeredocSubstitutions(body, depth);
       if (!res.ok) return { index, ok: false, bounded: res.bounded };
-      nestedOut.push(...res.nested);
+      targetNested.push(...res.nested);
     }
   }
   return { index, ok: true, bounded: false };
@@ -932,7 +930,7 @@ function shellWriteTokens(command: string, depth: number): {
     delimiter: { parts: string[]; started: boolean; stripTabs: boolean; quoted: boolean } | undefined;
     heredocs: Array<{ delimiter: string; stripTabs: boolean; quoted: boolean }>;
   }> = [];
-  const heredocs: Array<{ delimiter: string; stripTabs: boolean; quoted: boolean; redirect?: ShellRedirectToken }> = [];
+  const heredocs: Array<{ delimiter: string; stripTabs: boolean; quoted: boolean; redirect?: ShellRedirectToken; owner?: ShellCommandTokens }> = [];
   let quote: "'" | '"' | null = null;
   let word: string[] = [];
   let started = false;
@@ -957,7 +955,7 @@ function shellWriteTokens(command: string, depth: number): {
       const entry: ShellRedirectToken = { op: redirect, target: value };
       current.redirects.push(entry);
       if (redirect === "<<" || redirect === "<<-") {
-        heredocs.push({ delimiter: value, stripTabs: redirect === "<<-", quoted, redirect: entry });
+        heredocs.push({ delimiter: value, stripTabs: redirect === "<<-", quoted, redirect: entry, owner: current });
       }
       redirect = undefined;
     } else if (
@@ -1294,7 +1292,7 @@ function shellWriteTokens(command: string, depth: number): {
     descriptor &&= /[0-9]/.test(ch);
     index++;
   }
-  if (quote !== null || frames.length > 0) return { ok: false, bounded: false, commands };
+  if (quote !== null || frames.length > 0 || heredocs.length > 0) return { ok: false, bounded: false, commands };
   finishCommand(command.length);
   return { ok: true, bounded: false, commands };
 }
@@ -1763,9 +1761,18 @@ export function interpreterWriteTargets(command: string, depth = 0): string[] {
       ) {
         changesCwd = true;
       }
-      const heredocBody = part.redirects.find((redirect) => /^<<-?$/.test(redirect.op) && redirect.heredocBody !== undefined)?.heredocBody;
-      const inline = interpreterInlinePayloadFromWords(part.words, heredocBody);
-      if (inline !== null) targets.push(...inlineWriteTargets(inline.payload, inline.kind));
+      const heredocBodies = part.redirects
+        .filter((redirect) => /^<<-?$/.test(redirect.op) && redirect.heredocBody !== undefined)
+        .map((redirect) => redirect.heredocBody!);
+      const inline = interpreterInlinePayloadFromWords(part.words);
+      if (inline !== null) {
+        targets.push(...inlineWriteTargets(inline.payload, inline.kind));
+      } else {
+        for (const heredocBody of heredocBodies) {
+          const heredocInline = interpreterInlinePayloadFromWords(part.words, heredocBody);
+          if (heredocInline !== null) targets.push(...inlineWriteTargets(heredocInline.payload, heredocInline.kind));
+        }
+      }
     },
     (fallback) => {
       targets.push(...interpreterWriteTargetsFallback(fallback, depth));

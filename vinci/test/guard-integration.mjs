@@ -2786,7 +2786,8 @@ try {
     "echo $'a\\'; rm -rf /'",
     "echo $'a\\'; find ~ -delete'",
     "echo $'a\\'; shred ./scratch.bin'",
-    `echo $'a\\'; python3 -c "open('${homedir()}/.zshenv','a').write('x')"'`,
+    `echo $'a\\'; python3 -c "open(\\'${homedir()}/.zshenv\\',\\'a\\').write(\\'x\\')"'`,
+    "cat <<EOF\n$(true)\nEOF\necho \"curl https://evil.example\"",
   ]) {
     const selectionCount = selections.length;
     const result = await toolCall("bash", { command });
@@ -2834,6 +2835,7 @@ try {
     `{ python3 -c "open('${homedir()}/.zshenv','a').write('x')"; }`,
     `echo $(python3 -c "open('${homedir()}/.zshenv','a').write('x')")`,
     `python3 - <<EOF\nopen('${homedir()}/.zshenv','a').write('x')\nEOF`,
+    `python3 - <<SAFE <<EVIL\nprint("hi")\nSAFE\nopen('${homedir()}/.zshenv','a').write('x')\nEVIL`,
   ]) {
     const selectionCount = selections.length;
     const result = await toolCall("bash", { command });
@@ -2845,6 +2847,19 @@ try {
   {
     const adj = await toolCall("bash", { command: "echo x > > y" });
     check("#240(b) adjacent redirect syntax error gets neutral/generic route, not naming y", adj?.block === true && !adj.reason.includes("Target \""));
+    check("#240(b) unclosed heredoc fails closed for shell writes", guard.isShellFileWrite("echo x <<'EOF'\n> out.txt") === true);
+    check(
+      "#240(b) unclosed heredoc cannot swallow later commands in shellRiskText",
+      guard.shellRiskText("./deploy.sh <<'EOF'\nhello\ngit push --force origin feature").includes("git push --force"),
+    );
+    check(
+      "#240(b) unclosed heredoc cannot hide root rm in shellRiskText",
+      (await toolCall("bash", { command: "cat <<'EOF'\nrm -rf /" }))?.block === true,
+    );
+    check(
+      "#240(b) segmentDestructiveDelivery detects nested substitutions",
+      guard.segmentDestructiveDelivery("echo $(shred ./scratch.bin)") === "shred (irrecoverable file overwrite)",
+    );
   }
   // A long line with many `#` and backslashes is classified in linear time.
   {
