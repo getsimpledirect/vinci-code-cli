@@ -223,10 +223,99 @@ describe("InteractiveMode.shutdown ordering (#5080)", () => {
 			expect(context.runtimeHost.dispose).toHaveBeenCalledOnce();
 			expect(exitSpy).toHaveBeenCalledWith(0);
 			expect(stderrWrites.join("")).toContain(
-				"discardVinciFreshFollowUp during shutdown failed: boom during discard",
+				`discardVinciFreshFollowUp during shutdown failed: ${JSON.stringify("boom during discard")}`,
 			);
 		},
 	);
+
+	test.each([
+		{ fromSignal: true, expectedOrder: ["dispose", "drainInput", "stop"] },
+		{ fromSignal: false, expectedOrder: ["drainInput", "stop", "dispose"] },
+	])(
+		"shutdown still disposes runtime when discardVinciFreshFollowUp throws null-prototype error under VINCI_DEBUG=1 (fromSignal=$fromSignal)",
+		async ({ fromSignal, expectedOrder }) => {
+			const exitSpy = vi.spyOn(process, "exit").mockImplementation((() => {
+				throw new ProcessExitError();
+			}) as typeof process.exit);
+			vi.spyOn(process.stderr, "write").mockImplementation((() => true) as typeof process.stderr.write);
+			vi.stubEnv("VINCI_DEBUG", "1");
+			try {
+				const order: string[] = [];
+				const context = createContext(order, createSessionManager(), {
+					discardVinciFreshFollowUp: vi.fn(() => {
+						throw Object.create(null);
+					}),
+				});
+
+				await callShutdown(context, { fromSignal });
+
+				expect(order).toEqual(expectedOrder);
+				expect(context.runtimeHost.dispose).toHaveBeenCalledOnce();
+				expect(exitSpy).toHaveBeenCalledWith(0);
+			} finally {
+				vi.unstubAllEnvs();
+			}
+		},
+	);
+
+	test("shutdown debug diagnostic formats multi-line error reasons on a single stderr line", async () => {
+		const exitSpy = vi.spyOn(process, "exit").mockImplementation((() => {
+			throw new ProcessExitError();
+		}) as typeof process.exit);
+		const stderrWrites: string[] = [];
+		vi.spyOn(process.stderr, "write").mockImplementation(((chunk: unknown) => {
+			stderrWrites.push(String(chunk));
+			return true;
+		}) as typeof process.stderr.write);
+		vi.stubEnv("VINCI_DEBUG", "1");
+		try {
+			const order: string[] = [];
+			const context = createContext(order, createSessionManager(), {
+				discardVinciFreshFollowUp: vi.fn(() => {
+					throw new Error("line1\nline2");
+				}),
+			});
+
+			await callShutdown(context, { fromSignal: true });
+
+			expect(order).toEqual(["dispose", "drainInput", "stop"]);
+			expect(context.runtimeHost.dispose).toHaveBeenCalledOnce();
+			expect(exitSpy).toHaveBeenCalledWith(0);
+			const output = stderrWrites.join("");
+			expect(output).toBe(
+				`[vinci-debug] discardVinciFreshFollowUp during shutdown failed: ${JSON.stringify("line1\nline2")}\n`,
+			);
+			expect(output.trimEnd().split("\n")).toHaveLength(1);
+		} finally {
+			vi.unstubAllEnvs();
+		}
+	});
+
+	test("shutdown still disposes runtime when stderr.write throws during VINCI_DEBUG=1 diagnostic", async () => {
+		const exitSpy = vi.spyOn(process, "exit").mockImplementation((() => {
+			throw new ProcessExitError();
+		}) as typeof process.exit);
+		vi.spyOn(process.stderr, "write").mockImplementation((() => {
+			throw new Error("stderr broken");
+		}) as typeof process.stderr.write);
+		vi.stubEnv("VINCI_DEBUG", "1");
+		try {
+			const order: string[] = [];
+			const context = createContext(order, createSessionManager(), {
+				discardVinciFreshFollowUp: vi.fn(() => {
+					throw new Error("boom during discard");
+				}),
+			});
+
+			await callShutdown(context, { fromSignal: true });
+
+			expect(order).toEqual(["dispose", "drainInput", "stop"]);
+			expect(context.runtimeHost.dispose).toHaveBeenCalledOnce();
+			expect(exitSpy).toHaveBeenCalledWith(0);
+		} finally {
+			vi.unstubAllEnvs();
+		}
+	});
 
 	test.each([
 		{ label: "session lacks discardVinciFreshFollowUp", session: {} as ShutdownThis["session"] },

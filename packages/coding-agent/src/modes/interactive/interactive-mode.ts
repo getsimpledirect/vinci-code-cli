@@ -3916,9 +3916,15 @@ export class InteractiveMode {
 			// enters the same catch path (and surfaces under debug) without blocking disposal.
 			this.session?.discardVinciFreshFollowUp();
 		} catch (error) {
-			if (process.env.VINCI_DEBUG === "1") {
-				const reason = error instanceof Error ? error.message : String(error);
-				process.stderr.write(`[vinci-debug] discardVinciFreshFollowUp during shutdown failed: ${reason}\n`);
+			try {
+				if (process.env.VINCI_DEBUG === "1") {
+					const reason = error instanceof Error ? error.message : String(error);
+					process.stderr.write(
+						`[vinci-debug] discardVinciFreshFollowUp during shutdown failed: ${JSON.stringify(reason)}\n`,
+					);
+				}
+			} catch {
+				// Best-effort debug logging: never block runtimeHost.dispose() during shutdown.
 			}
 		}
 		// Keep signal handlers registered until terminal cleanup has completed.
