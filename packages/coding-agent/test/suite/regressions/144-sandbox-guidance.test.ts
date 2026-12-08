@@ -1,6 +1,6 @@
 import { EventEmitter } from "node:events";
 import * as fs from "node:fs";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from "node:fs";
 import { createRequire, syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -241,11 +241,35 @@ describe("sandbox writer final errors", () => {
 		expect(output).toContain("/allow-file");
 		expect(output).not.toContain("could not start");
 	});
+	test.each([
+		["linux", "Permission denied"],
+		["darwin", "Operation not permitted"],
+	] as const)("writer confirmed path-scope refusal through symlink retains scope advice (%s)", async (os, reason) => {
+		setPlatform(os);
+		const siblingReal = join(fixture.temp, `sibling-real-${os}`);
+		const siblingLink = join(fixture.temp, `sibling-link-${os}`);
+		mkdirSync(siblingReal, { recursive: true });
+		symlinkSync(siblingReal, siblingLink);
+		const path = join(siblingLink, "target.txt");
+		const output = await writerFailure(`/bin/bash: ${path}: ${reason}`, path);
+		expect(output).toContain(reason);
+		expect(output).toContain("/allow-directory");
+		expect(output).toContain("/allow-file");
+		expect(output).not.toContain("could not start");
+	});
 	test("writer protected refusal does not widen scope", async () => {
 		const output = await writerFailure(
 			"/bin/bash: protected target: Permission denied",
 			join(fixture.home, ".bashrc"),
 		);
+		assertNoWidening(output);
+		expect(output).toContain("Permission denied");
+	});
+	test("writer protected refusal through symlink does not widen scope", async () => {
+		const homeLink = join(fixture.temp, "home-link");
+		symlinkSync(fixture.home, homeLink);
+		const path = join(homeLink, ".bashrc");
+		const output = await writerFailure(`/bin/bash: ${path}: Permission denied`, path);
 		assertNoWidening(output);
 		expect(output).toContain("Permission denied");
 	});

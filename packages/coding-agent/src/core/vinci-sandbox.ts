@@ -878,6 +878,9 @@ export async function vinciSandboxWriteFile(
 		const target = canonicalWritePath(path);
 		const protectedPath =
 			!!target && vinciSensitiveNoWrite(cwd).some((root) => target === root || target.startsWith(root + sep));
+		// [vinci] Match diagnostics against both the literal shell path (which symlinked roots like
+		// macOS /var/folders or /tmp keep unresolved in bash errors) and the canonical target path.
+		const diagnosticPaths = [...new Set([target, path, unresolvedAbsolute(path)].filter(Boolean))];
 		const pathScopeRefused =
 			!!target &&
 			!/^\s*(?:bwrap|bubblewrap|sandbox-exec):/im.test(diagnostic) &&
@@ -886,7 +889,12 @@ export async function vinciSandboxWriteFile(
 				.some(
 					(line) =>
 						/permission denied|operation not permitted|read-only file system|\b(?:EACCES|EPERM)\b/i.test(line) &&
-						(line.includes(`"${target}"`) || line.includes(`'${target}'`) || line.includes(`${target}:`)),
+						diagnosticPaths.some(
+							(candidate) =>
+								line.includes(`"${candidate}"`) ||
+								line.includes(`'${candidate}'`) ||
+								line.includes(`${candidate}:`),
+						),
 				) &&
 			!vinciSandboxWriteGranted(cwd, path);
 		const recovery = getSandboxRecoveryGuidance(diagnostic, { sandbox: true, pathScopeRefused, protectedPath });
