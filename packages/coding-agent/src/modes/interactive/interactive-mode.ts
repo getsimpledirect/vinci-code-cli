@@ -168,6 +168,7 @@ import {
 	WorkingStatusIndicator,
 } from "./components/status-indicator.ts";
 import { ToolExecutionComponent } from "./components/tool-execution.ts";
+import { isAggregatableTool, ToolExecutionGroupComponent } from "./components/tool-group.ts";
 import { TreeSelectorComponent } from "./components/tree-selector.ts";
 import { TrustSelectorComponent } from "./components/trust-selector.ts";
 import { UserMessageComponent } from "./components/user-message.ts";
@@ -187,6 +188,86 @@ import {
 	theme,
 } from "./theme/theme.ts";
 import { InteractiveThemeController } from "./theme/theme-controller.ts";
+
+const streamingAssistantTools = new WeakMap<AssistantMessageComponent, ToolExecutionComponent[]>();
+
+function recordStreamingAssistantTool(
+	streamingComponent: AssistantMessageComponent | undefined,
+	component: ToolExecutionComponent,
+): void {
+	if (!streamingComponent) return;
+	let list = streamingAssistantTools.get(streamingComponent);
+	if (!list) {
+		list = [];
+		streamingAssistantTools.set(streamingComponent, list);
+	}
+	list.push(component);
+}
+
+function repositionLateNarrationTools(
+	chatContainer: Container,
+	streamingComponent: AssistantMessageComponent,
+	toolOutputExpanded: boolean,
+	ui: TUI,
+): void {
+	const tools = streamingAssistantTools.get(streamingComponent);
+	if (!tools || tools.length === 0) return;
+	const streamingIndex = chatContainer.children.indexOf(streamingComponent);
+	if (streamingIndex <= 0) return;
+	const toolSet = new Set(tools);
+	let hadDetachedBefore = false;
+	for (let i = 0; i < streamingIndex; i++) {
+		const child = chatContainer.children[i];
+		if (child instanceof ToolExecutionGroupComponent && child.getTools().some((tool) => toolSet.has(tool))) {
+			hadDetachedBefore = true;
+			break;
+		}
+	}
+	if (!hadDetachedBefore) return;
+
+	// Detach every tool belonging to this streaming assistant message (preserving original call order)
+	// and rebuild their groups right after streamingComponent so live layout matches session replay.
+	for (let i = chatContainer.children.length - 1; i >= 0; i--) {
+		const child = chatContainer.children[i];
+		if (child instanceof ToolExecutionGroupComponent) {
+			child.removeTools(toolSet);
+			if (child.size === 0) {
+				chatContainer.removeChild(child);
+			}
+		} else if (child instanceof ToolExecutionComponent && toolSet.has(child)) {
+			chatContainer.removeChild(child);
+		}
+	}
+	for (const tool of tools) {
+		appendToolExecutionComponent(chatContainer, tool, toolOutputExpanded, ui);
+	}
+}
+
+function appendToolExecutionComponent(
+	chatContainer: Container,
+	component: ToolExecutionComponent,
+	toolOutputExpanded: boolean,
+	ui: TUI,
+): void {
+	if (process.env.VINCI_CODE === "1" && isAggregatableTool(component.getToolName())) {
+		for (let i = chatContainer.children.length - 1; i >= 0; i--) {
+			const prev = chatContainer.children[i];
+			if (prev instanceof AssistantMessageComponent && !prev.hasVisibleContent()) {
+				continue;
+			}
+			if (prev instanceof ToolExecutionGroupComponent && prev.toolName === component.getToolName()) {
+				prev.addTool(component);
+				return;
+			}
+			break;
+		}
+		const group = new ToolExecutionGroupComponent(component.getToolName(), component, ui);
+		group.setExpanded(toolOutputExpanded);
+		chatContainer.addChild(group);
+		return;
+	}
+	chatContainer.addChild(component);
+}
 
 /** Interface for components that can be expanded/collapsed */
 interface Expandable {
@@ -3285,8 +3366,17 @@ export class InteractiveMode {
 						break;
 					}
 					if (this.streamingComponent) {
+						const hadVisible = this.streamingComponent.hasVisibleContent();
 						this.streamingMessage = event.message;
 						this.streamingComponent.updateContent(this.streamingMessage);
+						if (!hadVisible && this.streamingComponent.hasVisibleContent()) {
+							repositionLateNarrationTools(
+								this.chatContainer,
+								this.streamingComponent,
+								this.toolOutputExpanded,
+								this.ui,
+							);
+						}
 
 						for (const content of this.streamingMessage.content) {
 							if (content.type === "toolCall") {
@@ -3304,7 +3394,13 @@ export class InteractiveMode {
 										this.sessionManager.getCwd(),
 									);
 									component.setExpanded(this.toolOutputExpanded);
-									this.chatContainer.addChild(component);
+									appendToolExecutionComponent(
+										this.chatContainer,
+										component,
+										this.toolOutputExpanded,
+										this.ui,
+									);
+									recordStreamingAssistantTool(this.streamingComponent, component);
 									this.pendingTools.set(content.id, component);
 								} else {
 									const component = this.pendingTools.get(content.id);
@@ -3345,7 +3441,16 @@ export class InteractiveMode {
 						);
 						this.chatContainer.addChild(settledComponent);
 					} else {
+						const hadVisible = this.streamingComponent!.hasVisibleContent();
 						this.streamingComponent!.updateContent(this.streamingMessage);
+						if (!hadVisible && this.streamingComponent!.hasVisibleContent()) {
+							repositionLateNarrationTools(
+								this.chatContainer,
+								this.streamingComponent!,
+								this.toolOutputExpanded,
+								this.ui,
+							);
+						}
 					}
 
 					if (this.streamingMessage.stopReason === "aborted" || this.streamingMessage.stopReason === "error") {
@@ -3358,7 +3463,7 @@ export class InteractiveMode {
 								isError: true,
 							});
 							if (this.plainMode) {
-								this.chatContainer.addChild(component);
+								appendToolExecutionComponent(this.chatContainer, component, this.toolOutputExpanded, this.ui);
 							}
 						}
 						this.pendingTools.clear();
@@ -3392,7 +3497,7 @@ export class InteractiveMode {
 					);
 					component.setExpanded(this.toolOutputExpanded);
 					if (!this.plainMode) {
-						this.chatContainer.addChild(component);
+						appendToolExecutionComponent(this.chatContainer, component, this.toolOutputExpanded, this.ui);
 					}
 					this.pendingTools.set(event.toolCallId, component);
 				}
@@ -3419,7 +3524,7 @@ export class InteractiveMode {
 				if (component) {
 					component.updateResult({ ...event.result, isError: event.isError });
 					if (this.plainMode) {
-						this.chatContainer.addChild(component);
+						appendToolExecutionComponent(this.chatContainer, component, this.toolOutputExpanded, this.ui);
 					}
 					this.pendingTools.delete(event.toolCallId);
 					this.ui.requestRender();
@@ -3732,7 +3837,7 @@ export class InteractiveMode {
 							this.sessionManager.getCwd(),
 						);
 						component.setExpanded(this.toolOutputExpanded);
-						this.chatContainer.addChild(component);
+						appendToolExecutionComponent(this.chatContainer, component, this.toolOutputExpanded, this.ui);
 
 						if (message.stopReason === "aborted" || message.stopReason === "error") {
 							let errorMessage: string;
@@ -4693,7 +4798,7 @@ export class InteractiveMode {
 					onShowImagesChange: (enabled) => {
 						this.settingsManager.setShowImages(enabled);
 						for (const child of this.chatContainer.children) {
-							if (child instanceof ToolExecutionComponent) {
+							if (child instanceof ToolExecutionComponent || child instanceof ToolExecutionGroupComponent) {
 								child.setShowImages(enabled);
 							}
 						}
@@ -4701,7 +4806,7 @@ export class InteractiveMode {
 					onImageWidthCellsChange: (width) => {
 						this.settingsManager.setImageWidthCells(width);
 						for (const child of this.chatContainer.children) {
-							if (child instanceof ToolExecutionComponent) {
+							if (child instanceof ToolExecutionComponent || child instanceof ToolExecutionGroupComponent) {
 								child.setImageWidthCells(width);
 							}
 						}

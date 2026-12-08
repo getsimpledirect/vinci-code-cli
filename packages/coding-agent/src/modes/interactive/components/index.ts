@@ -31,6 +31,13 @@ export { SkillInvocationMessageComponent } from "./skill-invocation-message.ts";
 export { ThemeSelectorComponent } from "./theme-selector.ts";
 export { ThinkingSelectorComponent } from "./thinking-selector.ts";
 export { ToolExecutionComponent, type ToolExecutionOptions } from "./tool-execution.ts";
+export {
+	formatAggregatedToolTitle,
+	formatPlainAggregatedToolRow,
+	isAggregatableTool,
+	type PlainToolCallEntry,
+	ToolExecutionGroupComponent,
+} from "./tool-group.ts";
 export { TreeSelectorComponent } from "./tree-selector.ts";
 export { TrustSelectorComponent } from "./trust-selector.ts";
 export { UserMessageComponent } from "./user-message.ts";
