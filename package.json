@@ -71,6 +71,9 @@
 		"@mistralai/mistralai": {
 			"zod": "4.6.6"
 		},
+		"execa": {
+			"cross-spawn": "6.0.10"
+		},
 		"node-forge": "$node-forge",
 		"rimraf": "6.1.2",
 		"source-map-js": "1.2.2",

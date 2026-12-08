@@ -63,9 +63,12 @@ describe("reviewed Undici version floors", () => {
 		["packages/agent/node_modules/vitest", "4.1.11"],
 		["packages/ai/node_modules/@vitest/mocker", "4.1.11"],
 		["packages/agent/node_modules/@vitest/coverage-v8", "4.1.11"],
-		["node_modules/glob", "14.0.1"],
-		["node_modules/minimatch", "11.0.0"],
-		["node_modules/other/node_modules/minimatch", "11.0.0"],
+		["node_modules/cross-spawn", "7.0.6"],
+		["node_modules/execa/node_modules/cross-spawn", "6.0.6"],
+		["node_modules/glob", "14.0.5"],
+		["node_modules/minimatch", "11.0.7"],
+		["node_modules/other/node_modules/minimatch", "11.0.7"],
+		["node_modules/ws", "8.22.2"],
 	]) {
 		it(`refuses affected ${version} at ${path}`, () => {
 			const result = checkVersion(path, version);
@@ -76,8 +79,10 @@ describe("reviewed Undici version floors", () => {
 	}
 	for (const [name, version] of [
 		["zod", "3.25.76"],
+		["cross-spawn", "5.1.0"],
 		["glob", "13.0.6"],
 		["minimatch", "10.2.5"],
+		["ws", "7.5.14"],
 	]) {
 		it(`refuses the affected ${name} major at ${version}`, () => {
 			const result = checkVersion(`node_modules/other/node_modules/${name}`, version);
