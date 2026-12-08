@@ -168,6 +168,7 @@ import {
 	WorkingStatusIndicator,
 } from "./components/status-indicator.ts";
 import { ToolExecutionComponent } from "./components/tool-execution.ts";
+import { isAggregatableTool, ToolExecutionGroupComponent } from "./components/tool-group.ts";
 import { TreeSelectorComponent } from "./components/tree-selector.ts";
 import { TrustSelectorComponent } from "./components/trust-selector.ts";
 import { UserMessageComponent } from "./components/user-message.ts";
@@ -187,6 +188,32 @@ import {
 	theme,
 } from "./theme/theme.ts";
 import { InteractiveThemeController } from "./theme/theme-controller.ts";
+
+function appendToolExecutionComponent(
+	chatContainer: Container,
+	component: ToolExecutionComponent,
+	toolOutputExpanded: boolean,
+	ui: TUI,
+): void {
+	if (process.env.VINCI_CODE === "1" && isAggregatableTool(component.getToolName())) {
+		for (let i = chatContainer.children.length - 1; i >= 0; i--) {
+			const prev = chatContainer.children[i];
+			if (prev instanceof AssistantMessageComponent && !prev.hasVisibleContent()) {
+				continue;
+			}
+			if (prev instanceof ToolExecutionGroupComponent && prev.toolName === component.getToolName()) {
+				prev.addTool(component);
+				return;
+			}
+			break;
+		}
+		const group = new ToolExecutionGroupComponent(component.getToolName(), component, ui);
+		group.setExpanded(toolOutputExpanded);
+		chatContainer.addChild(group);
+		return;
+	}
+	chatContainer.addChild(component);
+}
 
 /** Interface for components that can be expanded/collapsed */
 interface Expandable {
@@ -3304,7 +3331,12 @@ export class InteractiveMode {
 										this.sessionManager.getCwd(),
 									);
 									component.setExpanded(this.toolOutputExpanded);
-									this.chatContainer.addChild(component);
+									appendToolExecutionComponent(
+										this.chatContainer,
+										component,
+										this.toolOutputExpanded,
+										this.ui,
+									);
 									this.pendingTools.set(content.id, component);
 								} else {
 									const component = this.pendingTools.get(content.id);
@@ -3358,7 +3390,7 @@ export class InteractiveMode {
 								isError: true,
 							});
 							if (this.plainMode) {
-								this.chatContainer.addChild(component);
+								appendToolExecutionComponent(this.chatContainer, component, this.toolOutputExpanded, this.ui);
 							}
 						}
 						this.pendingTools.clear();
@@ -3392,7 +3424,7 @@ export class InteractiveMode {
 					);
 					component.setExpanded(this.toolOutputExpanded);
 					if (!this.plainMode) {
-						this.chatContainer.addChild(component);
+						appendToolExecutionComponent(this.chatContainer, component, this.toolOutputExpanded, this.ui);
 					}
 					this.pendingTools.set(event.toolCallId, component);
 				}
@@ -3419,7 +3451,7 @@ export class InteractiveMode {
 				if (component) {
 					component.updateResult({ ...event.result, isError: event.isError });
 					if (this.plainMode) {
-						this.chatContainer.addChild(component);
+						appendToolExecutionComponent(this.chatContainer, component, this.toolOutputExpanded, this.ui);
 					}
 					this.pendingTools.delete(event.toolCallId);
 					this.ui.requestRender();
@@ -3732,7 +3764,7 @@ export class InteractiveMode {
 							this.sessionManager.getCwd(),
 						);
 						component.setExpanded(this.toolOutputExpanded);
-						this.chatContainer.addChild(component);
+						appendToolExecutionComponent(this.chatContainer, component, this.toolOutputExpanded, this.ui);
 
 						if (message.stopReason === "aborted" || message.stopReason === "error") {
 							let errorMessage: string;
@@ -4693,7 +4725,7 @@ export class InteractiveMode {
 					onShowImagesChange: (enabled) => {
 						this.settingsManager.setShowImages(enabled);
 						for (const child of this.chatContainer.children) {
-							if (child instanceof ToolExecutionComponent) {
+							if (child instanceof ToolExecutionComponent || child instanceof ToolExecutionGroupComponent) {
 								child.setShowImages(enabled);
 							}
 						}
@@ -4701,7 +4733,7 @@ export class InteractiveMode {
 					onImageWidthCellsChange: (width) => {
 						this.settingsManager.setImageWidthCells(width);
 						for (const child of this.chatContainer.children) {
-							if (child instanceof ToolExecutionComponent) {
+							if (child instanceof ToolExecutionComponent || child instanceof ToolExecutionGroupComponent) {
 								child.setImageWidthCells(width);
 							}
 						}

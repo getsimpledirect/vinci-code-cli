@@ -40,6 +40,7 @@ export class ToolExecutionComponent extends Container {
 	};
 	private convertedImages: Map<number, { data: string; mimeType: string }> = new Map();
 	private hideComponent = false;
+	private onStateChange?: () => void;
 
 	constructor(
 		toolName: string,
@@ -229,20 +230,43 @@ export class ToolExecutionComponent extends Container {
 		return new Text(theme.fg("toolOutput", output), 0, 0);
 	}
 
+	setOnStateChange(listener?: () => void): void {
+		this.onStateChange = listener;
+	}
+
+	getToolName(): string {
+		return this.toolName;
+	}
+
+	getArgs(): Record<string, unknown> {
+		return typeof this.args === "object" && this.args !== null ? (this.args as Record<string, unknown>) : {};
+	}
+
+	isPending(): boolean {
+		return this.result === undefined || this.isPartial;
+	}
+
+	isError(): boolean {
+		return this.result?.isError ?? false;
+	}
+
 	updateArgs(args: any): void {
 		this.args = args;
 		this.updateDisplay();
+		this.onStateChange?.();
 	}
 
 	markExecutionStarted(): void {
 		this.executionStarted = true;
 		this.updateDisplay();
+		this.onStateChange?.();
 		this.ui.requestRender();
 	}
 
 	setArgsComplete(): void {
 		this.argsComplete = true;
 		this.updateDisplay();
+		this.onStateChange?.();
 		this.ui.requestRender();
 	}
 
@@ -257,6 +281,7 @@ export class ToolExecutionComponent extends Container {
 		this.result = result;
 		this.isPartial = isPartial;
 		this.updateDisplay();
+		this.onStateChange?.();
 		this.maybeConvertImagesForKitty();
 	}
 
