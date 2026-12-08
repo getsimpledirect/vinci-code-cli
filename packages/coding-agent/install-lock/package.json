@@ -7,6 +7,7 @@
 		"@earendil-works/pi-coding-agent": "0.80.3"
 	},
 	"overrides": {
+		"ws": "8.23.1",
 		"@mistralai/mistralai": {
 			"zod": "4.6.6"
 		},
