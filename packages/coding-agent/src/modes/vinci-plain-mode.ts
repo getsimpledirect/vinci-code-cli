@@ -24,6 +24,11 @@ import { vinciStripControlText } from "../utils/ansi.ts";
 import { openBrowser } from "../utils/open-browser.ts";
 import { isSupportedSignInUrl } from "./interactive/components/login-dialog.ts";
 import {
+	formatPlainAggregatedToolRow,
+	isAggregatableTool,
+	type PlainToolCallEntry,
+} from "./interactive/components/tool-group.ts";
+import {
 	getLoginProviderOptions,
 	getModelCandidates,
 	selectDefaultModelAfterAuthentication,
@@ -266,7 +271,57 @@ export async function runVinciPlainMode(runtime: AgentSessionRuntime, options: P
 			shutdownHandler: () => lines.close(),
 			onError: (error) => lines.write(`Error - ${vinciStripControlText(error.error)}`),
 		});
+		const pendingPlainArgs = new Map<string, Record<string, unknown>>();
+		let plainToolGroup: { toolName: string; entries: PlainToolCallEntry[] } | null = null;
+		const flushPlainToolGroup = () => {
+			if (!plainToolGroup) return;
+			const group = plainToolGroup;
+			plainToolGroup = null;
+			if (group.entries.length >= 2) {
+				lines.write(formatPlainAggregatedToolRow(group.toolName, group.entries));
+			}
+		};
 		unsubscribeSession = session.subscribe((event) => {
+			if (event.type === "tool_execution_start") {
+				const rawArgs = event.args;
+				const argsObj =
+					typeof rawArgs === "object" && rawArgs !== null && !Array.isArray(rawArgs)
+						? (rawArgs as Record<string, unknown>)
+						: {};
+				pendingPlainArgs.set(event.toolCallId, argsObj);
+				if (!isAggregatableTool(event.toolName) || (plainToolGroup && plainToolGroup.toolName !== event.toolName)) {
+					flushPlainToolGroup();
+				}
+				showState();
+				return;
+			}
+			if (event.type === "tool_execution_end") {
+				const argsObj = pendingPlainArgs.get(event.toolCallId) ?? {};
+				pendingPlainArgs.delete(event.toolCallId);
+				if (isAggregatableTool(event.toolName)) {
+					if (plainToolGroup && plainToolGroup.toolName !== event.toolName) {
+						flushPlainToolGroup();
+					}
+					if (!plainToolGroup) {
+						plainToolGroup = { toolName: event.toolName, entries: [] };
+					}
+					plainToolGroup.entries.push({
+						toolName: event.toolName,
+						args: argsObj,
+						isError: event.isError,
+					});
+				} else {
+					flushPlainToolGroup();
+				}
+				showState();
+				return;
+			}
+			if (event.type === "agent_end") {
+				flushPlainToolGroup();
+				pendingPlainArgs.clear();
+				showState();
+				return;
+			}
 			if (event.type === "message_start" && event.message.role === "assistant") {
 				streamHold.reset();
 				showState();
@@ -277,7 +332,10 @@ export async function runVinciPlainMode(runtime: AgentSessionRuntime, options: P
 				const answer = event.message.content
 					.flatMap((part) => (part.type === "text" ? [part.text] : []))
 					.join("\n");
-				if (answer) writeStreamedChunk(streamHold.push(answer));
+				if (answer) {
+					flushPlainToolGroup();
+					writeStreamedChunk(streamHold.push(answer));
+				}
 				return;
 			}
 			if (event.type === "message_end" && event.message.role === "assistant") {
@@ -286,6 +344,7 @@ export async function runVinciPlainMode(runtime: AgentSessionRuntime, options: P
 						.flatMap((part) => (part.type === "text" ? [part.text] : []))
 						.join("\n");
 					if (answer) {
+						flushPlainToolGroup();
 						writeStreamedChunk(
 							streamHold.finish(answer, {
 								cut: event.message.stopReason === "aborted" || event.message.stopReason === "length",
@@ -295,6 +354,7 @@ export async function runVinciPlainMode(runtime: AgentSessionRuntime, options: P
 						streamHold.reset();
 					}
 				} else {
+					flushPlainToolGroup();
 					streamHold.reset();
 				}
 			}

@@ -3,6 +3,7 @@ import { vinciAscii, vinciPlainPresentation } from "../../../../../../vinci/exte
 import { vinciMaskEnabled, vinciMaskSecrets } from "../../../core/vinci-mask-secrets.ts";
 import { sanitizeTerminalLabel } from "../../../terminal-utils.ts";
 import { theme } from "../theme/theme.ts";
+import { keyText } from "./keybinding-hints.ts";
 import type { ToolExecutionComponent } from "./tool-execution.ts";
 
 /** Read-only exploration tools whose consecutive calls collapse into a single timeline row. */
@@ -29,11 +30,15 @@ function leafName(pathValue: string): string {
 	return parts.at(-1) ?? trimmed;
 }
 
-function formatTarget(raw: string, ascii: boolean): string {
+function maskAndSanitizeFull(raw: string): string {
 	const sanitized = sanitizeTerminalLabel(raw, Number.MAX_SAFE_INTEGER).replace(/\s+/g, " ").trim();
 	if (!sanitized) return "";
-	const masked = vinciMaskEnabled() ? vinciMaskSecrets(sanitized) : sanitized;
-	const limited = sanitizeTerminalLabel(masked, TARGET_LABEL_MAX);
+	return vinciMaskEnabled() ? vinciMaskSecrets(sanitized) : sanitized;
+}
+
+function finalizeTarget(maskedValue: string, ascii: boolean): string {
+	const reMasked = vinciMaskEnabled() ? vinciMaskSecrets(maskedValue) : maskedValue;
+	const limited = sanitizeTerminalLabel(reMasked, TARGET_LABEL_MAX);
 	if (!ascii) return limited;
 	return limited
 		.replaceAll("…", "...")
@@ -42,21 +47,28 @@ function formatTarget(raw: string, ascii: boolean): string {
 		.replace(/[^\x20-\x7e]/g, "");
 }
 
+/**
+ * Extract a display-safe target label. Masks secrets against the FULL raw argument BEFORE
+ * splitting path segments so credentials in parent directories, URLs, or key=value prefixes
+ * are redacted before basename extraction.
+ */
 function extractTargetLabel(toolName: string, args: Record<string, unknown>, ascii: boolean): string {
 	switch (toolName) {
 		case "read":
-		case "ls":
-			return formatTarget(leafName(stringArg(args, "path")), ascii);
+		case "ls": {
+			const safePath = maskAndSanitizeFull(stringArg(args, "path"));
+			return safePath ? finalizeTarget(leafName(safePath), ascii) : "";
+		}
 		case "grep":
-			return formatTarget(
-				stringArg(args, "pattern") || stringArg(args, "query") || leafName(stringArg(args, "path")),
-				ascii,
-			);
-		case "find":
-			return formatTarget(
-				stringArg(args, "pattern") || stringArg(args, "query") || leafName(stringArg(args, "path")),
-				ascii,
-			);
+		case "find": {
+			const query = stringArg(args, "pattern") || stringArg(args, "query");
+			if (query) {
+				const safeQuery = maskAndSanitizeFull(query);
+				return safeQuery ? finalizeTarget(safeQuery, ascii) : "";
+			}
+			const safePath = maskAndSanitizeFull(stringArg(args, "path"));
+			return safePath ? finalizeTarget(leafName(safePath), ascii) : "";
+		}
 		default:
 			return "";
 	}
@@ -85,10 +97,40 @@ function summarizeTargets(targets: string[], maxShown: number): string {
 	return remaining > 0 ? `${shown.join(", ")} +${remaining} more` : shown.join(", ");
 }
 
+export interface PlainToolCallEntry {
+	toolName: string;
+	args: Record<string, unknown>;
+	isError: boolean;
+}
+
+/** Format a pure-ASCII summary line for 2+ consecutive read-only tool calls in plain/screen-reader mode. */
+export function formatPlainAggregatedToolRow(toolName: string, entries: readonly PlainToolCallEntry[]): string {
+	const errorEntries = entries.filter((entry) => entry.isError);
+	const errorCount = errorEntries.length;
+	const glyph = errorCount > 0 ? "x" : "+";
+	const title = formatAggregatedToolTitle(toolName, entries.length);
+	const padCount = Math.max(2, DETAIL_COLUMN_WIDTH - visibleWidth(title));
+	const gap = " ".repeat(padCount);
+
+	if (errorCount > 0) {
+		const failedTargets = summarizeTargets(
+			errorEntries.map((entry) => extractTargetLabel(toolName, entry.args, true)),
+			MAX_SHOWN_FAILED_TARGETS,
+		);
+		const detail = failedTargets ? `${errorCount} failed (${failedTargets})` : `${errorCount} failed`;
+		return ` ${glyph} ${title}${gap}${detail}`;
+	}
+	const targetSummary = summarizeTargets(
+		entries.map((entry) => extractTargetLabel(toolName, entry.args, true)),
+		MAX_SHOWN_TARGETS,
+	);
+	return targetSummary ? ` ${glyph} ${title}${gap}${targetSummary}` : ` ${glyph} ${title}`;
+}
+
 /**
  * Collapses 2+ consecutive same-kind read-only tool calls into one expandable timeline row
  * (for example, "Read 6 files"). A group of 1 delegates directly to its single ToolExecutionComponent
- * so single-call rendering stays unchanged. Expanding (ctrl+o) renders every underlying tool call.
+ * so single-call rendering stays unchanged. Expanding (app.tools.expand) renders every underlying tool call.
  */
 export class ToolExecutionGroupComponent extends Container {
 	readonly toolName: string;
@@ -119,6 +161,22 @@ export class ToolExecutionGroupComponent extends Container {
 		});
 		this.tools.push(component);
 		this.invalidate();
+	}
+
+	removeTools(toRemove: ReadonlySet<ToolExecutionComponent>): ToolExecutionComponent[] {
+		const removed: ToolExecutionComponent[] = [];
+		for (let i = this.tools.length - 1; i >= 0; i--) {
+			const tool = this.tools[i];
+			if (toRemove.has(tool)) {
+				this.tools.splice(i, 1);
+				tool.setOnStateChange(undefined);
+				removed.unshift(tool);
+			}
+		}
+		if (removed.length > 0) {
+			this.invalidate();
+		}
+		return removed;
 	}
 
 	setExpanded(expanded: boolean): void {
@@ -172,6 +230,7 @@ export class ToolExecutionGroupComponent extends Container {
 		const ascii = plain || vinciAscii();
 		const sep = ascii ? " - " : " · ";
 		const ellipsis = ascii ? "..." : "…";
+		const expandKey = keyText("app.tools.expand");
 
 		const errorTools = this.tools.filter((tool) => tool.isError());
 		const pendingCount = this.tools.filter((tool) => tool.isPending()).length;
@@ -204,8 +263,9 @@ export class ToolExecutionGroupComponent extends Container {
 			detailParts.push(plain ? failureText : theme.fg("error", failureText));
 			if (pendingCount > 0) {
 				detailParts.push(plain ? `working${ellipsis}` : theme.fg("dim", `working${ellipsis}`));
-			} else {
-				detailParts.push(plain ? "ctrl+o to see why" : theme.fg("muted", "ctrl+o to see why"));
+			} else if (expandKey) {
+				const hint = `${expandKey} to see why`;
+				detailParts.push(plain ? hint : theme.fg("muted", hint));
 			}
 		} else {
 			const targetSummary = summarizeTargets(
@@ -217,8 +277,9 @@ export class ToolExecutionGroupComponent extends Container {
 			}
 			if (pendingCount > 0) {
 				detailParts.push(plain ? `working${ellipsis}` : theme.fg("dim", `working${ellipsis}`));
-			} else {
-				detailParts.push(plain ? "ctrl+o to expand" : theme.fg("dim", "ctrl+o to expand"));
+			} else if (expandKey) {
+				const hint = `${expandKey} to expand`;
+				detailParts.push(plain ? hint : theme.fg("dim", hint));
 			}
 		}
 

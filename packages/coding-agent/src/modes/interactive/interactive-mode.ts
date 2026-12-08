@@ -189,6 +189,52 @@ import {
 } from "./theme/theme.ts";
 import { InteractiveThemeController } from "./theme/theme-controller.ts";
 
+const streamingAssistantTools = new WeakMap<AssistantMessageComponent, ToolExecutionComponent[]>();
+
+function recordStreamingAssistantTool(
+	streamingComponent: AssistantMessageComponent | undefined,
+	component: ToolExecutionComponent,
+): void {
+	if (!streamingComponent) return;
+	let list = streamingAssistantTools.get(streamingComponent);
+	if (!list) {
+		list = [];
+		streamingAssistantTools.set(streamingComponent, list);
+	}
+	list.push(component);
+}
+
+function repositionLateNarrationTools(
+	chatContainer: Container,
+	streamingComponent: AssistantMessageComponent,
+	toolOutputExpanded: boolean,
+	ui: TUI,
+): void {
+	const tools = streamingAssistantTools.get(streamingComponent);
+	if (!tools || tools.length === 0) return;
+	let streamingIndex = chatContainer.children.indexOf(streamingComponent);
+	if (streamingIndex <= 0) return;
+	const toolSet = new Set(tools);
+	const detached: ToolExecutionComponent[] = [];
+	for (let i = 0; i < streamingIndex; i++) {
+		const child = chatContainer.children[i];
+		if (child instanceof ToolExecutionGroupComponent) {
+			const removed = child.removeTools(toolSet);
+			if (removed.length > 0) {
+				detached.push(...removed);
+				if (child.size === 0) {
+					chatContainer.removeChild(child);
+					i--;
+					streamingIndex--;
+				}
+			}
+		}
+	}
+	for (const tool of detached) {
+		appendToolExecutionComponent(chatContainer, tool, toolOutputExpanded, ui);
+	}
+}
+
 function appendToolExecutionComponent(
 	chatContainer: Container,
 	component: ToolExecutionComponent,
@@ -3312,8 +3358,17 @@ export class InteractiveMode {
 						break;
 					}
 					if (this.streamingComponent) {
+						const hadVisible = this.streamingComponent.hasVisibleContent();
 						this.streamingMessage = event.message;
 						this.streamingComponent.updateContent(this.streamingMessage);
+						if (!hadVisible && this.streamingComponent.hasVisibleContent()) {
+							repositionLateNarrationTools(
+								this.chatContainer,
+								this.streamingComponent,
+								this.toolOutputExpanded,
+								this.ui,
+							);
+						}
 
 						for (const content of this.streamingMessage.content) {
 							if (content.type === "toolCall") {
@@ -3337,6 +3392,7 @@ export class InteractiveMode {
 										this.toolOutputExpanded,
 										this.ui,
 									);
+									recordStreamingAssistantTool(this.streamingComponent, component);
 									this.pendingTools.set(content.id, component);
 								} else {
 									const component = this.pendingTools.get(content.id);
@@ -3377,7 +3433,16 @@ export class InteractiveMode {
 						);
 						this.chatContainer.addChild(settledComponent);
 					} else {
+						const hadVisible = this.streamingComponent!.hasVisibleContent();
 						this.streamingComponent!.updateContent(this.streamingMessage);
+						if (!hadVisible && this.streamingComponent!.hasVisibleContent()) {
+							repositionLateNarrationTools(
+								this.chatContainer,
+								this.streamingComponent!,
+								this.toolOutputExpanded,
+								this.ui,
+							);
+						}
 					}
 
 					if (this.streamingMessage.stopReason === "aborted" || this.streamingMessage.stopReason === "error") {

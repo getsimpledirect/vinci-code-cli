@@ -1,8 +1,11 @@
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage, ToolResultMessage, Usage } from "@earendil-works/pi-ai";
-import { Container, type TUI, visibleWidth } from "@earendil-works/pi-tui";
+import { Container, setKeybindings, type TUI, visibleWidth } from "@earendil-works/pi-tui";
 import { afterEach, beforeAll, describe, expect, test, vi } from "vitest";
+import { VinciLines } from "../../../src/cli/vinci-lines.ts";
 import type { AgentSessionEvent } from "../../../src/core/agent-session.ts";
+import type { AgentSessionRuntime } from "../../../src/core/agent-session-runtime.ts";
+import { KeybindingsManager } from "../../../src/core/keybindings.ts";
 import type { SessionEntry } from "../../../src/core/session-manager.ts";
 import { AssistantMessageComponent } from "../../../src/modes/interactive/components/assistant-message.ts";
 import { ToolExecutionComponent } from "../../../src/modes/interactive/components/tool-execution.ts";
@@ -13,6 +16,7 @@ import {
 } from "../../../src/modes/interactive/components/tool-group.ts";
 import { InteractiveMode } from "../../../src/modes/interactive/interactive-mode.ts";
 import { initTheme } from "../../../src/modes/interactive/theme/theme.ts";
+import { runVinciPlainMode } from "../../../src/modes/vinci-plain-mode.ts";
 import { stripAnsi } from "../../../src/utils/ansi.ts";
 
 const EMPTY_USAGE: Usage = {
@@ -146,6 +150,7 @@ describe("CLI-46 (#197): consecutive tool-call aggregation", () => {
 
 	beforeAll(() => {
 		initTheme("dark");
+		setKeybindings(new KeybindingsManager());
 	});
 
 	afterEach(() => {
@@ -255,15 +260,16 @@ describe("CLI-46 (#197): consecutive tool-call aggregation", () => {
 		expect(expandedPlain).toContain("ENOENT: missing.ts");
 	});
 
-	test("sanitizes terminal escapes, masks secrets, and emits pure ASCII in plain mode", () => {
+	test("sanitizes terminal escapes, masks credentials before basename extraction, and emits pure ASCII in plain mode", () => {
 		process.env.VINCI_CODE = "1";
 		process.env.VINCI_PLAIN = "1";
 
 		const ui = createFakeUi();
+		// Short assignment secret (< 28 chars) so truncation alone cannot hide the secret body.
 		const first = new ToolExecutionComponent(
 			"grep",
 			"g-1",
-			{ pattern: "sk-proj-abcdefghijklmnopqrstuvwxyz123456" },
+			{ pattern: "api_key=TopSecret99" },
 			{},
 			undefined,
 			ui,
@@ -281,14 +287,232 @@ describe("CLI-46 (#197): consecutive tool-call aggregation", () => {
 		first.updateResult({ content: [{ type: "text", text: "1 match" }], isError: false });
 		second.updateResult({ content: [{ type: "text", text: "2 matches" }], isError: false });
 
-		const group = new ToolExecutionGroupComponent("grep", first, ui);
-		group.addTool(second);
-		const lines = group.render(120);
-		expect(lines).toHaveLength(1);
-		expect(lines[0]).not.toContain("sk-proj-abcdefghijklmnopqrstuvwxyz123456");
-		expect(lines[0]).not.toContain("hijack");
-		expect(lines[0]).not.toMatch(/\x1b|[^\x00-\x7f]/);
-		expect(lines[0]).toContain("Searched 2 times");
+		const grepGroup = new ToolExecutionGroupComponent("grep", first, ui);
+		grepGroup.addTool(second);
+		const grepLines = grepGroup.render(120);
+		expect(grepLines).toHaveLength(1);
+		expect(grepLines[0]).toContain("<redacted>");
+		expect(grepLines[0]).not.toContain("TopSecret99");
+		expect(grepLines[0]).not.toContain("hijack");
+		expect(grepLines[0]).not.toMatch(/\x1b|[^\x00-\x7f]/);
+		expect(grepLines[0]).toContain("Searched 2 times");
+
+		// Path whose credential sits in the segment prefix must be masked BEFORE basename extraction.
+		const read1 = makeReadTool(ui, "sec-1", "dir/token=RealCred777");
+		const read2 = makeReadTool(ui, "sec-2", "https://alice:PassWord888@example.com/app.ts");
+		read1.updateResult({ content: [{ type: "text", text: "ok" }], isError: false });
+		read2.updateResult({ content: [{ type: "text", text: "ok" }], isError: false });
+		const readGroup = new ToolExecutionGroupComponent("read", read1, ui);
+		readGroup.addTool(read2);
+		const readLine = readGroup.render(120)[0];
+		expect(readLine).toContain("<redacted>");
+		expect(readLine).not.toContain("RealCred777");
+		expect(readLine).not.toContain("PassWord888");
+	});
+
+	test("reflects remapped app.tools.expand keybinding in the collapsed hint", () => {
+		process.env.VINCI_CODE = "1";
+		delete process.env.VINCI_PLAIN;
+		delete process.env.VINCI_ASCII;
+
+		setKeybindings(new KeybindingsManager({ "app.tools.expand": "ctrl+e" }));
+		try {
+			const ui = createFakeUi();
+			const first = makeReadTool(ui, "kb-1", "src/a.ts");
+			const second = makeReadTool(ui, "kb-2", "src/b.ts");
+			first.updateResult({ content: [{ type: "text", text: "ok" }], isError: false });
+			second.updateResult({ content: [{ type: "text", text: "ok" }], isError: false });
+			const group = new ToolExecutionGroupComponent("read", first, ui);
+			group.addTool(second);
+			const okLine = stripAnsi(group.render(120)[0]);
+			expect(okLine).toContain("ctrl+e to expand");
+			expect(okLine).not.toContain("ctrl+o");
+
+			second.updateResult({ content: [{ type: "text", text: "err" }], isError: true });
+			const errLine = stripAnsi(group.render(120)[0]);
+			expect(errLine).toContain("ctrl+e to see why");
+			expect(errLine).not.toContain("ctrl+o");
+		} finally {
+			setKeybindings(new KeybindingsManager());
+		}
+	});
+
+	test("late narration arriving after a streamed toolCall splits the tool out of the prior group to match replay", async () => {
+		process.env.VINCI_CODE = "1";
+		delete process.env.VINCI_PLAIN;
+		delete process.env.VINCI_ASCII;
+
+		const fakeThis = {
+			...createFakeInteractiveModeThis(),
+			streamingComponent: undefined as AssistantMessageComponent | undefined,
+			streamingMessage: undefined as AssistantMessage | undefined,
+			hideThinkingBlock: false,
+			hiddenThinkingLabel: "Thinking...",
+			outputPad: 1,
+			getMarkdownThemeWithSettings: () => ({}),
+		};
+		const handleEvent = (InteractiveMode.prototype as unknown as { handleEvent: HandleEvent }).handleEvent;
+
+		// Turn 1: one completed read call.
+		await handleEvent.call(fakeThis, {
+			type: "tool_execution_start",
+			toolCallId: "t1-r1",
+			toolName: "read",
+			args: { path: "src/first.ts" },
+		});
+		await handleEvent.call(fakeThis, {
+			type: "tool_execution_end",
+			toolCallId: "t1-r1",
+			toolName: "read",
+			result: { content: [{ type: "text", text: "ok" }], details: undefined },
+			isError: false,
+		});
+
+		// Turn 2: toolCall streams BEFORE text narration.
+		const turn2ToolOnly = createAssistantMessage([
+			{ type: "toolCall", id: "t2-r2", name: "read", arguments: { path: "src/second.ts" } },
+		]);
+		const streamComp = new AssistantMessageComponent(turn2ToolOnly, false);
+		fakeThis.streamingComponent = streamComp;
+		fakeThis.chatContainer.addChild(streamComp);
+		await handleEvent.call(fakeThis, {
+			type: "message_update",
+			message: turn2ToolOnly,
+			assistantMessageEvent: {
+				type: "toolcall_end",
+				contentIndex: 0,
+				toolCall: turn2ToolOnly.content[0] as never,
+				partial: turn2ToolOnly,
+			},
+		});
+
+		// Before narration arrives, both reads are in the first group.
+		expect(fakeThis.chatContainer.children.filter((c) => c instanceof ToolExecutionGroupComponent)).toHaveLength(1);
+
+		// Late narration arrives in the same assistant turn: tool must detach to a new group AFTER narration.
+		const turn2WithText = createAssistantMessage([
+			{ type: "text", text: "Checking the second file next." },
+			{ type: "toolCall", id: "t2-r2", name: "read", arguments: { path: "src/second.ts" } },
+		]);
+		await handleEvent.call(fakeThis, {
+			type: "message_update",
+			message: turn2WithText,
+			assistantMessageEvent: {
+				type: "text_delta",
+				contentIndex: 0,
+				delta: "Checking the second file next.",
+				partial: turn2WithText,
+			},
+		});
+
+		const groups = fakeThis.chatContainer.children.filter(
+			(child): child is ToolExecutionGroupComponent => child instanceof ToolExecutionGroupComponent,
+		);
+		expect(groups).toHaveLength(2);
+		expect(groups[0].size).toBe(1);
+		expect(groups[1].size).toBe(1);
+		const streamIdx = fakeThis.chatContainer.children.indexOf(streamComp);
+		expect(fakeThis.chatContainer.children.indexOf(groups[0])).toBeLessThan(streamIdx);
+		expect(fakeThis.chatContainer.children.indexOf(groups[1])).toBeGreaterThan(streamIdx);
+	});
+
+	test("runVinciPlainMode emits a pure-ASCII aggregated row for consecutive read-only tool calls", async () => {
+		process.env.VINCI_CODE = "1";
+		process.env.VINCI_PLAIN = "1";
+
+		let subscriber: ((event: AgentSessionEvent) => void) | undefined;
+		const written: string[] = [];
+		const writeSpy = vi.spyOn(VinciLines.prototype, "write").mockImplementation((line) => {
+			written.push(line);
+		});
+		const askSpy = vi.spyOn(VinciLines.prototype, "ask").mockImplementation(async () => undefined);
+
+		const fakeSession = {
+			sessionManager: {
+				getCwd: () => process.cwd(),
+				getEntries: () => [{ type: "message" }],
+			},
+			settingsManager: { areOtherProvidersExplicitlyDisabled: () => false },
+			model: { name: "Vinci", id: "vinci" },
+			agent: { waitForIdle: async () => {} },
+			bindExtensions: async () => {},
+			subscribe: (cb: (event: AgentSessionEvent) => void) => {
+				subscriber = cb;
+				return () => {
+					subscriber = undefined;
+				};
+			},
+			prompt: async () => {
+				subscriber?.({
+					type: "tool_execution_start",
+					toolCallId: "p1",
+					toolName: "read",
+					args: { path: "src/a.ts" },
+				});
+				subscriber?.({
+					type: "tool_execution_end",
+					toolCallId: "p1",
+					toolName: "read",
+					result: { content: [{ type: "text", text: "ok" }], details: undefined },
+					isError: false,
+				});
+				subscriber?.({
+					type: "tool_execution_start",
+					toolCallId: "p2",
+					toolName: "read",
+					args: { path: "src/missing.ts" },
+				});
+				subscriber?.({
+					type: "tool_execution_end",
+					toolCallId: "p2",
+					toolName: "read",
+					result: { content: [{ type: "text", text: "ENOENT" }], details: undefined },
+					isError: true,
+				});
+				subscriber?.({
+					type: "tool_execution_start",
+					toolCallId: "p3",
+					toolName: "read",
+					args: { path: "src/c.ts" },
+				});
+				subscriber?.({
+					type: "tool_execution_end",
+					toolCallId: "p3",
+					toolName: "read",
+					result: { content: [{ type: "text", text: "ok" }], details: undefined },
+					isError: false,
+				});
+				subscriber?.({ type: "agent_end", messages: [], willRetry: false });
+			},
+			abort: async () => {},
+			reload: async () => {},
+			navigateTree: async () => ({ cancelled: false }),
+			dispose: () => {},
+		};
+		const fakeRuntime = {
+			session: fakeSession,
+			setRebindSession: () => {},
+			newSession: async () => ({ cancelled: false }),
+			fork: async () => ({ cancelled: false }),
+			switchSession: async () => ({ cancelled: false }),
+			dispose: async () => {},
+		} as unknown as AgentSessionRuntime;
+
+		try {
+			await runVinciPlainMode(fakeRuntime, {
+				agentDir: process.cwd(),
+				initialMessage: "Inspect files",
+				messages: [],
+			});
+		} finally {
+			writeSpy.mockRestore();
+			askSpy.mockRestore();
+		}
+
+		const output = written.join("\n");
+		expect(output).toContain("x Read 3 files");
+		expect(output).toContain("1 failed (missing.ts)");
+		expect(output).not.toMatch(/\x1b|[^\x00-\x7f]/);
 	});
 
 	test("InteractiveMode groups consecutive same-kind calls across tool-only turns and breaks on narration or different kinds", async () => {
