@@ -62,6 +62,7 @@
 	},
 	"version": "0.0.3",
 	"overrides": {
+		"ws": "8.23.1",
 		"@vitest/coverage-v8": "4.1.12",
 		"@vitest/mocker": "4.1.12",
 		"@earendil-works/gondolin": {
