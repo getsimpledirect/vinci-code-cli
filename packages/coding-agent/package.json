@@ -60,6 +60,7 @@
 		"yaml": "2.9.0"
 	},
 	"overrides": {
+		"ws": "8.23.1",
 		"@mistralai/mistralai": {
 			"zod": "4.6.6"
 		},
