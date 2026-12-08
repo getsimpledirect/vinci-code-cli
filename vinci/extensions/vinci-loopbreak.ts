@@ -838,7 +838,7 @@ const ACTION_LIMIT_NOTE = `Vinci reached the limit of ${TURN_CALL_CEILING} actio
 const NAVIGATION_LIMIT_NOTE = `Vinci reached the limit of ${READ_ONLY_NAVIGATION_CEILING} read-only lookups for this turn — telling it to stop and answer. Press Escape if you want to step in.`;
 
 interface ActionLimitStop {
-  limit: number;
+  limit?: number;
   continuePattern: RegExp;
   turnstopSignal?: AbortSignal;
 }
@@ -1093,6 +1093,17 @@ export default function (pi: ExtensionAPI) {
     return { block: true, reason: toolResult };
   }
 
+  function blockNavigationLimit(ctx: ExtensionContext) {
+    actionLimitStop ??= { continuePattern: CONTINUEISH };
+    const blocked = firmBlock(
+      ctx,
+      NAVIGATION_LIMIT_NOTE,
+      `${STOP_AND_REPORT}\n\n(Read-only call ${readOnlyNavigationCalls} this turn — over the navigation limit. Write your answer as plain text now.)`,
+      navigationLimitStopReason(ctx),
+    );
+    return { ...blocked, vinciActionLimitStop: actionLimitStop };
+  }
+
   // A substantive assistant message = it's narrating findings and converging, so reset the
   // consecutive read-only streak. It must NOT refund the non-navigation action budget: a runaway can narrate
   // between every mutation and otherwise keep the turn alive forever (observed in the auth-migration
@@ -1277,12 +1288,7 @@ export default function (pi: ExtensionAPI) {
       }
       readOnlyNavigationCalls += 1;
       if (readOnlyNavigationCalls > READ_ONLY_NAVIGATION_CEILING) {
-        return firmBlock(
-          ctx,
-          NAVIGATION_LIMIT_NOTE,
-          `${STOP_AND_REPORT}\n\n(Read-only call ${readOnlyNavigationCalls} this turn — over the navigation limit. Write your answer as plain text now.)`,
-          navigationLimitStopReason(ctx),
-        );
+        return blockNavigationLimit(ctx);
       }
       return undefined;
     }
@@ -1391,7 +1397,8 @@ export default function (pi: ExtensionAPI) {
         return undefined;
       }
       if (tool === "bash") recordFinalizationRefusal(ctx, "ceiling", command, actionLimitStopReason(ctx));
-      actionLimitStop ??= { limit: TURN_CALL_CEILING, continuePattern: CONTINUEISH };
+      actionLimitStop ??= { continuePattern: CONTINUEISH };
+      actionLimitStop.limit ??= TURN_CALL_CEILING;
       const blocked = firmBlock(
         ctx,
         ACTION_LIMIT_NOTE,
@@ -1577,12 +1584,7 @@ export default function (pi: ExtensionAPI) {
       // reads never repeat, so without this they are the same unbounded paid loop (round-12 P0).
       readOnlyNavigationCalls += 1;
       if (readOnlyNavigationCalls > READ_ONLY_NAVIGATION_CEILING) {
-        return firmBlock(
-          ctx,
-          NAVIGATION_LIMIT_NOTE,
-          `${STOP_AND_REPORT}\n\n(Read-only call ${readOnlyNavigationCalls} this turn — over the navigation limit. Write your answer as plain text now.)`,
-          navigationLimitStopReason(ctx),
-        );
+        return blockNavigationLimit(ctx);
       }
       if (readOnlyStreak >= EXPLORE_LIMIT && !exploreSteerSent) {
         exploreSteerSent = true;

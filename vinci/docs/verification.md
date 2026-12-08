@@ -161,8 +161,8 @@ The three fixes are the three flaws, in order. The shape is right; it leaks at e
   an idle bare `continue` starts a fresh turn in both the interactive terminal and print/JSON runs
   (whose prompts default to `source: "interactive"`), whereas a mid-stream `continue`
   (`streamingBehavior` set), an RPC `continue` (`source: "rpc"`), or an extension continuation keeps
-  the spent budget. The one exception is the interactive terminal after a `TURN_CALL_CEILING` stop:
-  a `continue` typed while the answer is still streaming is held until the capped run settles and is
+  the spent budget. The one exception is the interactive terminal after a `TURN_CALL_CEILING` or
+  `READ_ONLY_NAVIGATION_CEILING` stop: a `continue` typed while the answer is still streaming is held until the capped run settles and is
   then sent as one idle prompt, so it starts one fresh turn. `Escape` interrupts the run and discards
   the held `continue`. A qualifying idle `continue` resets per-turn counters and repeat/fixation maps
   (`seen`, `lastResultSig`, `failedMutationCalls`, `recent`) while preserving `task` and

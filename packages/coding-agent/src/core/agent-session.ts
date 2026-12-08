@@ -302,7 +302,7 @@ interface PromptPreflightState {
 
 /** Metadata on a tool refusal from vinci-loopbreak. */
 interface VinciActionLimitStop {
-	limit: number;
+	limit?: number;
 	continuePattern: RegExp;
 	turnstopSignal?: AbortSignal;
 }
