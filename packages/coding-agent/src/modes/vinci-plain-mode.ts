@@ -23,11 +23,7 @@ import { VinciPlainStreamHold } from "../core/vinci-stream-mask.ts";
 import { vinciStripControlText } from "../utils/ansi.ts";
 import { openBrowser } from "../utils/open-browser.ts";
 import { isSupportedSignInUrl } from "./interactive/components/login-dialog.ts";
-import {
-	formatPlainAggregatedToolRow,
-	isAggregatableTool,
-	type PlainToolCallEntry,
-} from "./interactive/components/tool-group.ts";
+import { formatPlainAggregatedToolRow, isAggregatableTool } from "./interactive/components/tool-group.ts";
 import {
 	getLoginProviderOptions,
 	getModelCandidates,
@@ -271,14 +267,44 @@ export async function runVinciPlainMode(runtime: AgentSessionRuntime, options: P
 			shutdownHandler: () => lines.close(),
 			onError: (error) => lines.write(`Error - ${vinciStripControlText(error.error)}`),
 		});
-		const pendingPlainArgs = new Map<string, Record<string, unknown>>();
-		let plainToolGroup: { toolName: string; entries: PlainToolCallEntry[] } | null = null;
-		const flushPlainToolGroup = () => {
-			if (!plainToolGroup) return;
-			const group = plainToolGroup;
-			plainToolGroup = null;
-			if (group.entries.length >= 2) {
-				lines.write(formatPlainAggregatedToolRow(group.toolName, group.entries));
+		type PlainTimelineItem =
+			| {
+					kind: "tool";
+					toolCallId: string;
+					toolName: string;
+					args: Record<string, unknown>;
+					done: boolean;
+					isError: boolean;
+			  }
+			| { kind: "break" };
+		const plainTimeline: PlainTimelineItem[] = [];
+		const flushPlainTimeline = (forceAll = false) => {
+			while (plainTimeline.length > 0) {
+				const head = plainTimeline[0];
+				if (head.kind === "break") {
+					plainTimeline.shift();
+					continue;
+				}
+				if (!isAggregatableTool(head.toolName)) {
+					if (!head.done && !forceAll) return;
+					plainTimeline.shift();
+					continue;
+				}
+				let end = 0;
+				while (end < plainTimeline.length) {
+					const item = plainTimeline[end];
+					if (item.kind !== "tool" || item.toolName !== head.toolName) break;
+					if (!item.done && !forceAll) return;
+					end++;
+				}
+				// Wait for either a boundary after this run (different tool / break) or forceAll (agent_end),
+				// so consecutive same-kind calls still arriving can join the same row.
+				if (end === plainTimeline.length && !forceAll) return;
+				const run = plainTimeline.splice(0, end) as Extract<PlainTimelineItem, { kind: "tool" }>[];
+				const completed = run.filter((entry) => entry.done);
+				if (completed.length >= 2) {
+					lines.write(formatPlainAggregatedToolRow(head.toolName, completed));
+				}
 			}
 		};
 		unsubscribeSession = session.subscribe((event) => {
@@ -288,37 +314,42 @@ export async function runVinciPlainMode(runtime: AgentSessionRuntime, options: P
 					typeof rawArgs === "object" && rawArgs !== null && !Array.isArray(rawArgs)
 						? (rawArgs as Record<string, unknown>)
 						: {};
-				pendingPlainArgs.set(event.toolCallId, argsObj);
-				if (!isAggregatableTool(event.toolName) || (plainToolGroup && plainToolGroup.toolName !== event.toolName)) {
-					flushPlainToolGroup();
-				}
+				plainTimeline.push({
+					kind: "tool",
+					toolCallId: event.toolCallId,
+					toolName: event.toolName,
+					args: argsObj,
+					done: false,
+					isError: false,
+				});
+				flushPlainTimeline(false);
 				showState();
 				return;
 			}
 			if (event.type === "tool_execution_end") {
-				const argsObj = pendingPlainArgs.get(event.toolCallId) ?? {};
-				pendingPlainArgs.delete(event.toolCallId);
-				if (isAggregatableTool(event.toolName)) {
-					if (plainToolGroup && plainToolGroup.toolName !== event.toolName) {
-						flushPlainToolGroup();
-					}
-					if (!plainToolGroup) {
-						plainToolGroup = { toolName: event.toolName, entries: [] };
-					}
-					plainToolGroup.entries.push({
+				const match = plainTimeline.find(
+					(item): item is Extract<PlainTimelineItem, { kind: "tool" }> =>
+						item.kind === "tool" && item.toolCallId === event.toolCallId,
+				);
+				if (match) {
+					match.done = true;
+					match.isError = event.isError;
+				} else {
+					plainTimeline.push({
+						kind: "tool",
+						toolCallId: event.toolCallId,
 						toolName: event.toolName,
-						args: argsObj,
+						args: {},
+						done: true,
 						isError: event.isError,
 					});
-				} else {
-					flushPlainToolGroup();
 				}
+				flushPlainTimeline(false);
 				showState();
 				return;
 			}
 			if (event.type === "agent_end") {
-				flushPlainToolGroup();
-				pendingPlainArgs.clear();
+				flushPlainTimeline(true);
 				showState();
 				return;
 			}
@@ -333,7 +364,8 @@ export async function runVinciPlainMode(runtime: AgentSessionRuntime, options: P
 					.flatMap((part) => (part.type === "text" ? [part.text] : []))
 					.join("\n");
 				if (answer) {
-					flushPlainToolGroup();
+					plainTimeline.push({ kind: "break" });
+					flushPlainTimeline(false);
 					writeStreamedChunk(streamHold.push(answer));
 				}
 				return;
@@ -344,7 +376,8 @@ export async function runVinciPlainMode(runtime: AgentSessionRuntime, options: P
 						.flatMap((part) => (part.type === "text" ? [part.text] : []))
 						.join("\n");
 					if (answer) {
-						flushPlainToolGroup();
+						plainTimeline.push({ kind: "break" });
+						flushPlainTimeline(false);
 						writeStreamedChunk(
 							streamHold.finish(answer, {
 								cut: event.message.stopReason === "aborted" || event.message.stopReason === "length",
@@ -354,7 +387,8 @@ export async function runVinciPlainMode(runtime: AgentSessionRuntime, options: P
 						streamHold.reset();
 					}
 				} else {
-					flushPlainToolGroup();
+					plainTimeline.push({ kind: "break" });
+					flushPlainTimeline(true);
 					streamHold.reset();
 				}
 			}

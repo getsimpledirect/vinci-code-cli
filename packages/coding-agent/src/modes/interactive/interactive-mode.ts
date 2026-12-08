@@ -212,25 +212,33 @@ function repositionLateNarrationTools(
 ): void {
 	const tools = streamingAssistantTools.get(streamingComponent);
 	if (!tools || tools.length === 0) return;
-	let streamingIndex = chatContainer.children.indexOf(streamingComponent);
+	const streamingIndex = chatContainer.children.indexOf(streamingComponent);
 	if (streamingIndex <= 0) return;
 	const toolSet = new Set(tools);
-	const detached: ToolExecutionComponent[] = [];
+	let hadDetachedBefore = false;
 	for (let i = 0; i < streamingIndex; i++) {
 		const child = chatContainer.children[i];
-		if (child instanceof ToolExecutionGroupComponent) {
-			const removed = child.removeTools(toolSet);
-			if (removed.length > 0) {
-				detached.push(...removed);
-				if (child.size === 0) {
-					chatContainer.removeChild(child);
-					i--;
-					streamingIndex--;
-				}
-			}
+		if (child instanceof ToolExecutionGroupComponent && child.getTools().some((tool) => toolSet.has(tool))) {
+			hadDetachedBefore = true;
+			break;
 		}
 	}
-	for (const tool of detached) {
+	if (!hadDetachedBefore) return;
+
+	// Detach every tool belonging to this streaming assistant message (preserving original call order)
+	// and rebuild their groups right after streamingComponent so live layout matches session replay.
+	for (let i = chatContainer.children.length - 1; i >= 0; i--) {
+		const child = chatContainer.children[i];
+		if (child instanceof ToolExecutionGroupComponent) {
+			child.removeTools(toolSet);
+			if (child.size === 0) {
+				chatContainer.removeChild(child);
+			}
+		} else if (child instanceof ToolExecutionComponent && toolSet.has(child)) {
+			chatContainer.removeChild(child);
+		}
+	}
+	for (const tool of tools) {
 		appendToolExecutionComponent(chatContainer, tool, toolOutputExpanded, ui);
 	}
 }

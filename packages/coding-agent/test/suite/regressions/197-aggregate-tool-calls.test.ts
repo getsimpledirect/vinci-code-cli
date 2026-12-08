@@ -297,17 +297,18 @@ describe("CLI-46 (#197): consecutive tool-call aggregation", () => {
 		expect(grepLines[0]).not.toMatch(/\x1b|[^\x00-\x7f]/);
 		expect(grepLines[0]).toContain("Searched 2 times");
 
-		// Path whose credential sits in the segment prefix must be masked BEFORE basename extraction.
-		const read1 = makeReadTool(ui, "sec-1", "dir/token=RealCred777");
-		const read2 = makeReadTool(ui, "sec-2", "https://alice:PassWord888@example.com/app.ts");
+		// Path whose credential spans a path separator MUST be masked BEFORE basename extraction
+		// (if leafName ran first, "SecretTail99" would escape masking completely).
+		const read1 = makeReadTool(ui, "sec-1", "token=abc/SecretTail99");
+		const read2 = makeReadTool(ui, "sec-2", "api_key=part1/OtherTail88");
 		read1.updateResult({ content: [{ type: "text", text: "ok" }], isError: false });
 		read2.updateResult({ content: [{ type: "text", text: "ok" }], isError: false });
 		const readGroup = new ToolExecutionGroupComponent("read", read1, ui);
 		readGroup.addTool(read2);
 		const readLine = readGroup.render(120)[0];
 		expect(readLine).toContain("<redacted>");
-		expect(readLine).not.toContain("RealCred777");
-		expect(readLine).not.toContain("PassWord888");
+		expect(readLine).not.toContain("SecretTail99");
+		expect(readLine).not.toContain("OtherTail88");
 	});
 
 	test("reflects remapped app.tools.expand keybinding in the collapsed hint", () => {
@@ -368,9 +369,11 @@ describe("CLI-46 (#197): consecutive tool-call aggregation", () => {
 			isError: false,
 		});
 
-		// Turn 2: toolCall streams BEFORE text narration.
+		// Turn 2: mixed tools (read, grep, read) stream BEFORE text narration.
 		const turn2ToolOnly = createAssistantMessage([
 			{ type: "toolCall", id: "t2-r2", name: "read", arguments: { path: "src/second.ts" } },
+			{ type: "toolCall", id: "t2-g1", name: "grep", arguments: { pattern: "foo" } },
+			{ type: "toolCall", id: "t2-r3", name: "read", arguments: { path: "src/third.ts" } },
 		]);
 		const streamComp = new AssistantMessageComponent(turn2ToolOnly, false);
 		fakeThis.streamingComponent = streamComp;
@@ -386,13 +389,13 @@ describe("CLI-46 (#197): consecutive tool-call aggregation", () => {
 			},
 		});
 
-		// Before narration arrives, both reads are in the first group.
-		expect(fakeThis.chatContainer.children.filter((c) => c instanceof ToolExecutionGroupComponent)).toHaveLength(1);
-
-		// Late narration arrives in the same assistant turn: tool must detach to a new group AFTER narration.
+		// Late narration arrives in the same assistant turn: tools must detach and preserve exact
+		// original order (read, grep, read) after narration — matching session replay.
 		const turn2WithText = createAssistantMessage([
 			{ type: "text", text: "Checking the second file next." },
 			{ type: "toolCall", id: "t2-r2", name: "read", arguments: { path: "src/second.ts" } },
+			{ type: "toolCall", id: "t2-g1", name: "grep", arguments: { pattern: "foo" } },
+			{ type: "toolCall", id: "t2-r3", name: "read", arguments: { path: "src/third.ts" } },
 		]);
 		await handleEvent.call(fakeThis, {
 			type: "message_update",
@@ -408,12 +411,21 @@ describe("CLI-46 (#197): consecutive tool-call aggregation", () => {
 		const groups = fakeThis.chatContainer.children.filter(
 			(child): child is ToolExecutionGroupComponent => child instanceof ToolExecutionGroupComponent,
 		);
-		expect(groups).toHaveLength(2);
-		expect(groups[0].size).toBe(1);
-		expect(groups[1].size).toBe(1);
+		expect(groups.map((group) => [group.toolName, group.size])).toEqual([
+			["read", 1],
+			["read", 1],
+			["grep", 1],
+			["read", 1],
+		]);
 		const streamIdx = fakeThis.chatContainer.children.indexOf(streamComp);
 		expect(fakeThis.chatContainer.children.indexOf(groups[0])).toBeLessThan(streamIdx);
 		expect(fakeThis.chatContainer.children.indexOf(groups[1])).toBeGreaterThan(streamIdx);
+		expect(fakeThis.chatContainer.children.indexOf(groups[2])).toBeGreaterThan(
+			fakeThis.chatContainer.children.indexOf(groups[1]),
+		);
+		expect(fakeThis.chatContainer.children.indexOf(groups[3])).toBeGreaterThan(
+			fakeThis.chatContainer.children.indexOf(groups[2]),
+		);
 	});
 
 	test("runVinciPlainMode emits a pure-ASCII aggregated row for consecutive read-only tool calls", async () => {
@@ -513,6 +525,139 @@ describe("CLI-46 (#197): consecutive tool-call aggregation", () => {
 		expect(output).toContain("x Read 3 files");
 		expect(output).toContain("1 failed (missing.ts)");
 		expect(output).not.toMatch(/\x1b|[^\x00-\x7f]/);
+	});
+
+	test("runVinciPlainMode groups by start order even when parallel tool calls finish out of order", async () => {
+		process.env.VINCI_CODE = "1";
+		process.env.VINCI_PLAIN = "1";
+
+		let subscriber: ((event: AgentSessionEvent) => void) | undefined;
+		const written: string[] = [];
+		const writeSpy = vi.spyOn(VinciLines.prototype, "write").mockImplementation((line) => {
+			written.push(line);
+		});
+		const askSpy = vi.spyOn(VinciLines.prototype, "ask").mockImplementation(async () => undefined);
+
+		const fakeSession = {
+			sessionManager: {
+				getCwd: () => process.cwd(),
+				getEntries: () => [{ type: "message" }],
+			},
+			settingsManager: { areOtherProvidersExplicitlyDisabled: () => false },
+			model: { name: "Vinci", id: "vinci" },
+			agent: { waitForIdle: async () => {} },
+			bindExtensions: async () => {},
+			subscribe: (cb: (event: AgentSessionEvent) => void) => {
+				subscriber = cb;
+				return () => {
+					subscriber = undefined;
+				};
+			},
+			prompt: async () => {
+				// Sequence 1: read1, read2, grep1 start in parallel; grep1 finishes FIRST.
+				// read1 + read2 must STILL emit "+ Read 2 files".
+				subscriber?.({
+					type: "tool_execution_start",
+					toolCallId: "a1",
+					toolName: "read",
+					args: { path: "src/a.ts" },
+				});
+				subscriber?.({
+					type: "tool_execution_start",
+					toolCallId: "a2",
+					toolName: "read",
+					args: { path: "src/b.ts" },
+				});
+				subscriber?.({ type: "tool_execution_start", toolCallId: "g1", toolName: "grep", args: { pattern: "x" } });
+				subscriber?.({
+					type: "tool_execution_end",
+					toolCallId: "g1",
+					toolName: "grep",
+					result: { content: [{ type: "text", text: "ok" }], details: undefined },
+					isError: false,
+				});
+				subscriber?.({
+					type: "tool_execution_end",
+					toolCallId: "a1",
+					toolName: "read",
+					result: { content: [{ type: "text", text: "ok" }], details: undefined },
+					isError: false,
+				});
+				subscriber?.({
+					type: "tool_execution_end",
+					toolCallId: "a2",
+					toolName: "read",
+					result: { content: [{ type: "text", text: "ok" }], details: undefined },
+					isError: false,
+				});
+
+				// Sequence 2: read3, grep2, read4 start in parallel; read3 & read4 finish BEFORE grep2.
+				// They are separated by grep2 in start order and must NOT merge into a single group.
+				subscriber?.({
+					type: "tool_execution_start",
+					toolCallId: "b1",
+					toolName: "read",
+					args: { path: "src/c.ts" },
+				});
+				subscriber?.({ type: "tool_execution_start", toolCallId: "g2", toolName: "grep", args: { pattern: "y" } });
+				subscriber?.({
+					type: "tool_execution_start",
+					toolCallId: "b2",
+					toolName: "read",
+					args: { path: "src/d.ts" },
+				});
+				subscriber?.({
+					type: "tool_execution_end",
+					toolCallId: "b1",
+					toolName: "read",
+					result: { content: [{ type: "text", text: "ok" }], details: undefined },
+					isError: false,
+				});
+				subscriber?.({
+					type: "tool_execution_end",
+					toolCallId: "b2",
+					toolName: "read",
+					result: { content: [{ type: "text", text: "ok" }], details: undefined },
+					isError: false,
+				});
+				subscriber?.({
+					type: "tool_execution_end",
+					toolCallId: "g2",
+					toolName: "grep",
+					result: { content: [{ type: "text", text: "ok" }], details: undefined },
+					isError: false,
+				});
+				subscriber?.({ type: "agent_end", messages: [], willRetry: false });
+			},
+			abort: async () => {},
+			reload: async () => {},
+			navigateTree: async () => ({ cancelled: false }),
+			dispose: () => {},
+		};
+		const fakeRuntime = {
+			session: fakeSession,
+			setRebindSession: () => {},
+			newSession: async () => ({ cancelled: false }),
+			fork: async () => ({ cancelled: false }),
+			switchSession: async () => ({ cancelled: false }),
+			dispose: async () => {},
+		} as unknown as AgentSessionRuntime;
+
+		try {
+			await runVinciPlainMode(fakeRuntime, {
+				agentDir: process.cwd(),
+				initialMessage: "Parallel reads",
+				messages: [],
+			});
+		} finally {
+			writeSpy.mockRestore();
+			askSpy.mockRestore();
+		}
+
+		const readGroupLines = written.filter((line) => line.includes("Read 2 files"));
+		expect(readGroupLines).toHaveLength(1);
+		expect(readGroupLines[0]).toContain("a.ts, b.ts");
+		expect(written.join("\n")).not.toContain("c.ts, d.ts");
 	});
 
 	test("InteractiveMode groups consecutive same-kind calls across tool-only turns and breaks on narration or different kinds", async () => {
