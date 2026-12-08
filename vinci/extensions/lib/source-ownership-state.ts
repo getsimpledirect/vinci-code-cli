@@ -49,6 +49,33 @@ function completeShellInspectionPaths(command: string): string[] {
   return paths;
 }
 
+function shellReadInspectionPaths(command: string): string[] {
+  const paths = [...completeShellInspectionPaths(command)];
+  let dirPrefix = "";
+  for (const rawSegment of command.replaceAll("\\", "/").split(/&&/)) {
+    const segment = rawSegment.trim();
+    if (!segment || /[|<>]/.test(segment)) continue;
+    const cdMatch = segment.match(/^cd\s+(?:--\s+)?(['"]?)([^\s'"]+)\1$/);
+    if (cdMatch) {
+      const next = cleanPath(cdMatch[2]).replace(/\/+$/, "");
+      if (next && next !== "." && next !== "-") {
+        dirPrefix = dirPrefix ? `${dirPrefix}/${next}` : next;
+      }
+      continue;
+    }
+    const sedMatch = segment.match(/^sed\s+(?:-[nEru]+\s+)*(?:--(?:quiet|silent|regexp-extended|unbuffered)\s+)*(?:-e\s+(?:'[^']*'|"[^"]*"|\S+)\s+)*(?:'[^']*'|"[^"]*"|\S+)\s+(.+)$/);
+    if (sedMatch && /\s-n\b|--quiet\b|--silent\b/.test(segment) && !/\s-i\b|--in-place\b/.test(segment)) {
+      for (const token of sedMatch[1].trim().split(/\s+/)) {
+        if (!token || token.startsWith("-")) continue;
+        const path = cleanPath(token.replace(/^(['"])(.*)\1$/, "$2"));
+        if (!path) continue;
+        paths.push(dirPrefix && !path.startsWith("/") ? `${dirPrefix}/${path}` : path);
+      }
+    }
+  }
+  return paths;
+}
+
 export function resetVinciSourceOwnership(): void {
   store.candidates.clear();
   store.inspected.clear();
@@ -102,7 +129,7 @@ export function isPendingVinciSourceOwnershipInspection(toolName: string, input:
     return pending.some((candidate) => pathMatches(candidate, path));
   }
   if (toolName === "bash") {
-    const paths = completeShellInspectionPaths(shellCommand(input));
+    const paths = shellReadInspectionPaths(shellCommand(input));
     return pending.some((candidate) => paths.some((path) => pathMatches(candidate, path)));
   }
   return false;

@@ -979,3 +979,9 @@ export function recordVinciVerificationRecovery(): number {
   setState({ ...state, recoveryAttempts });
   return recoveryAttempts;
 }
+
+export function resetVinciVerificationRecovery(): void {
+  const state = currentState();
+  if (state.variant === "terminal-unverifiable" || state.recoveryAttempts === 0) return;
+  setState({ ...state, recoveryAttempts: 0 });
+}

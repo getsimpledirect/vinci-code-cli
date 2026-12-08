@@ -46,6 +46,7 @@ import {
   recordVinciVerification,
   recordVinciVerificationAttempt,
   recordVinciVerificationRecovery,
+  resetVinciVerificationRecovery,
   resetVinciMutationDigestObservation,
   resetVinciVerificationState,
   restoreVinciVerificationState,
@@ -2544,6 +2545,7 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.on("input", async (event, ctx) => {
+    const wasStopped = getVinciAutomationStop().stopped;
     if (event.source !== "extension") clearVinciAutomationStop();
     if (event.streamingBehavior && event.source !== "extension" && event.text.trim()) {
       queuedUserInputs.push(event.text);
@@ -2563,6 +2565,9 @@ export default function (pi: ExtensionAPI) {
         clearVinciConfirmationGate();
         clearVinciFactDisclaimer();
         resetVinciVerificationState();
+        persistVerificationState();
+      } else if (wasStopped && CONTINUEISH_INPUT.test(event.text ?? "")) {
+        resetVinciVerificationRecovery();
         persistVerificationState();
       }
       await captureTurnMutationBaseline(ctx.cwd);
