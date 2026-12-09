@@ -32,6 +32,7 @@ import loopbreak, {
 import receipt from "../../../../../vinci/extensions/vinci-receipt.ts";
 import renderExtension from "../../../../../vinci/extensions/vinci-render.ts";
 import scope from "../../../../../vinci/extensions/vinci-scope.ts";
+import { bashLooksMutating } from "../../../../../vinci/extensions/vinci-undo.ts";
 import verification from "../../../../../vinci/extensions/vinci-verification.ts";
 import type { ToolDefinition } from "../../../src/core/extensions/types.ts";
 import { createBashTool } from "../../../src/core/tools/bash.ts";
@@ -153,12 +154,12 @@ function createLoopbreakFixture(
 			}
 			return undefined;
 		},
-		result(toolName: string, input: unknown, text: string, isError: boolean) {
+		result(toolName: string, input: unknown, text: string, isError: boolean, details: unknown = {}) {
 			return emit("tool_result", {
 				toolName,
 				input,
 				content: [{ type: "text", text }],
-				details: {},
+				details,
 				isError,
 			});
 		},
@@ -1494,5 +1495,288 @@ describe("Issue #342: action-cap residue regressions", () => {
 		await f.result("bash", escapedNewlineSpaced, "a b", false);
 		expect(await f.call("bash", escapedNewlineJoined)).toBeUndefined();
 		await f.result("bash", escapedNewlineJoined, "ab", false);
+	});
+
+	it("(2n) excludes heredoc bodies and truncated tool outputs from dependency-ownership inspection credit", async () => {
+		vi.stubEnv("VINCI_CODE", "1");
+		const repo = createDisposableGitRepo();
+		tempDirs.push(repo);
+		mkdirSync(join(repo, "src"), { recursive: true });
+		writeFileSync(join(repo, "src", "app.mjs"), "export const x = 1;\n", "utf8");
+		execFileSync("git", ["add", "src/app.mjs"], { cwd: repo, stdio: "ignore" });
+		execFileSync("git", ["commit", "-m", "add src/app.mjs"], { cwd: repo, stdio: "ignore" });
+
+		const f = createLoopbreakFixture(repo, {
+			beforeExtensions: [scope as unknown as (pi: never) => void],
+			extraCtx: { hasUI: false },
+		});
+		await f.start("Fix bug safely");
+		addVinciSourceOwnershipCandidates(["src/app.mjs"]);
+
+		// Heredoc body must never be treated as a real shell command.
+		const heredocNoop = { command: ": <<'EOF'\ncat src/app.mjs\nEOF" };
+		expect(await f.call("bash", heredocNoop)).toBeUndefined();
+		await f.result("bash", heredocNoop, "", false);
+		expect(pendingVinciSourceOwnershipPaths()).toEqual(["src/app.mjs"]);
+
+		// Truncated read and bash outputs can hide the candidate completely and must not credit it.
+		const truncatedRead = { path: "src/app.mjs" };
+		await f.result("read", truncatedRead, "[Line 1 is 30KB, exceeds 24KB limit.]", false, {
+			truncation: { truncated: true, firstLineExceedsLimit: true },
+		});
+		expect(pendingVinciSourceOwnershipPaths()).toEqual(["src/app.mjs"]);
+
+		const truncatedBash = { command: "cat src/app.mjs" };
+		await f.result(
+			"bash",
+			truncatedBash,
+			"trailing output only\n\n[Showing last 200 lines of 900. Full output: /tmp/out.log]",
+			false,
+			{ truncation: { truncated: true, truncatedBy: "lines" } },
+		);
+		expect(pendingVinciSourceOwnershipPaths()).toEqual(["src/app.mjs"]);
+
+		// Control: an untruncated successful read credits the candidate.
+		await f.result("bash", truncatedBash, "export const x = 1;\n", false);
+		expect(pendingVinciSourceOwnershipPaths()).toEqual([]);
+	});
+
+	it("(2o) keeps failed-read latch across git --no-pager status", async () => {
+		vi.stubEnv("VINCI_CODE", "1");
+		const repo = createDisposableGitRepo();
+		tempDirs.push(repo);
+		expect(bashLooksMutating("git --no-pager status")).toBe(false);
+		expect(bashLooksMutating("git --no-pager reset --hard")).toBe(true);
+
+		const f = createLoopbreakFixture(repo);
+		await f.start("Read files and check git status");
+
+		const failingCat = { command: "cat pkg/src/app.mjs --nonexistent" };
+		expect(await f.call("bash", failingCat)).toBeUndefined();
+		await f.result("bash", failingCat, "cat: --nonexistent: No such file or directory", true);
+
+		const gitNoPagerStatus = { command: "git --no-pager status" };
+		expect(await f.call("bash", gitNoPagerStatus)).toBeUndefined();
+		await f.result("bash", gitNoPagerStatus, "nothing to commit", false);
+
+		// Unchanged repeat of the failed read-only shell command must still be blocked.
+		const repeatedFailingCat = await f.call("bash", failingCat);
+		expect(repeatedFailingCat?.block).toBe(true);
+	});
+
+	it("(2p) bare continue preserves read-only task state across branches until a new edit ask arrives", async () => {
+		vi.stubEnv("VINCI_CODE", "1");
+		const repo = createDisposableGitRepo();
+		tempDirs.push(repo);
+		const readOnlyPrompt =
+			"This is a read-only verification request: you must not edit, write, stage, commit, restore, or remove any project file.";
+		const branch: Array<{ type: string; message: { role: string; content: Array<{ type: string; text: string }> } }> =
+			[
+				{ type: "message", message: { role: "user", content: [{ type: "text", text: readOnlyPrompt }] } },
+				{ type: "message", message: { role: "user", content: [{ type: "text", text: "continue" }] } },
+			];
+		const handlers: Record<string, Array<(event: unknown, ctx: unknown) => Promise<unknown>>> = {};
+		const controls: Array<{ customType: string; content: string }> = [];
+		const ctx = {
+			hasUI: true,
+			mode: "tui",
+			cwd: repo,
+			sessionManager: { getSessionId: () => "session-342-ro-continue", getBranch: () => branch },
+			ui: { notify() {} },
+			abort() {},
+		};
+		loopbreak({
+			on(name: string, fn: (event: unknown, ctx: unknown) => Promise<unknown>) {
+				if (!handlers[name]) handlers[name] = [];
+				handlers[name].push(fn);
+			},
+			sendMessage(msg: { customType: string; content: string }) {
+				controls.push(msg);
+			},
+			registerCommand() {},
+			registerTool() {},
+			appendEntry() {},
+		} as never);
+
+		for (const fn of handlers.input ?? []) await fn({ text: readOnlyPrompt, source: "interactive" }, ctx);
+		for (const fn of handlers.agent_start ?? []) await fn({}, ctx);
+		for (const fn of handlers.input ?? []) await fn({ text: "continue", source: "interactive" }, ctx);
+		for (const fn of handlers.agent_start ?? []) await fn({}, ctx);
+
+		for (let i = 0; i < 12; i++) {
+			let res: unknown;
+			for (const fn of handlers.tool_call ?? [])
+				res = await fn({ toolName: "bash", input: { command: `ro-cont-${i}` } }, ctx);
+			expect(res).toBeUndefined();
+		}
+		expect(controls.some((c) => c.customType === "vinci-source-ownership")).toBe(false);
+
+		// Control: once a subsequent non-continue edit prompt arrives, implementation pacing re-arms.
+		branch.push({
+			type: "message",
+			message: { role: "user", content: [{ type: "text", text: "Fix pkg/src/app.mjs now" }] },
+		});
+		for (const fn of handlers.input ?? []) await fn({ text: "Fix pkg/src/app.mjs now", source: "interactive" }, ctx);
+		for (const fn of handlers.agent_start ?? []) await fn({}, ctx);
+		for (let i = 0; i < 12; i++) {
+			for (const fn of handlers.tool_call ?? [])
+				await fn({ toolName: "bash", input: { command: `impl-${i}` } }, ctx);
+		}
+		expect(controls.some((c) => c.customType === "vinci-source-ownership")).toBe(true);
+	});
+
+	it("(1h) keeps tool refusal, limit metadata, and stop reason unified when lookup cap and action cap both fire", async () => {
+		vi.stubEnv("VINCI_CODE", "1");
+		vi.stubEnv("VINCI_NO_TURNSTOP", "1");
+		const repo = createDisposableGitRepo();
+		tempDirs.push(repo);
+		const f = createLoopbreakFixture(repo);
+		await f.start("Inspect and update files");
+
+		for (let i = 1; i <= READ_ONLY_NAVIGATION_CEILING; i++) {
+			expect(await f.call("read", { path: "pkg/src/app.mjs", offset: i, limit: 1 })).toBeUndefined();
+		}
+		const lookupCap = (await f.call("read", { path: "pkg/src/app.mjs", offset: 999, limit: 1 })) as
+			| { block?: boolean; reason?: string; vinciActionLimitStop?: { limit?: number } }
+			| undefined;
+		expect(lookupCap?.block).toBe(true);
+		expect(lookupCap?.reason).toMatch(/limit of 120 read-only lookups/i);
+		expect(lookupCap?.vinciActionLimitStop?.limit).toBeUndefined();
+		expect(getVinciAutomationStop().reason).toMatch(/limit of 120 read-only lookups/i);
+
+		for (let i = 1; i <= TURN_CALL_CEILING; i++) {
+			const editInput = { path: `up-${i}.ts`, edits: [{ oldText: "a", newText: "b" }] };
+			expect(await f.call("edit", editInput)).toBeUndefined();
+			if (i === 1) await f.result("edit", editInput, `Updated up-${i}.ts`, false);
+		}
+		const actionCapAfterLookup = (await f.call("bash", { command: "node -e 'process.exit(0)'" })) as
+			| { block?: boolean; reason?: string; vinciActionLimitStop?: { limit?: number } }
+			| undefined;
+		expect(actionCapAfterLookup?.block).toBe(true);
+		expect(actionCapAfterLookup?.reason).toMatch(/limit of 25 actions/i);
+		expect(actionCapAfterLookup?.vinciActionLimitStop?.limit).toBe(TURN_CALL_CEILING);
+		expect(getVinciAutomationStop().reason).toMatch(/limit of 25 actions/i);
+	});
+
+	it("(3d) preserves queued continue across invalid-call deferred abort after a cap stop", async () => {
+		vi.stubEnv("VINCI_CODE", "1");
+		const repo = createDisposableGitRepo();
+		tempDirs.push(repo);
+		const handlers: Record<string, Array<(event: unknown, ctx: unknown) => Promise<unknown>>> = {};
+		const signalController = new AbortController();
+		let abortedCount = 0;
+		const ctx = {
+			hasUI: true,
+			mode: "tui",
+			cwd: repo,
+			signal: signalController.signal,
+			sessionManager: { getSessionId: () => "session-342-invalid-abort", getBranch: () => [] },
+			ui: { notify() {} },
+			abort() {
+				abortedCount++;
+			},
+		};
+		loopbreak({
+			on(name: string, fn: (event: unknown, ctx: unknown) => Promise<unknown>) {
+				if (!handlers[name]) handlers[name] = [];
+				handlers[name].push(fn);
+			},
+			sendMessage() {},
+			registerCommand() {},
+			registerTool() {},
+			appendEntry() {},
+		} as never);
+
+		for (const fn of handlers.input ?? []) await fn({ text: "Update lots of files", source: "interactive" }, ctx);
+		for (const fn of handlers.agent_start ?? []) await fn({}, ctx);
+
+		let limitStop: { turnstopSignal?: AbortSignal } | undefined;
+		for (let i = 1; i <= TURN_CALL_CEILING + 1; i++) {
+			for (const fn of handlers.tool_call ?? []) {
+				const res = (await fn({ toolName: "bash", input: { command: `act-${i}` } }, ctx)) as
+					| { vinciActionLimitStop?: { turnstopSignal?: AbortSignal } }
+					| undefined;
+				if (res?.vinciActionLimitStop) limitStop = res.vinciActionLimitStop;
+			}
+		}
+		expect(limitStop).toBeDefined();
+
+		for (let i = 0; i < 6; i++) {
+			for (const fn of handlers.message_end ?? []) {
+				await fn(
+					{
+						message: {
+							role: "toolResult",
+							toolName: "edit",
+							isError: true,
+							content: [
+								{
+									type: "text",
+									text: "Validation failed for tool \"edit\": must have required property 'edits'",
+								},
+							],
+						},
+					},
+					ctx,
+				);
+			}
+		}
+		await new Promise((resolveTimer) => setTimeout(resolveTimer, 260));
+		expect(abortedCount).toBe(1);
+		expect(limitStop?.turnstopSignal).toBe(signalController.signal);
+	});
+
+	it("(3e) resets persisted exhausted recoveryAttempts when user sends continue after a cold restart", async () => {
+		vi.stubEnv("VINCI_CODE", "1");
+		const persistedEntries: Array<{ type: string; customType: string; data: unknown }> = [];
+		const makeVerification = (branch: Array<{ type: string; customType: string; data: unknown }>) => {
+			const handlers: Record<string, Array<(event: unknown, ctx: unknown) => Promise<unknown>>> = {};
+			const ctx = {
+				hasUI: true,
+				mode: "tui",
+				cwd: process.cwd(),
+				sessionManager: { getSessionId: () => "session-342-cold", getBranch: () => branch },
+				ui: { notify() {}, setWidget() {}, setWorkingMessage() {}, setWorkingIndicator() {} },
+				abort() {},
+			};
+			verification({
+				on(name: string, fn: (event: unknown, ctx: unknown) => Promise<unknown>) {
+					if (!handlers[name]) handlers[name] = [];
+					handlers[name].push(fn);
+				},
+				sendMessage() {},
+				registerCommand() {},
+				registerTool() {},
+				appendEntry(customType: string, data: unknown) {
+					persistedEntries.push({ type: "custom", customType, data });
+				},
+			} as never);
+			return { handlers, ctx };
+		};
+
+		// Session 1: mutate, fail check, exhaust recovery attempts, and persist state before exit.
+		makeVerification([]);
+		resetVinciVerificationState();
+		recordVinciMutation();
+		recordVinciVerification("node --test test/focused.test.mjs", false, "1 failed", true, "behavioral");
+		recordVinciVerificationRecovery();
+		recordVinciVerificationRecovery();
+		persistedEntries.push({
+			type: "custom",
+			customType: "vinci-verification-state",
+			data: { ...getVinciVerificationState() },
+		});
+
+		// Cold restart (Session 2): session_start clears stop flag, hydrates recoveryAttempts === 2, then user says continue.
+		const s2 = makeVerification(persistedEntries);
+		resetVinciVerificationState();
+		for (const fn of s2.handlers.session_start ?? []) await fn({}, s2.ctx);
+		expect(getVinciAutomationStop().stopped).toBe(false);
+		const restored = getVinciVerificationState();
+		expect(restored.variant === "normal" ? restored.recoveryAttempts : -1).toBe(2);
+
+		for (const fn of s2.handlers.input ?? []) await fn({ text: "continue", source: "interactive" }, s2.ctx);
+		const afterContinue = getVinciVerificationState();
+		expect(afterContinue.variant === "normal" ? afterContinue.recoveryAttempts : -1).toBe(0);
 	});
 });

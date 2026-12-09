@@ -211,6 +211,33 @@ function wrappedCommand(words: readonly string[]): string[] | undefined {
   return [];
 }
 
+function readOnlyGitSubcommand(words: readonly string[]): string | undefined {
+  if (words.some((w) => w === "-c" || w === "--textconv" || w === "--ext-diff" || w.startsWith("-O") || /^--(?:output|ext-diff)(?:=|$)/.test(w))) {
+    return undefined;
+  }
+  let index = 1;
+  while (index < words.length) {
+    const word = words[index];
+    if (word === "--no-pager") {
+      index++;
+      continue;
+    }
+    if (word === "-C" || word === "--git-dir" || word === "--work-tree") {
+      if (!words[index + 1]) return undefined;
+      index += 2;
+      continue;
+    }
+    if (word.startsWith("--git-dir=") || word.startsWith("--work-tree=")) {
+      if (!word.slice(word.indexOf("=") + 1)) return undefined;
+      index++;
+      continue;
+    }
+    if (word.startsWith("-")) return undefined;
+    return word;
+  }
+  return undefined;
+}
+
 function bashWordsLookMutating(words: string[], segment: string): boolean {
   if (!words.length) return false;
   const cmd = words[0].replace(/^.*\//, "");
@@ -221,7 +248,10 @@ function bashWordsLookMutating(words: string[], segment: string): boolean {
     // conservatively mutating before wrapper recursion and must not be loosened by this hardening.
     return cmd !== "env";
   }
-  if (cmd === "git") return !GIT_READ_ONLY.has(words[1] ?? "");
+  if (cmd === "git") {
+    const subcommand = readOnlyGitSubcommand(words);
+    return !subcommand || !GIT_READ_ONLY.has(subcommand);
+  }
   if (cmd === "sed" || cmd === "awk") {
     return /(^|\s)(-i\S*|--in-place)/.test(segment);
   }

@@ -841,12 +841,29 @@ export default function (pi: ExtensionAPI) {
     return undefined;
   });
 
+  function toolResultIsTruncated(event: {
+    details?: unknown;
+    content?: ReadonlyArray<{ type?: string; text?: string }>;
+  }): boolean {
+    const details = event.details as { truncation?: { truncated?: boolean; firstLineExceedsLimit?: boolean } } | undefined;
+    if (details?.truncation?.truncated || details?.truncation?.firstLineExceedsLimit) return true;
+    const text = (event.content ?? [])
+      .filter((part): part is { type: "text"; text: string } => part.type === "text" && typeof part.text === "string")
+      .map((part) => part.text)
+      .join("\n");
+    return (
+      /^\[Line \d+ is [^,\]]+, exceeds [^\]]+ limit\./m.test(text) ||
+      /\[Showing (?:lines|last) [^\]]+(?:\. Full output:|limit\])/m.test(text)
+    );
+  }
+
   pi.on("tool_result", async (event, ctx) => {
     const input = event.input as { path?: unknown; file_path?: unknown; command?: unknown };
-    if (!event.isError && event.toolName === "read") {
+    const resultTruncated = toolResultIsTruncated(event);
+    if (!event.isError && !resultTruncated && event.toolName === "read") {
       const path = normalizedProjectPath(String(input.path ?? input.file_path ?? ""), ctx.cwd);
       if (path && !INSTALLED_DEPENDENCY.test(path)) recordVinciSourceInspection(path, ctx.cwd);
-    } else if (!event.isError && event.toolName === "bash") {
+    } else if (!event.isError && !resultTruncated && event.toolName === "bash") {
       recordVinciSourceShellInspection(String(input.command ?? ""), ctx.cwd);
     }
 

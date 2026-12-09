@@ -315,6 +315,64 @@ interface FallbackShellStatement {
   background: boolean;
 }
 
+interface PendingHeredoc {
+  delimiter: string;
+  stripLeadingTabs: boolean;
+}
+
+function parseHeredocOperator(
+  command: string,
+  operatorStart: number,
+): { operatorText: string; nextIndex: number; spec: PendingHeredoc } | undefined {
+  let cursor = operatorStart + 2;
+  let operatorText = "<<";
+  let stripLeadingTabs = false;
+  if (command[cursor] === "-") {
+    stripLeadingTabs = true;
+    operatorText += "-";
+    cursor++;
+  }
+  while (cursor < command.length && (command[cursor] === " " || command[cursor] === "\t")) {
+    operatorText += command[cursor];
+    cursor++;
+  }
+  let delimiter = "";
+  while (cursor < command.length) {
+    const ch = command[cursor];
+    if (ch === "'" || ch === '"') {
+      const q = ch;
+      operatorText += q;
+      cursor++;
+      while (cursor < command.length && command[cursor] !== q) {
+        if (q === '"' && command[cursor] === "\\" && cursor + 1 < command.length && '$`"\\'.includes(command[cursor + 1])) {
+          operatorText += command[cursor];
+          cursor++;
+        }
+        operatorText += command[cursor];
+        delimiter += command[cursor];
+        cursor++;
+      }
+      if (cursor >= command.length) return undefined;
+      operatorText += q;
+      cursor++;
+      continue;
+    }
+    if (ch === "\\") {
+      if (cursor + 1 >= command.length || command[cursor + 1] === "\n") return undefined;
+      operatorText += command[cursor] + command[cursor + 1];
+      delimiter += command[cursor + 1];
+      cursor += 2;
+      continue;
+    }
+    if (/[\s;|&<>()]/.test(ch)) break;
+    operatorText += ch;
+    delimiter += ch;
+    cursor++;
+  }
+  if (!delimiter) return undefined;
+  return { operatorText, nextIndex: cursor, spec: { delimiter, stripLeadingTabs } };
+}
+
 function splitFallbackShellStatements(command: string): FallbackShellStatement[] {
   const statements: FallbackShellStatement[] = [];
   let currentStatement: FallbackShellItem[] = [];
@@ -324,6 +382,7 @@ function splitFallbackShellStatements(command: string): FallbackShellStatement[]
   let cleaned = "";
   let prevOp: "&&" | "||" | null = null;
   let pendingLineContinuationOp: "&&" | "||" | null = null;
+  const pendingHeredocs: PendingHeredoc[] = [];
 
   const pushItem = (nextOp: "&&" | "||" | null) => {
     const segment = cleaned.trim();
@@ -349,6 +408,24 @@ function splitFallbackShellStatements(command: string): FallbackShellStatement[]
     }
     prevOp = null;
     pendingLineContinuationOp = null;
+  };
+
+  const skipHeredocBodies = (bodyStartIndex: number): number | undefined => {
+    let cursor = bodyStartIndex;
+    while (pendingHeredocs.length > 0) {
+      if (cursor > command.length) return undefined;
+      const lineEnd = command.indexOf("\n", cursor);
+      const rawLine = lineEnd === -1 ? command.slice(cursor) : command.slice(cursor, lineEnd);
+      const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+      const spec = pendingHeredocs[0];
+      const normalized = spec.stripLeadingTabs ? line.replace(/^\t+/, "") : line;
+      if (normalized === spec.delimiter) pendingHeredocs.shift();
+      if (lineEnd === -1) {
+        return pendingHeredocs.length === 0 ? command.length : undefined;
+      }
+      cursor = lineEnd + 1;
+    }
+    return cursor - 1;
   };
 
   for (let index = 0; index < command.length; index++) {
@@ -383,6 +460,14 @@ function splitFallbackShellStatements(command: string): FallbackShellStatement[]
       }
       continue;
     }
+    if (ch === "<" && command[index + 1] === "<" && command[index + 2] !== "<" && command[index - 1] !== "<") {
+      const parsed = parseHeredocOperator(command, index);
+      if (!parsed) return [];
+      cleaned += parsed.operatorText;
+      pendingHeredocs.push(parsed.spec);
+      index = parsed.nextIndex - 1;
+      continue;
+    }
     if (ch === "(") {
       parenDepth++;
       cleaned += ch;
@@ -403,21 +488,37 @@ function splitFallbackShellStatements(command: string): FallbackShellStatement[]
       cleaned += ch;
       continue;
     }
-    if (parenDepth > 0 || braceDepth > 0) {
-      cleaned += ch;
-      continue;
-    }
-    if (ch === ";") {
-      endStatement();
-      continue;
-    }
     if (ch === "\n") {
+      if (pendingHeredocs.length > 0 && parenDepth === 0 && braceDepth === 0) {
+        if (cleaned.trim() === "" && (prevOp !== null || pendingLineContinuationOp !== null)) {
+          pendingLineContinuationOp = pendingLineContinuationOp ?? prevOp;
+          prevOp = null;
+        } else {
+          endStatement();
+        }
+        const resumedIndex = skipHeredocBodies(index + 1);
+        if (resumedIndex === undefined) return [];
+        index = resumedIndex;
+        continue;
+      }
+      if (parenDepth > 0 || braceDepth > 0) {
+        cleaned += ch;
+        continue;
+      }
       if (cleaned.trim() === "" && (prevOp !== null || pendingLineContinuationOp !== null)) {
         pendingLineContinuationOp = pendingLineContinuationOp ?? prevOp;
         prevOp = null;
       } else {
         endStatement();
       }
+      continue;
+    }
+    if (parenDepth > 0 || braceDepth > 0) {
+      cleaned += ch;
+      continue;
+    }
+    if (ch === ";") {
+      endStatement();
       continue;
     }
     if (ch === "&" && command[index + 1] === "&") {
@@ -444,6 +545,7 @@ function splitFallbackShellStatements(command: string): FallbackShellStatement[]
     }
     cleaned += ch;
   }
+  if (pendingHeredocs.length > 0) return [];
   endStatement();
   return statements;
 }

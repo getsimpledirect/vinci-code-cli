@@ -2554,6 +2554,9 @@ export default function (pi: ExtensionAPI) {
     if (!event.streamingBehavior && event.source !== "extension") {
       clearVerificationWorking();
       continueAfterTurn = false;
+      const stateBeforeInput = getVinciVerificationState();
+      const exhaustedRecovery =
+        stateBeforeInput.variant === "normal" && stateBeforeInput.recoveryAttempts >= MAX_RECOVERY_ATTEMPTS;
       // "continue" after a kill+resume is a CONTINUATION, not a new task: resetting here wiped the
       // state session_start just restored, defeating the resume fix in its most common flow (found
       // live 2026-07-16, day7 kill+resume test). A genuinely new prompt still resets everything.
@@ -2566,7 +2569,7 @@ export default function (pi: ExtensionAPI) {
         clearVinciFactDisclaimer();
         resetVinciVerificationState();
         persistVerificationState();
-      } else if (wasStopped && CONTINUEISH_INPUT.test(event.text ?? "")) {
+      } else if ((wasStopped || exhaustedRecovery) && CONTINUEISH_INPUT.test(event.text ?? "")) {
         resetVinciVerificationRecovery();
         persistVerificationState();
       }

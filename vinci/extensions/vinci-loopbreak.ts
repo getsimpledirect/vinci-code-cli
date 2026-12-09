@@ -1199,6 +1199,24 @@ export default function (pi: ExtensionAPI) {
     if (!continueish && !carryRepeats) task = text;
   });
 
+  function scheduleDeferredTurnStop(ctx: ExtensionContext): void {
+    if (!TURNSTOP || stopScheduled) return;
+    stopScheduled = true;
+    // The delayed abort must not interrupt a queued continue that has already started.
+    const cappedStop = actionLimitStop;
+    const stopCappedRun = cappedStop !== undefined && canTypeFreshTurnContinue(ctx);
+    const signal = stopCappedRun ? ctx.signal : undefined;
+    setTimeout(() => {
+      try {
+        if (stopCappedRun && (ctx.signal !== signal || signal?.aborted)) return;
+        if (cappedStop && signal) cappedStop.turnstopSignal = signal;
+        ctx.abort();
+      } catch {
+        /* best-effort — the caller already stopped or capped this turn */
+      }
+    }, 200);
+  }
+
   // ── Invalid-call coach ─────────────────────────────────────────────────────────────────────────
   // Pi VALIDATES tool arguments BEFORE any tool_call hook runs, so an invalid call never reaches the
   // detectors above — a model stuck re-sending the same invalid call loops with no guard at all
@@ -1254,17 +1272,10 @@ export default function (pi: ExtensionAPI) {
     // model keeps re-sending, or a context groove it can't escape). Nothing can BLOCK an invalid
     // call (they never reach tool_call hooks), so END THE TURN — deferred, validated safe.
     if (TURNSTOP && invalidCount >= 6 && !stopScheduled) {
-      stopScheduled = true;
       if (ctx.hasUI) {
         ctx.ui.notify("Vinci can't get this change through — ending the turn so you can redirect it.", "warning");
       }
-      setTimeout(() => {
-        try {
-          ctx.abort();
-        } catch {
-          /* best-effort */
-        }
-      }, 200);
+      scheduleDeferredTurnStop(ctx);
     }
     if (invalidCount >= 4 && !limitStopLatched) {
       requestVinciAutomationStop(`Vinci repeated an invalid ${tool} call ${invalidCount} times.`);
@@ -1313,10 +1324,10 @@ export default function (pi: ExtensionAPI) {
     reason: string,
     humanReason: string,
     toolResult = "Vinci stopped a repeated action before it could run again.",
-    options: { suppressRepeatControl?: boolean; authoritativeLimitStop?: boolean } = {},
+    options: { suppressRepeatControl?: boolean; authoritativeLimitStop?: boolean; upgradeLimitStop?: boolean } = {},
   ): { block: true; reason: string } {
-    const { suppressRepeatControl = false, authoritativeLimitStop = false } = options;
-    const promoteLimitStop = authoritativeLimitStop && !limitStopLatched;
+    const { suppressRepeatControl = false, authoritativeLimitStop = false, upgradeLimitStop = false } = options;
+    const promoteLimitStop = (authoritativeLimitStop && !limitStopLatched) || upgradeLimitStop;
     if (authoritativeLimitStop) fixationAdvisorExemption = false;
     if (promoteLimitStop) limitStopLatched = true;
     if (ctx.hasUI && (hardBlocks === 0 || promoteLimitStop)) ctx.ui.notify(note, "warning");
@@ -1330,21 +1341,8 @@ export default function (pi: ExtensionAPI) {
     // The first three blocks deliver increasingly explicit stop-and-report guidance. A fourth tool
     // attempt means the guidance was ignored three times, so end the turn before it reaches the
     // public-corpus call ceiling or a wall-clock timeout.
-    if (TURNSTOP && hardBlocks >= 4 && !stopScheduled) {
-      stopScheduled = true;
-      // The delayed abort must not interrupt a queued continue that has already started.
-      const cappedStop = actionLimitStop;
-      const stopCappedRun = cappedStop !== undefined && canTypeFreshTurnContinue(ctx);
-      const signal = stopCappedRun ? ctx.signal : undefined;
-      setTimeout(() => {
-        try {
-          if (stopCappedRun && (ctx.signal !== signal || signal?.aborted)) return;
-          if (cappedStop && signal) cappedStop.turnstopSignal = signal;
-          ctx.abort();
-        } catch {
-          /* best-effort — the block already capped this call */
-        }
-      }, 200);
+    if (hardBlocks >= 4) {
+      scheduleDeferredTurnStop(ctx);
     }
     return { block: true, reason: toolResult };
   }
@@ -1352,12 +1350,13 @@ export default function (pi: ExtensionAPI) {
   function blockNavigationLimit(ctx: ExtensionContext) {
     fixationAdvisorExemption = false;
     actionLimitStop ??= { continuePattern: CONTINUEISH };
-    const reason = navigationLimitStopReason(ctx);
+    const reason = actionLimitReason || navigationLimitStopReason(ctx);
     if (!actionLimitReason) actionLimitReason = reason;
+    const hasActionLimit = actionLimitStop.limit !== undefined;
     const blocked = firmBlock(
       ctx,
-      NAVIGATION_LIMIT_NOTE,
-      `${STOP_AND_REPORT}\n\n(Read-only call ${readOnlyNavigationCalls} this turn — over the navigation limit. Write your answer as plain text now.)`,
+      hasActionLimit ? ACTION_LIMIT_NOTE : NAVIGATION_LIMIT_NOTE,
+      `${STOP_AND_REPORT}\n\n(${hasActionLimit ? `Action ${actionCalls} this turn — over the limit` : `Read-only call ${readOnlyNavigationCalls} this turn — over the navigation limit`}. Write your answer as plain text now.)`,
       reason,
       reason,
       { authoritativeLimitStop: true },
@@ -1484,6 +1483,7 @@ export default function (pi: ExtensionAPI) {
       postMutationInspections = 0;
     } else if (
       !failed &&
+      !readOnlyShell &&
       event.toolName === "bash" &&
       bashLooksMutating(String((event.input as { command?: unknown }).command ?? ""))
     ) {
@@ -1699,17 +1699,18 @@ export default function (pi: ExtensionAPI) {
       }
       fixationAdvisorExemption = false;
       const limitReason = actionLimitStopReason(ctx);
-      if (tool === "bash") recordFinalizationRefusal(ctx, "ceiling", command, limitReason);
+      const upgradingFromNavigationCap = actionLimitStop !== undefined && actionLimitStop.limit === undefined;
       actionLimitStop ??= { continuePattern: CONTINUEISH };
       actionLimitStop.limit ??= TURN_CALL_CEILING;
-      if (!actionLimitReason) actionLimitReason = limitReason;
+      if (!actionLimitReason || upgradingFromNavigationCap) actionLimitReason = limitReason;
+      if (tool === "bash") recordFinalizationRefusal(ctx, "ceiling", command, actionLimitReason);
       const blocked = firmBlock(
         ctx,
         ACTION_LIMIT_NOTE,
         `${STOP_AND_REPORT}\n\n(Action ${actionCalls} this turn — over the limit. Write your answer as plain text now; further non-navigation calls will also be blocked.)`,
-        limitReason,
-        limitReason,
-        { authoritativeLimitStop: true },
+        actionLimitReason,
+        actionLimitReason,
+        { authoritativeLimitStop: true, upgradeLimitStop: upgradingFromNavigationCap },
       );
       return { ...blocked, vinciActionLimitStop: actionLimitStop };
     }
