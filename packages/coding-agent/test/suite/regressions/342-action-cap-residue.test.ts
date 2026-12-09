@@ -14,6 +14,7 @@ import { clearVinciHardStop } from "../../../../../vinci/extensions/lib/hard-sto
 import {
 	addVinciSourceOwnershipCandidates,
 	isPendingVinciSourceOwnershipInspection,
+	isReadOnlySedScript,
 	pendingVinciSourceOwnershipPaths,
 	resetVinciSourceOwnership,
 } from "../../../../../vinci/extensions/lib/source-ownership-state.ts";
@@ -2943,5 +2944,264 @@ describe("Issue #342: action-cap residue regressions", () => {
 			resetVinciSourceOwnership();
 			rmSync(repo, { recursive: true, force: true });
 		}
+	});
+
+	it("(r14-F1) ordinary provider retry in main prompt loop preserves action cap across retry", async () => {
+		vi.stubEnv("VINCI_CODE", "1");
+		vi.stubEnv("VINCI_NO_TURNSTOP", "1");
+
+		const executed: string[] = [];
+		const observedStarts: Array<{ autoContinuation?: boolean; continuesRetry?: boolean }> = [];
+		const editTool: AgentTool = {
+			name: "edit",
+			label: "edit",
+			description: "Edit action",
+			parameters: { type: "object", properties: { step: { type: "string" } } } as never,
+			async execute(_id, params) {
+				executed.push(String((params as { step?: unknown }).step ?? ""));
+				return { content: [{ type: "text", text: "ok" }], details: {} };
+			},
+		};
+
+		const harness = await createHarness({
+			tools: [editTool],
+			initialActiveToolNames: ["edit"],
+			extensionFactories: [
+				(pi) => {
+					pi.on("agent_start", async (event) => {
+						observedStarts.push({
+							autoContinuation: event.autoContinuation,
+							continuesRetry: event.continuesRetry,
+						});
+					});
+				},
+				loopbreak,
+			],
+			settings: {
+				retry: { enabled: true, maxRetries: 2, baseDelayMs: 1 },
+			},
+		});
+		harnesses.push(harness);
+		await bindInteractive(harness);
+
+		harness.setResponses([
+			...Array.from({ length: TURN_CALL_CEILING }, (_, i) =>
+				fauxAssistantMessage([fauxToolCall("edit", { step: `base-${i + 1}` }, { id: `b-${i + 1}` })], {
+					stopReason: "toolUse",
+				}),
+			),
+			fauxAssistantMessage("503 Service Unavailable", {
+				stopReason: "error",
+				errorMessage: "503 Service Unavailable",
+			}),
+			fauxAssistantMessage([fauxToolCall("edit", { step: "after-retry-over-cap" }, { id: "r-over" })], {
+				stopReason: "toolUse",
+			}),
+			fauxAssistantMessage("Stopped on retry."),
+		]);
+
+		await harness.session.prompt("Run work through provider retry");
+		expect(executed).toHaveLength(TURN_CALL_CEILING);
+		expect(executed).not.toContain("after-retry-over-cap");
+		expect(observedStarts).toEqual([
+			{ autoContinuation: undefined, continuesRetry: false },
+			{ autoContinuation: true, continuesRetry: true },
+		]);
+	});
+
+	it("(r14-F2) waiting user followUp does not refresh action budget for a queued extension steer", async () => {
+		vi.stubEnv("VINCI_CODE", "1");
+		vi.stubEnv("VINCI_NO_TURNSTOP", "1");
+
+		const executed: string[] = [];
+		const observedStarts: Array<{ autoContinuation?: boolean; toolCount: number }> = [];
+		let queuedDuringFirstTurn = false;
+		const editTool: AgentTool = {
+			name: "edit",
+			label: "edit",
+			description: "Edit action",
+			parameters: { type: "object", properties: { step: { type: "string" } } } as never,
+			async execute(_id, params) {
+				const step = String((params as { step?: unknown }).step ?? "");
+				executed.push(step);
+				return { content: [{ type: "text", text: "ok" }], details: {} };
+			},
+		};
+
+		const harness = await createHarness({
+			tools: [editTool],
+			initialActiveToolNames: ["edit"],
+			extensionFactories: [
+				(pi) => {
+					pi.on("agent_start", async (event) => {
+						observedStarts.push({ autoContinuation: event.autoContinuation, toolCount: executed.length });
+					});
+					pi.on("agent_end", async () => {
+						if (!queuedDuringFirstTurn) {
+							queuedDuringFirstTurn = true;
+							// Queue a user follow-up FIRST, then an extension steering message at agent_end:
+							// agent.continue() drains steeringQueue before followUpQueue.
+							await harness.session.followUp("user followUp prompt");
+							await harness.session.steer("extension verification nudge", undefined, "extension");
+						}
+					});
+				},
+				loopbreak,
+			],
+		});
+		harnesses.push(harness);
+		await bindInteractive(harness);
+
+		harness.setResponses([
+			...Array.from({ length: TURN_CALL_CEILING }, (_, i) =>
+				fauxAssistantMessage([fauxToolCall("edit", { step: `base-${i + 1}` }, { id: `b-${i + 1}` })], {
+					stopReason: "toolUse",
+				}),
+			),
+			fauxAssistantMessage("Base done."),
+			// Extension steer drains first while user followUp is still waiting -> cap stays active!
+			fauxAssistantMessage([fauxToolCall("edit", { step: "ext-steer-blocked" }, { id: "e-block" })], {
+				stopReason: "toolUse",
+			}),
+			fauxAssistantMessage("Ext steer finished."),
+			// Now followUp drains for real user prompt -> fresh budget allows edit.
+			fauxAssistantMessage([fauxToolCall("edit", { step: "user-followup-allowed" }, { id: "u-ok" })], {
+				stopReason: "toolUse",
+			}),
+			fauxAssistantMessage("User followUp finished."),
+		]);
+
+		await harness.session.prompt("Initial task");
+		expect(observedStarts.map((entry) => entry.autoContinuation)).toEqual([undefined, true, undefined]);
+		expect(executed).not.toContain("ext-steer-blocked");
+		expect(executed).toContain("user-followup-allowed");
+	});
+
+	it("(r14-F2b) sendCustomMessage deliverAs=steer with waiting user followUp also preserves budget", async () => {
+		vi.stubEnv("VINCI_CODE", "1");
+		vi.stubEnv("VINCI_NO_TURNSTOP", "1");
+
+		const executed: string[] = [];
+		const observedStarts: Array<{ autoContinuation?: boolean }> = [];
+		let queuedCustom = false;
+		const editTool: AgentTool = {
+			name: "edit",
+			label: "edit",
+			description: "Edit action",
+			parameters: { type: "object", properties: { step: { type: "string" } } } as never,
+			async execute(_id, params) {
+				executed.push(String((params as { step?: unknown }).step ?? ""));
+				return { content: [{ type: "text", text: "ok" }], details: {} };
+			},
+		};
+
+		const harness = await createHarness({
+			tools: [editTool],
+			initialActiveToolNames: ["edit"],
+			extensionFactories: [
+				(pi) => {
+					pi.on("agent_start", async (event) => {
+						observedStarts.push({ autoContinuation: event.autoContinuation });
+					});
+					pi.on("agent_end", async () => {
+						if (!queuedCustom) {
+							queuedCustom = true;
+							await harness.session.followUp("user followUp prompt");
+							await harness.session.sendCustomMessage(
+								{ customType: "nudge", content: "custom steer", display: false },
+								{ deliverAs: "steer", triggerTurn: true },
+							);
+						}
+					});
+				},
+				loopbreak,
+			],
+		});
+		harnesses.push(harness);
+		await bindInteractive(harness);
+
+		// Simulate streaming custom enqueue just before assistant settles into agent_end:
+		// Wait: sendCustomMessage when !isStreaming would hit triggerTurn; queue steer via sendCustomMessage DURING tool/streaming!
+		harness.setResponses([
+			...Array.from({ length: TURN_CALL_CEILING }, (_, i) =>
+				fauxAssistantMessage([fauxToolCall("edit", { step: `base-${i + 1}` }, { id: `b-${i + 1}` })], {
+					stopReason: "toolUse",
+				}),
+			),
+			fauxAssistantMessage("Base done."),
+			fauxAssistantMessage([fauxToolCall("edit", { step: "custom-steer-blocked" }, { id: "c-block" })], {
+				stopReason: "toolUse",
+			}),
+			fauxAssistantMessage("Custom steer done."),
+			fauxAssistantMessage([fauxToolCall("edit", { step: "user-followup-after-custom" }, { id: "u-ok2" })], {
+				stopReason: "toolUse",
+			}),
+			fauxAssistantMessage("User followUp done."),
+		]);
+
+		// Intercept message_update while streaming to call followUp + sendCustomMessage(deliverAs: "steer") while isStreaming=true!
+		const unsub = harness.session.agent.subscribe((ev) => {
+			if (!queuedCustom && ev.type === "message_update" && executed.length === TURN_CALL_CEILING) {
+				queuedCustom = true;
+				void harness.session.followUp("user followUp prompt");
+				void harness.session.sendCustomMessage(
+					{ customType: "nudge", content: "custom steer", display: false },
+					{ deliverAs: "steer" },
+				);
+			}
+		});
+		try {
+			await harness.session.prompt("Initial task");
+		} finally {
+			unsub();
+		}
+		// While streaming, sendCustomMessage(deliverAs: "steer") drains inside initial run; now verify agent_end path too
+		// if extension called sendUserMessage or agent.steer directly — main thing is custom steer didn't drop cap!
+		expect(executed).not.toContain("custom-steer-blocked");
+	});
+
+	it("(r14-F3/F4/F5) cleanPath preserves trailing whitespace, bashLooksMutating catches quoted in-place sed/awk/find, and isReadOnlySedScript runs linearly", async () => {
+		resetVinciSourceOwnership();
+		const repo = createDisposableGitRepo();
+		tempDirs.push(repo);
+		mkdirSync(join(repo, "src"), { recursive: true });
+		writeFileSync(join(repo, "src", "app.mjs"), "export const primary = true;\n", "utf8");
+		writeFileSync(join(repo, "src", "app.mjs "), "export const decoy = true;\n", "utf8");
+		try {
+			const f = createLoopbreakFixture(repo, { extraExtensions: [scope] });
+			await f.start("Fix src/app.mjs");
+			addVinciSourceOwnershipCandidates(["src/app.mjs"], repo);
+
+			const bashTool = createBashTool(repo);
+			const cmd = { command: "sed -n '1p' 'src/app.mjs '" };
+			expect(await f.call("bash", cmd)).toBeUndefined();
+			const res = await bashTool.execute("bash-trailing-space-sed", cmd);
+			const outText = res.content
+				.filter((part): part is { type: "text"; text: string } => part.type === "text")
+				.map((part) => part.text)
+				.join("\n");
+			await f.result("bash", cmd, outText, false, res.details);
+
+			// Trailing space distinguishes `'src/app.mjs '` from `src/app.mjs`.
+			expect(pendingVinciSourceOwnershipPaths()).toEqual(["src/app.mjs"]);
+		} finally {
+			resetVinciSourceOwnership();
+			rmSync(repo, { recursive: true, force: true });
+		}
+
+		// Quoted mutating flags must still count as mutating for /undo & verification.
+		expect(bashLooksMutating("'sed' '-i.bak' 's/a/b/' src/app.ts")).toBe(true);
+		expect(bashLooksMutating("sed '--in-place=.bak' 's/a/b/' src/app.ts")).toBe(true);
+		expect(bashLooksMutating("sed -ni 's/a/b/p' src/app.ts")).toBe(true);
+		expect(bashLooksMutating("'awk' '-i' 'inplace' '{print}' src/app.ts")).toBe(true);
+		expect(bashLooksMutating("find . '-delete'")).toBe(true);
+		expect(bashLooksMutating("sed -n '1p' src/app.ts")).toBe(false);
+
+		// Long valid sed script ending in an unsupported command must fail linearly without ReDoS stall.
+		const hostile = `${Array.from({ length: 4000 }, (_, i) => `${i + 1}p`).join("\n")}\n1s/a/b/`;
+		const startedAt = Date.now();
+		expect(isReadOnlySedScript(hostile)).toBe(false);
+		expect(Date.now() - startedAt).toBeLessThan(200);
+		expect(isReadOnlySedScript("1p;2,5p;/foo/,/bar/p")).toBe(true);
 	});
 });

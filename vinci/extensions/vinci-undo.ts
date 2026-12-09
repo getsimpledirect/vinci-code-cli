@@ -227,9 +227,45 @@ function bashWordsLookMutating(words: string[], segment: string): boolean {
     return !subcommand || !GIT_READ_ONLY.has(subcommand);
   }
   if (cmd === "sed" || cmd === "awk") {
-    return /(^|\s)(-i\S*|--in-place)/.test(segment);
+    for (let index = 1; index < words.length; index++) {
+      const word = words[index];
+      if (word === "--") break;
+      if (cmd === "sed" && (word === "-e" || word === "-f")) {
+        index++;
+        continue;
+      }
+      if (cmd === "awk" && (word === "-f" || word === "-v")) {
+        index++;
+        continue;
+      }
+      if (
+        word === "-i" ||
+        word.startsWith("-i") ||
+        word === "--in-place" ||
+        word.startsWith("--in-place=") ||
+        (cmd === "sed" && /^-[^-]*i/.test(word))
+      ) {
+        return true;
+      }
+    }
+    return false;
   }
-  if (cmd === "find") return /-delete|-exec/.test(segment);
+  if (cmd === "find") {
+    return words
+      .slice(1)
+      .some(
+        (word) =>
+          word === "-delete" ||
+          word === "-exec" ||
+          word === "-execdir" ||
+          word === "-ok" ||
+          word === "-okdir" ||
+          word === "-fls" ||
+          word === "-fprint" ||
+          word === "-fprint0" ||
+          word === "-fprintf",
+      );
+  }
   return !READ_ONLY_BASH.has(cmd);
 }
 

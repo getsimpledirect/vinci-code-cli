@@ -46,6 +46,7 @@ import {
 import { isVinciFinalizationCommand, isVinciUnattended } from "./lib/unattended.ts";
 import {
   isPendingVinciSourceOwnershipInspection,
+  isReadOnlySedScript,
   pendingVinciSourceOwnershipPaths,
   readOnlyGitSubcommand,
 } from "./lib/source-ownership-state.ts";
@@ -738,9 +739,6 @@ function isTrackedFile(cwd: string, path: string): boolean {
   return trackedPaths(canonicalCwd).has(absolute);
 }
 
-const READ_ONLY_SED_SCRIPT =
-  /^\s*(?:(?:\d+|\$|\+\d+|\/(?:\\.|[^/\\])+\/)(?:\s*,\s*(?:\d+|\$|\+\d+|\/(?:\\.|[^/\\])+\/))?\s*!?\s*[pq=ln]\s*;?\s*)+$/;
-
 function isReadOnlySedCommand(words: readonly string[], cwd: string): boolean {
   let quiet = false;
   let endOfOptions = false;
@@ -789,7 +787,7 @@ function isReadOnlySedCommand(words: readonly string[], cwd: string): boolean {
     scripts.push(first);
   }
   if (operands.length === 0) return false;
-  if (!scripts.every((script) => READ_ONLY_SED_SCRIPT.test(script))) return false;
+  if (!scripts.every((script) => isReadOnlySedScript(script))) return false;
   return operands.every((path) => isTrackedFile(cwd, path));
 }
 
@@ -1056,6 +1054,7 @@ export default function (pi: ExtensionAPI) {
   let actionLimitStop: ActionLimitStop | undefined;
   let actionLimitReason = "";
   let limitStopLatched = false;
+  let limitStopSteerSent = false;
   let readOnlyNavigationCalls = 0; // read-only shell calls; bounded by READ_ONLY_NAVIGATION_CEILING
   let interventions = 0; // loops broken this turn (escalates the response)
   let readOnlyStreak = 0; // reads/searches since the last edit/write (catches varied exploration spirals)
@@ -1101,7 +1100,9 @@ export default function (pi: ExtensionAPI) {
   // can silently buy another full tool budget after the original turn has already exhausted it.
   pi.on("agent_start", async (event) => {
     stopScheduled = false;
-    if ((event as { autoContinuation?: unknown } | undefined)?.autoContinuation === true) {
+    limitStopSteerSent = false;
+    const startEvent = event as { autoContinuation?: unknown; continuesRetry?: unknown } | undefined;
+    if (startEvent?.autoContinuation === true || startEvent?.continuesRetry === true) {
       carryRepeats = true;
     }
     if (!carryRepeats) {
@@ -1146,10 +1147,15 @@ export default function (pi: ExtensionAPI) {
     carryRepeats = false;
   });
 
+  pi.on("turn_start", async () => {
+    limitStopSteerSent = false;
+  });
+
   // Capture the user's request (before agent processing) so a stronger teammate knows the goal.
   // A typed interactive continuation gets a fresh turn, but keeps the real task — "continue" as
   // escalation context would tell a stronger teammate nothing. Other continuations keep the budget.
   pi.on("input", async (event, ctx) => {
+    limitStopSteerSent = false;
     if (typeof event.text !== "string") {
       carryRepeats = true;
       continueWithPriorMutation = false;
@@ -1320,7 +1326,8 @@ export default function (pi: ExtensionAPI) {
     if (promoteLimitStop || !getVinciAutomationStop().stopped || (hardBlocks === 0 && !limitStopLatched)) {
       requestVinciAutomationStop(humanReason);
     }
-    if (!suppressRepeatControl) {
+    if (!suppressRepeatControl && !(authoritativeLimitStop && limitStopSteerSent)) {
+      if (authoritativeLimitStop) limitStopSteerSent = true;
       sendVinciControl(pi, "vinci-loop-stop", reason);
     }
     hardBlocks += 1;

@@ -451,6 +451,7 @@ export class AgentSession {
 		this._unsubscribeAgent = this.agent.subscribe(this._handleAgentEvent);
 		this._installAgentToolHooks();
 		this._installAgentNextTurnRefresh();
+		this._installAgentFollowUpDeferral();
 
 		this._buildRuntime({
 			activeToolNames: this._initialActiveToolNames,
@@ -1303,10 +1304,45 @@ export class AgentSession {
 	private _vinciAutoContinuation = false;
 	private _vinciOverflowRetry = false;
 
-	private _hasQueuedUserPrompt(): boolean {
-		return (
-			this._steeringSources.some((source) => source !== "extension") ||
-			this._followUpSources.some((source) => source !== "extension")
+	private static readonly _continueishQueuedPrompt =
+		/^\s*(?:(?:ok(?:ay)?|yes|yeah|yep|sure)[,\s]+)?(?:continue|keep going|go on|carry on|resume|finish(?:\s+it)?)[\s.!…]*$/i;
+
+	private _isUserQueuedPrompt(
+		message: AgentMessage,
+		objects: AgentMessage[],
+		sources: InputSource[],
+		messages: string[],
+	): boolean {
+		const idx = objects.indexOf(message);
+		if (idx === -1) return false;
+		if (sources[idx] === "extension") return false;
+		// Queued "continue"-style prompts (streamingBehavior followUp/steer or RPC continue)
+		// must not clear an active auto-continuation action budget (N1b/N5).
+		return !AgentSession._continueishQueuedPrompt.test(messages[idx] ?? "");
+	}
+
+	private _installAgentFollowUpDeferral(): void {
+		this.agent.shouldDeferFollowUp = (nextFollowUps) =>
+			this._vinciAutoContinuation &&
+			nextFollowUps.some((msg) =>
+				this._isUserQueuedPrompt(msg, this._followUpObjects, this._followUpSources, this._followUpMessages),
+			);
+	}
+
+	private _willRunUserPromptNext(): boolean {
+		const lastMessage = this.agent.state.messages[this.agent.state.messages.length - 1];
+		if (lastMessage?.role !== "assistant") {
+			return false;
+		}
+		const nextSteering = this.agent.peekNextSteeringMessages();
+		if (nextSteering.length > 0) {
+			return nextSteering.some((msg) =>
+				this._isUserQueuedPrompt(msg, this._steeringObjects, this._steeringSources, this._steeringMessages),
+			);
+		}
+		const nextFollowUp = this.agent.peekNextFollowUpMessages();
+		return nextFollowUp.some((msg) =>
+			this._isUserQueuedPrompt(msg, this._followUpObjects, this._followUpSources, this._followUpMessages),
 		);
 	}
 
@@ -1323,7 +1359,7 @@ export class AgentSession {
 		while (true) {
 			const continuation = await this._handlePostAgentRunKind();
 			if (!continuation) break;
-			const carryAuto = continuation === "retry" || continuation === "overflow" || !this._hasQueuedUserPrompt();
+			const carryAuto = continuation === "retry" || continuation === "overflow" || !this._willRunUserPromptNext();
 			await runWithAutoMarker(() => this.agent.continue(), carryAuto);
 		}
 	}
@@ -1367,7 +1403,8 @@ export class AgentSession {
 			while (true) {
 				const continuation = await this._handlePostAgentRunKind();
 				if (!continuation) break;
-				if (continuation === "overflow") {
+				const carryAuto = continuation === "retry" || continuation === "overflow" || !this._willRunUserPromptNext();
+				if (carryAuto) {
 					this._vinciAutoContinuation = true;
 					try {
 						await this.agent.continue();

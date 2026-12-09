@@ -266,7 +266,7 @@ async function capturePrint(session, mode) {
 }
 
 async function retryAtActionCap(mode) {
-  const { session, faux } = await fixture();
+  const { session, faux, executed } = await fixture();
   session.settingsManager.setRetryEnabled(true);
   const retryWrites = Array.from({ length: 26 }, (_, index) => call("write", `retry-write-${index + 1}`));
   faux.setResponses([
@@ -278,8 +278,10 @@ async function retryAtActionCap(mode) {
   const result = await capturePrint(session, mode);
   assert.deepEqual(result.ends.map(({ willRetry, limit }) => [willRetry, limit]), [[true, 25], [false, 25]],
     "the provider error will retry with the cap set and the retry also ends capped");
+  assert.equal(executed.filter((id) => /^write-/.test(id)).length, 25, "the initial attempt stops at 25 writes");
+  assert.equal(executed.filter((id) => /^retry-write-/.test(id)).length, 0, "an ordinary provider retry never resets the action budget");
   assert.equal(result.exitCode, 0, "the provider retry completes with a final answer");
-  return result;
+  return { ...result, executed };
 }
 
 let failures = 0;

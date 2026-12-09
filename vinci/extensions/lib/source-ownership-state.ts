@@ -19,13 +19,86 @@ const store = vinciGlobal[STORE_KEY] ?? {
 };
 vinciGlobal[STORE_KEY] = store;
 
-const READ_ONLY_SED_SCRIPT =
-  /^\s*(?:(?:\d+|\$|\+\d+|\/(?:\\.|[^/\\])+\/)(?:\s*,\s*(?:\d+|\$|\+\d+|\/(?:\\.|[^/\\])+\/))?\s*!?\s*[pq=ln]\s*;?\s*)+$/;
+function scanSedAddress(script: string, start: number): number {
+  let pos = start;
+  if (pos >= script.length) return -1;
+  const ch = script[pos];
+  if (ch === "$") return pos + 1;
+  if (ch === "+" || (ch >= "0" && ch <= "9")) {
+    if (ch === "+") {
+      pos++;
+      if (pos >= script.length || script[pos] < "0" || script[pos] > "9") return -1;
+    }
+    while (pos < script.length && script[pos] >= "0" && script[pos] <= "9") pos++;
+    return pos;
+  }
+  if (ch === "/") {
+    pos++;
+    const bodyStart = pos;
+    while (pos < script.length) {
+      const c = script[pos];
+      if (c === "\\") {
+        if (pos + 1 >= script.length) return -1;
+        pos += 2;
+        continue;
+      }
+      if (c === "/") {
+        return pos > bodyStart ? pos + 1 : -1;
+      }
+      pos++;
+    }
+    return -1;
+  }
+  return -1;
+}
+
+/** Linear-time verifier for read-only sed scripts (no backtracking). */
+export function isReadOnlySedScript(script: string): boolean {
+  let pos = 0;
+  let commands = 0;
+  const len = script.length;
+  const skipSpaces = () => {
+    while (pos < len && /\s/.test(script[pos])) pos++;
+  };
+
+  skipSpaces();
+  while (pos < len) {
+    const addr1End = scanSedAddress(script, pos);
+    if (addr1End !== -1) {
+      pos = addr1End;
+      const saved = pos;
+      skipSpaces();
+      if (pos < len && script[pos] === ",") {
+        pos++;
+        skipSpaces();
+        const addr2End = scanSedAddress(script, pos);
+        if (addr2End === -1) return false;
+        pos = addr2End;
+      } else {
+        pos = saved;
+      }
+    }
+    skipSpaces();
+    if (pos < len && script[pos] === "!") {
+      pos++;
+      skipSpaces();
+    }
+    if (pos >= len || !"pq=ln".includes(script[pos])) return false;
+    pos++;
+    commands++;
+    skipSpaces();
+    if (pos < len && script[pos] === ";") {
+      pos++;
+      skipSpaces();
+    }
+  }
+  return commands > 0;
+}
 
 function cleanPath(path: string): string {
-  const trimmed = path.replaceAll("\\", "/").trim();
-  if (!trimmed) return "";
-  const normalized = posix.normalize(trimmed);
+  const slashed = path.replaceAll("\\", "/");
+  if (!slashed.trim()) return "";
+  const normalized = posix.normalize(slashed);
   return normalized === "." ? "" : normalized.replace(/^\.\//, "");
 }
 
@@ -259,7 +332,7 @@ function readOnlySedOperands(words: readonly string[]): string[] | undefined {
     scripts.push(first);
   }
   if (operands.length === 0) return undefined;
-  if (!scripts.every((script) => READ_ONLY_SED_SCRIPT.test(script))) return undefined;
+  if (!scripts.every((script) => isReadOnlySedScript(script))) return undefined;
   // A quitting sed script (e.g. `1p;1q`) exits after the matching file and leaves later operands unread.
   if (operands.length > 1 && scripts.some(hasSedQuitCommand)) return undefined;
   return operands;
