@@ -2570,12 +2570,12 @@ export default function (pi: ExtensionAPI) {
 
   pi.on("input", async (event, ctx) => {
     const wasStopped = getVinciAutomationStop().stopped;
+    if (event.source !== "extension") clearVinciAutomationStop();
     if (event.streamingBehavior && event.source !== "extension" && event.text.trim()) {
       queuedUserInputs.push({ text: event.text, wasStopped });
       return;
     }
     if (!event.streamingBehavior && event.source !== "extension") {
-      clearVinciAutomationStop();
       await applyUserPromptVerificationBoundary(event.text ?? "", ctx.cwd, wasStopped);
     }
   });

@@ -1005,6 +1005,7 @@ describe("Issue #342: action-cap residue regressions", () => {
 		for (const fn of handlers.input ?? []) {
 			await fn({ text: "continue", source: "interactive", streamingBehavior: "followUp" }, ctx);
 		}
+		expect(getVinciAutomationStop().stopped).toBe(false);
 		for (const fn of handlers.message_start ?? []) {
 			await fn({ message: { role: "user", content: [{ type: "text", text: "continue" }] } }, ctx);
 		}
