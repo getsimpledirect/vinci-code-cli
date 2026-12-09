@@ -22,9 +22,19 @@ const lockJsonFiles = [];
 // https://github.com/advisories/GHSA-qxg6-89mg-rqv8
 // https://github.com/advisories/GHSA-3g3m-2fjr-6pw4
 // https://github.com/advisories/GHSA-g3hv-75wg-m249
+// https://github.com/advisories/GHSA-ghv9-86vm-4v8m
+// https://github.com/advisories/GHSA-m6qr-m48x-3xhh
+// https://github.com/advisories/GHSA-w3gc-668g-rf8f
+// https://github.com/advisories/GHSA-qxr8-q827-836c
+// https://github.com/advisories/GHSA-c6wh-w8c3-cv3g
+// https://github.com/advisories/GHSA-cf2h-pxjq-68xw
+// https://github.com/advisories/GHSA-c859-jr93-m5j4
+// https://github.com/advisories/GHSA-37g9-w4hg-h9qr
 const securityVersions = {
-	glob: { 14: "14.0.2" },
-	minimatch: { 11: "11.0.1" },
+	"cross-spawn": { 6: "6.0.10", 7: "7.1.2" },
+	glob: { 14: "14.0.7" },
+	minimatch: { 11: "11.0.10" },
+	ws: { 8: "8.23.1" },
 	"brace-expansion": { 1: "1.1.21", 5: "5.0.12" },
 	"shell-quote": { 1: "1.11.0" },
 	undici: { 6: "6.29.1", 7: "7.30.1", 8: "8.12.2" },
