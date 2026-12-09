@@ -724,6 +724,8 @@ export interface AgentStartEvent {
 	type: "agent_start";
 	/** This run is an auto-retry continuing the same request after a retryable provider error. */
 	continuesRetry?: boolean;
+	/** [vinci] This run is an automatic internal continuation (compaction, length-cut, or verifier reprompt). */
+	autoContinuation?: boolean;
 	/** [vinci] Set when the turn was started by sendMessage(..., { triggerTurn: true, newRequest: true }):
 	 *  a separate request, not a continuation of the previous one. Absent otherwise. */
 	newRequest?: boolean;

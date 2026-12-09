@@ -2554,8 +2554,8 @@ describe("Issue #342: action-cap residue regressions", () => {
 
 			const bashTool = createBashTool(repo);
 
-			// Real bash execution whose command produces stderr only while exiting 0 (hasStdout: false).
-			const stderrCmd = { command: "sed -n '1,10p' missing-file.mjs; true" };
+			// Real bash execution targeting pkg/src/app.mjs with zero stdout while exiting 0 (hasStdout: false).
+			const stderrCmd = { command: "sed -n '' pkg/src/app.mjs" };
 			expect(await f.call("bash", stderrCmd)).toBeUndefined();
 			const stderrResult = await bashTool.execute("bash-stderr-only", stderrCmd);
 			const stderrText = stderrResult.content
@@ -2601,5 +2601,188 @@ describe("Issue #342: action-cap residue regressions", () => {
 			resetVinciSourceOwnership();
 			rmSync(repo, { recursive: true, force: true });
 		}
+	});
+
+	it("(r12-F3) output-length auto-continuation preserves loopbreak action budget across autoContinuation while user prompt resets it", async () => {
+		vi.stubEnv("VINCI_CODE", "1");
+		vi.stubEnv("VINCI_NO_TURNSTOP", "1");
+
+		const executedProbes: string[] = [];
+		const observedAgentStarts: Array<{ autoContinuation?: boolean }> = [];
+		const seenStarts: Array<boolean | undefined> = [];
+
+		const editTool: AgentTool = {
+			name: "edit",
+			label: "edit",
+			description: "Edit action",
+			parameters: { type: "object", properties: { step: { type: "string" } } } as never,
+			async execute(_id, params) {
+				executedProbes.push(String((params as { step?: unknown }).step ?? ""));
+				return { content: [{ type: "text", text: "ok" }], details: {} };
+			},
+		};
+
+		const harness = await createHarness({
+			tools: [editTool],
+			initialActiveToolNames: ["edit"],
+			extensionFactories: [
+				(pi) => {
+					pi.on("agent_start", async (event) => {
+						seenStarts.push(event.autoContinuation);
+						observedAgentStarts.push({ autoContinuation: event.autoContinuation });
+					});
+				},
+				loopbreak,
+			],
+			settings: { retry: { enabled: false }, compaction: { enabled: false } },
+		});
+		harnesses.push(harness);
+		await bindInteractive(harness);
+
+		harness.setResponses([
+			...Array.from({ length: TURN_CALL_CEILING - 1 }, (_, i) =>
+				fauxAssistantMessage([fauxToolCall("edit", { step: `t1-${i}` }, { id: `p1-${i}` })], {
+					stopReason: "toolUse",
+				}),
+			),
+			fauxAssistantMessage("Partial answer truncated by limit", { stopReason: "length" }),
+			// Continuation turn: action #25 succeeds, action #26 exceeds TURN_CALL_CEILING (residue preserved!)
+			fauxAssistantMessage([fauxToolCall("edit", { step: "cont-25" }, { id: "p-cont-25" })], {
+				stopReason: "toolUse",
+			}),
+			fauxAssistantMessage([fauxToolCall("edit", { step: "cont-26-over" }, { id: "p-cont-26" })], {
+				stopReason: "toolUse",
+			}),
+			fauxAssistantMessage("Continuation stopped after cap."),
+			// Fresh explicit user prompt resets budget cleanly.
+			fauxAssistantMessage([fauxToolCall("edit", { step: "fresh-user-1" }, { id: "p-fresh-1" })], {
+				stopReason: "toolUse",
+			}),
+			fauxAssistantMessage("Fresh user turn complete."),
+		]);
+
+		await harness.session.prompt("Explain all probe steps without changing code");
+		expect(executedProbes).toHaveLength(TURN_CALL_CEILING);
+		expect(executedProbes).toContain("cont-25");
+		expect(executedProbes).not.toContain("cont-26-over");
+		expect(getVinciAutomationStop().stopped).toBe(true);
+		expect(getVinciAutomationStop().reason).toMatch(/limit of 25 actions/i);
+		expect(seenStarts).toEqual([undefined, true]);
+
+		await harness.session.prompt("Start fresh user turn");
+		expect(executedProbes).toContain("fresh-user-1");
+		expect(observedAgentStarts.map((e) => e.autoContinuation)).toEqual([undefined, true, undefined]);
+	});
+
+	it("(r12-F4) trailing '; echo ok' after a failed sed syntax check does not satisfy pending source ownership", async () => {
+		const repo = createDisposableGitRepo();
+		tempDirs.push(repo);
+		const f = createLoopbreakFixture(repo, { extraExtensions: [scope] });
+		const makeEditInput = (oldText: string) => ({
+			path: "pkg/src/app.mjs",
+			edits: [{ oldText, newText: "return a + b;" }],
+		});
+
+		try {
+			await f.start("Fix pkg/src/app.mjs add()");
+			addVinciSourceOwnershipCandidates(["pkg/src/app.mjs"], repo);
+			const block1 = await f.call("edit", makeEditInput("probe-1"));
+			expect(block1?.block).toBe(true);
+
+			const bashTool = createBashTool(repo);
+			const maskedFailedSed = { command: "sed -n -e '{' pkg/src/app.mjs; echo ok" };
+			expect(await f.call("bash", maskedFailedSed)).toBeUndefined();
+			const maskedResult = await bashTool.execute("bash-masked-sed", maskedFailedSed);
+			const maskedText = maskedResult.content
+				.filter((part): part is { type: "text"; text: string } => part.type === "text")
+				.map((part) => part.text)
+				.join("\n");
+			expect(maskedResult.details?.hasStdout).toBe(true);
+			await f.result("bash", maskedFailedSed, maskedText, false, maskedResult.details);
+			expect(pendingVinciSourceOwnershipPaths()).toEqual(["pkg/src/app.mjs"]);
+			const block2 = await f.call("edit", makeEditInput("probe-2"));
+			expect(block2?.block).toBe(true);
+			expect(block2?.reason ?? "").not.toContain("paused a repeated action");
+
+			const validSed = { command: "sed -n '1,10p' pkg/src/app.mjs" };
+			expect(await f.call("bash", validSed)).toBeUndefined();
+			const validResult = await bashTool.execute("bash-valid-sed", validSed);
+			const validText = validResult.content
+				.filter((part): part is { type: "text"; text: string } => part.type === "text")
+				.map((part) => part.text)
+				.join("\n");
+			expect(validResult.details?.hasStdout).toBe(true);
+			await f.result("bash", validSed, validText, false, validResult.details);
+			expect(pendingVinciSourceOwnershipPaths()).toEqual([]);
+			expect(await f.call("edit", makeEditInput("probe-final"))).toBeUndefined();
+		} finally {
+			resetVinciSourceOwnership();
+			rmSync(repo, { recursive: true, force: true });
+		}
+	});
+
+	it("(r12-F5) unmatched core Agent user-role message cannot inherit extension provenance or release automation stop", async () => {
+		vi.stubEnv("VINCI_CODE", "1");
+		vi.stubEnv("VINCI_NO_TURNSTOP", "1");
+
+		const startedMessages: Array<{ text: string; inputSource?: string }> = [];
+		const harness = await createHarness({
+			tools: [
+				{
+					name: "probe",
+					label: "probe",
+					description: "Inject unmatched core agent follow-up",
+					parameters: { type: "object", properties: {} } as never,
+					async execute() {
+						recordVinciMutation();
+						recordVinciVerification("node --test test/focused.test.mjs", false, "1 failed", true, "behavioral");
+						recordVinciVerificationRecovery();
+						recordVinciVerificationRecovery();
+						requestVinciAutomationStop("verification exhausted");
+						await harness.session.agent.followUp({
+							role: "user",
+							content: [{ type: "text", text: "continue" }],
+							timestamp: Date.now(),
+						});
+						return { content: [{ type: "text", text: "ok" }], details: {} };
+					},
+				},
+			],
+			initialActiveToolNames: ["probe"],
+			extensionFactories: [
+				(pi) => {
+					pi.on("message_start", async (event) => {
+						if (event.message.role !== "user") return;
+						const text = (event.message.content as Array<{ type: string; text?: string }>)
+							.map((p) => p.text ?? "")
+							.join("");
+						startedMessages.push({
+							text,
+							inputSource: (event as { inputSource?: string }).inputSource,
+						});
+					});
+				},
+				verification,
+			],
+			settings: { retry: { enabled: false }, compaction: { enabled: false } },
+		});
+		harnesses.push(harness);
+		await bindInteractive(harness);
+
+		harness.setResponses([
+			fauxAssistantMessage([fauxToolCall("probe", {}, { id: "unmatched-p1" })], { stopReason: "toolUse" }),
+			fauxAssistantMessage("Direct extension turn complete."),
+			fauxAssistantMessage("Response to unmatched user-role message."),
+		]);
+
+		await harness.session.sendUserMessage("ext-trigger");
+
+		expect(startedMessages).toEqual([
+			{ text: "ext-trigger", inputSource: "extension" },
+			{ text: "continue", inputSource: undefined },
+		]);
+		expect(getVinciAutomationStop().stopped).toBe(true);
+		const vs = getVinciVerificationState();
+		expect(vs.variant === "normal" ? vs.recoveryAttempts : -1).toBe(2);
 	});
 });

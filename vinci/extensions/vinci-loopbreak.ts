@@ -1099,8 +1099,11 @@ export default function (pi: ExtensionAPI) {
   // EXCEPTION: streaming continuations and extension-owned recovery turns carry their cumulative
   // budget and convergence state over. Otherwise an automatic verification retry
   // can silently buy another full tool budget after the original turn has already exhausted it.
-  pi.on("agent_start", async () => {
+  pi.on("agent_start", async (event) => {
     stopScheduled = false;
+    if ((event as { autoContinuation?: unknown } | undefined)?.autoContinuation === true) {
+      carryRepeats = true;
+    }
     if (!carryRepeats) {
       turnEpoch += 1;
       calls = 0;

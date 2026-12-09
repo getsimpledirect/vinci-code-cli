@@ -25,7 +25,7 @@ import type {
 	PrepareNextTurnContext,
 	ThinkingLevel,
 } from "@earendil-works/pi-agent-core";
-import type { AssistantMessage, ImageContent, Message, Model, TextContent } from "@earendil-works/pi-ai/compat";
+import type { AssistantMessage, ImageContent, Model, TextContent } from "@earendil-works/pi-ai/compat";
 import {
 	clampThinkingLevel,
 	cleanupSessionResources,
@@ -685,27 +685,6 @@ export class AgentSession {
 						queuedInputSource = this._followUpSources.splice(followUpObjIndex, 1)[0];
 						this._followUpObjects.splice(followUpObjIndex, 1);
 						this._emitQueueUpdate();
-					} else if (!this._directExtensionPromptPending) {
-						const messageText = this._getUserMessageText(event.message);
-						if (messageText) {
-							// Check steering queue first (legacy/external caller fallback)
-							const steeringIndex = this._steeringMessages.indexOf(messageText);
-							if (steeringIndex !== -1) {
-								this._steeringMessages.splice(steeringIndex, 1);
-								queuedInputSource = this._steeringSources.splice(steeringIndex, 1)[0];
-								this._steeringObjects.splice(steeringIndex, 1);
-								this._emitQueueUpdate();
-							} else {
-								// Check follow-up queue
-								const followUpIndex = this._followUpMessages.indexOf(messageText);
-								if (followUpIndex !== -1) {
-									this._followUpMessages.splice(followUpIndex, 1);
-									queuedInputSource = this._followUpSources.splice(followUpIndex, 1)[0];
-									this._followUpObjects.splice(followUpIndex, 1);
-									this._emitQueueUpdate();
-								}
-							}
-						}
 					}
 				}
 			}
@@ -869,15 +848,6 @@ export class AgentSession {
 		return false;
 	}
 
-	/** Extract text content from a message */
-	private _getUserMessageText(message: Message): string {
-		if (message.role !== "user") return "";
-		const content = message.content;
-		if (typeof content === "string") return content;
-		const textBlocks = content.filter((c) => c.type === "text");
-		return textBlocks.map((c) => (c as TextContent).text).join("");
-	}
-
 	/** Find the last assistant message in agent state (including aborted ones) */
 	private _findLastAssistantMessage(): AssistantMessage | undefined {
 		const messages = this.agent.state.messages;
@@ -917,6 +887,7 @@ export class AgentSession {
 			await this._extensionRunner.emit({
 				type: "agent_start",
 				continuesRetry: this._retryAttempt > 0,
+				...(this._vinciAutoContinuation ? { autoContinuation: true } : {}),
 				...(newRequest ? { newRequest: true } : {}),
 			});
 		} else if (event.type === "agent_end") {
@@ -972,12 +943,6 @@ export class AgentSession {
 				const directSource = this._directPromptSources.get(event.message);
 				if (directSource === "extension") {
 					effectiveInputSource = "extension";
-					this._directExtensionPromptPending = false;
-				} else if (directSource !== undefined) {
-					this._directExtensionPromptPending = false;
-				} else if (this._directExtensionPromptPending) {
-					effectiveInputSource = "extension";
-					this._directExtensionPromptPending = false;
 				}
 			}
 			const extensionEvent: MessageStartEvent = {
@@ -1335,7 +1300,19 @@ export class AgentSession {
 
 	// [vinci] Set when a THRESHOLD compaction ends a turn; consumed by the auto-continue loop below.
 	private _vinciThresholdCompacted = false;
-	private _directExtensionPromptPending = false;
+	private _vinciAutoContinuation = false;
+
+	private async _runVinciAutoContinuation(message: AgentMessage): Promise<void> {
+		this._vinciAutoContinuation = true;
+		try {
+			await this.agent.prompt(message);
+		} finally {
+			this._vinciAutoContinuation = false;
+		}
+		while (await this._handlePostAgentRun()) {
+			await this.agent.continue();
+		}
+	}
 
 	/**
 	 * [vinci] Did the current turn actually change files (call the edit or write tool)? Scans back to
@@ -1362,7 +1339,6 @@ export class AgentSession {
 		const prompt: { followUp?: VinciFreshFollowUp } = {};
 		const replacedFollowUp = this._vinciPrompt?.followUp;
 		this._vinciPrompt = prompt;
-		this._directExtensionPromptPending = source === "extension";
 		const resolvedDirectSource: InputSource = source ?? "interactive";
 		for (const msg of Array.isArray(messages) ? messages : [messages]) {
 			if (msg.role === "user") {
@@ -1399,10 +1375,7 @@ export class AgentSession {
 					while (this._vinciThresholdCompacted && autoContinues < 3) {
 						this._vinciThresholdCompacted = false;
 						autoContinues++;
-						await this.agent.prompt(vinciAutoNudge("continue"));
-						while (await this._handlePostAgentRun()) {
-							await this.agent.continue();
-						}
+						await this._runVinciAutoContinuation(vinciAutoNudge("continue"));
 					}
 					// [vinci] Finish a length-cut reply: when the turn ended because the reply hit the
 					// output-token limit (stopReason "length") on a TEXT answer (a cut mid-tool-call isn't
@@ -1419,14 +1392,11 @@ export class AgentSession {
 						if (!last || last.stopReason !== "length") break;
 						if (last.content.some((c) => c.type === "toolCall")) break;
 						lengthContinues++;
-						await this.agent.prompt(
+						await this._runVinciAutoContinuation(
 							vinciAutoNudge(
 								"Your previous reply was cut off by the reply-length limit. Continue EXACTLY where it stopped — do not repeat anything you already wrote, do not call tools, and do not restate the plan. Just write the rest of the answer, and keep it tight.",
 							),
 						);
-						while (await this._handlePostAgentRun()) {
-							await this.agent.continue();
-						}
 					}
 				}
 
@@ -1495,7 +1465,7 @@ export class AgentSession {
 						if (verdict !== "needs-work") break; // ships / risky / none → claim stands
 
 						verifyReprompts++;
-						await this.agent.prompt(
+						await this._runVinciAutoContinuation(
 							vinciAutoNudge(
 								"You told the user the work is done, but an INDEPENDENT review of your ACTUAL uncommitted " +
 									"changes found concrete problems. Do not claim it's finished yet. Address only the demonstrated " +
@@ -1508,14 +1478,10 @@ export class AgentSession {
 									findings,
 							),
 						);
-						while (await this._handlePostAgentRun()) {
-							await this.agent.continue();
-						}
 					}
 				}
 			}
 		} finally {
-			this._directExtensionPromptPending = false;
 			this._systemPromptOverride = undefined;
 			if (this._vinciPrompt === prompt) {
 				followUp = prompt.followUp;

@@ -763,7 +763,7 @@ function completeShellInspectionPaths(
       }
 
       const isGuaranteedIfOuterExitsZero =
-        !statement.background && !isOrConditional && (!isAndConditional || (isLastStatement && !hasLaterOrInStatement));
+        isLastStatement && !statement.background && !isOrConditional && !hasLaterOrInStatement;
 
       if (/[|<>`$(){}&]/.test(segment)) {
         if (/\bcd(?:\s|$)/.test(segment)) {
