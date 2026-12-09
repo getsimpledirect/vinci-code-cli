@@ -448,9 +448,85 @@ const MENTOR_SYSTEM =
   "actual fix, command, or code, specific to what you see — not generic advice. 2–4 sentences. If that " +
   "last piece genuinely isn't worth the effort, tell it to skip that piece and finish the rest.";
 
+// Collapse unquoted inter-token shell whitespace while preserving whitespace inside single quotes,
+// double quotes, ANSI-C $'...' quotes, and backslash escapes so distinct filenames (e.g. 'a  b.ts'
+// vs 'a b.ts') never collide in the repeat or failed-read guards.
+function normalizeShellWhitespace(command: string): string {
+  let out = "";
+  let quote: "'" | '"' | "ansi" | null = null;
+  let pendingSpace = false;
+  for (let index = 0; index < command.length; index++) {
+    const ch = command[index];
+    if (quote === "'") {
+      out += ch;
+      if (ch === "'") quote = null;
+      continue;
+    }
+    if (quote === "ansi") {
+      if (ch === "\\" && index + 1 < command.length) {
+        out += ch + command[++index];
+        continue;
+      }
+      out += ch;
+      if (ch === "'") quote = null;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === "\\" && index + 1 < command.length) {
+        out += ch + command[++index];
+        continue;
+      }
+      out += ch;
+      if (ch === '"') quote = null;
+      continue;
+    }
+    if (ch === "\\" && index + 1 < command.length) {
+      if (pendingSpace && out.length > 0) out += " ";
+      pendingSpace = false;
+      out += ch + command[++index];
+      continue;
+    }
+    if (ch === "$" && command[index + 1] === "'") {
+      if (pendingSpace && out.length > 0) out += " ";
+      pendingSpace = false;
+      quote = "ansi";
+      out += "$'";
+      index++;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      if (pendingSpace && out.length > 0) out += " ";
+      pendingSpace = false;
+      quote = ch;
+      out += ch;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      pendingSpace = true;
+      continue;
+    }
+    if (pendingSpace && out.length > 0) out += " ";
+    pendingSpace = false;
+    out += ch;
+  }
+  return out;
+}
+
 // Normalize a call so trivial whitespace tweaks don't dodge the detector, but real argument changes
-// still read as a different call.
+// (including whitespace inside quoted shell arguments) still read as a different call.
 function callKey(toolName: string, input: unknown): string {
+  if (toolName === "bash" && input && typeof input === "object" && !Array.isArray(input)) {
+    const record = input as Record<string, unknown>;
+    const normalizedInput =
+      typeof record.command === "string"
+        ? { ...record, command: normalizeShellWhitespace(record.command) }
+        : record;
+    try {
+      return `${toolName} ${JSON.stringify(normalizedInput)}`;
+    } catch {
+      return `${toolName} ${String(input)}`;
+    }
+  }
   let s: string;
   try {
     s = JSON.stringify(input ?? {});
@@ -958,6 +1034,7 @@ export default function (pi: ExtensionAPI) {
   let calls = 0; // total tool calls this user-turn
   let actionCalls = 0; // calls subject to the absolute ceiling; source navigation does not spend it
   let actionLimitStop: ActionLimitStop | undefined;
+  let actionLimitReason = "";
   let limitStopLatched = false;
   let readOnlyNavigationCalls = 0; // read-only shell calls; bounded by READ_ONLY_NAVIGATION_CEILING
   let interventions = 0; // loops broken this turn (escalates the response)
@@ -1007,6 +1084,7 @@ export default function (pi: ExtensionAPI) {
       calls = 0;
       actionCalls = 0;
       actionLimitStop = undefined;
+      actionLimitReason = "";
       limitStopLatched = false;
       readOnlyNavigationCalls = 0;
       interventions = 0;
@@ -1194,6 +1272,7 @@ export default function (pi: ExtensionAPI) {
   ): { block: true; reason: string } {
     const { suppressRepeatControl = false, authoritativeLimitStop = false } = options;
     const promoteLimitStop = authoritativeLimitStop && !limitStopLatched;
+    if (authoritativeLimitStop) fixationAdvisorExemption = false;
     if (promoteLimitStop) limitStopLatched = true;
     if (ctx.hasUI && (hardBlocks === 0 || promoteLimitStop)) ctx.ui.notify(note, "warning");
     if (promoteLimitStop || !getVinciAutomationStop().stopped || (hardBlocks === 0 && !limitStopLatched)) {
@@ -1226,8 +1305,10 @@ export default function (pi: ExtensionAPI) {
   }
 
   function blockNavigationLimit(ctx: ExtensionContext) {
+    fixationAdvisorExemption = false;
     actionLimitStop ??= { continuePattern: CONTINUEISH };
     const reason = navigationLimitStopReason(ctx);
+    if (!actionLimitReason) actionLimitReason = reason;
     const blocked = firmBlock(
       ctx,
       NAVIGATION_LIMIT_NOTE,
@@ -1390,39 +1471,52 @@ export default function (pi: ExtensionAPI) {
     // separate recovery block below so it never escalates into abandoning the task.
     const fixation = async (key: string, n: number) => {
       interventions += 1;
+      const capped = actionLimitStop !== undefined;
+      // Once a per-turn cap has already stopped the turn, never arm exemptions, emit recovery
+      // steers, request another model completion, or return "try another approach" / "reconsidered"
+      // repeat text — return the authoritative cap stop reason immediately.
+      if (capped) {
+        fixationAdvisorExemption = false;
+        const stopReason = actionLimitReason || actionLimitStopReason(ctx);
+        if (tool === "bash") {
+          recordFinalizationRefusal(ctx, "ceiling", String((event.input as { command?: unknown }).command ?? ""), stopReason);
+        }
+        const blocked = firmBlock(
+          ctx,
+          ACTION_LIMIT_NOTE,
+          `${STOP_AND_REPORT}\n\n(Blocked repeat #${n} of this exact call — the result cannot change. Write your answer as plain text now.)`,
+          stopReason,
+          stopReason,
+          { suppressRepeatControl: true },
+        );
+        return { ...blocked, vinciActionLimitStop: actionLimitStop };
+      }
       // [#6, review BLOCK-3] An identical-repeat block of a finalization step is a hard stop.
       if (tool === "bash") {
         recordFinalizationRefusal(ctx, "fixation", String((event.input as { command?: unknown }).command ?? ""), "Vinci stopped a repeated identical action.");
       }
-      const capped = actionLimitStop !== undefined;
       // TRY_DIFFERENT prescribes advisor/convene_council — arm the one-shot ceiling exemption so
       // the prescription isn't immediately blocked by the per-turn ceiling (round-2 audit P2-6).
-      // Once a per-turn cap has already stopped the turn, never arm exemptions, emit recovery
-      // steers, or request another model completion for repeat interventions.
-      if (!capped) fixationAdvisorExemption = true;
+      fixationAdvisorExemption = true;
       if (interventions === 1) {
-        if (!capped) {
-          if (ctx.hasUI) ctx.ui.notify("Vinci was repeating itself — nudging it to try another way.", "info");
-          sendVinciControl(pi, "vinci-loop-reframe", TRY_DIFFERENT);
-        }
+        if (ctx.hasUI) ctx.ui.notify("Vinci was repeating itself — nudging it to try another way.", "info");
+        sendVinciControl(pi, "vinci-loop-reframe", TRY_DIFFERENT);
         return { block: true as const, reason: "Vinci paused a repeated action to try another approach." };
       }
       if (interventions === 2) {
-        if (!capped) {
-          // Notify AFTER getUnstuck resolves, worded by the path actually taken: with one frontier
-          // tier serving, the climb never happens — announcing a "stronger teammate" up front was a
-          // lie on every reframe/failure path (round-2 audit P2-5).
-          const help = await getUnstuck(ctx, key, recent, task);
-          if (ctx.hasUI) {
-            ctx.ui.notify(
-              help?.escalated
-                ? "Vinci's stuck — asking a stronger teammate for a hand."
-                : "Vinci's stuck — taking a fresh look at where it went wrong.",
-              "info",
-            );
-          }
-          sendVinciControl(pi, "vinci-loop-advice", help?.text ?? STOP_AND_REPORT);
+        // Notify AFTER getUnstuck resolves, worded by the path actually taken: with one frontier
+        // tier serving, the climb never happens — announcing a "stronger teammate" up front was a
+        // lie on every reframe/failure path (round-2 audit P2-5).
+        const help = await getUnstuck(ctx, key, recent, task);
+        if (ctx.hasUI) {
+          ctx.ui.notify(
+            help?.escalated
+              ? "Vinci's stuck — asking a stronger teammate for a hand."
+              : "Vinci's stuck — taking a fresh look at where it went wrong.",
+            "info",
+          );
         }
+        sendVinciControl(pi, "vinci-loop-advice", help?.text ?? STOP_AND_REPORT);
         return { block: true as const, reason: "Vinci paused a repeated action and reconsidered it." };
       }
       return firmBlock(
@@ -1430,13 +1524,15 @@ export default function (pi: ExtensionAPI) {
         "Vinci's going in circles — telling it to stop and report where it's stuck. Press Escape to step in.",
         `${STOP_AND_REPORT}\n\n(Blocked repeat #${n} of this exact call — the result cannot change. Write your answer as plain text now.)`,
         "Vinci kept repeating the same action without progress.",
-        undefined,
-        { suppressRepeatControl: capped },
       );
     };
 
     const command = tool === "bash" ? String((event.input as { command?: unknown }).command ?? "") : "";
     if (tool === "bash" && isReadOnlyShellCommand(command, ctx.cwd)) {
+      if (readOnlyNavigationCalls >= READ_ONLY_NAVIGATION_CEILING) {
+        readOnlyNavigationCalls += 1;
+        return blockNavigationLimit(ctx);
+      }
       const key = callKey(tool, event.input);
       const n = (seen.get(key) ?? 0) + 1;
       seen.set(key, n);
@@ -1449,9 +1545,6 @@ export default function (pi: ExtensionAPI) {
         return { block: true, reason: "Vinci paused after several failed read-only commands." };
       }
       readOnlyNavigationCalls += 1;
-      if (readOnlyNavigationCalls > READ_ONLY_NAVIGATION_CEILING) {
-        return blockNavigationLimit(ctx);
-      }
       return undefined;
     }
 
@@ -1554,19 +1647,23 @@ export default function (pi: ExtensionAPI) {
       }
       // One-shot mirror of the verification escape above: a fixation steer prescribed asking a
       // teammate — the ceiling must not block the very tool the steer just prescribed (P2-6).
-      if (fixationAdvisorExemption && (tool === "advisor" || tool === "convene_council")) {
+      // Never honor a pre-cap exemption once a per-turn cap has already stopped the turn.
+      if (!actionLimitStop && fixationAdvisorExemption && (tool === "advisor" || tool === "convene_council")) {
         fixationAdvisorExemption = false;
         return undefined;
       }
-      if (tool === "bash") recordFinalizationRefusal(ctx, "ceiling", command, actionLimitStopReason(ctx));
+      fixationAdvisorExemption = false;
+      const limitReason = actionLimitStopReason(ctx);
+      if (tool === "bash") recordFinalizationRefusal(ctx, "ceiling", command, limitReason);
       actionLimitStop ??= { continuePattern: CONTINUEISH };
       actionLimitStop.limit ??= TURN_CALL_CEILING;
+      if (!actionLimitReason) actionLimitReason = limitReason;
       const blocked = firmBlock(
         ctx,
         ACTION_LIMIT_NOTE,
         `${STOP_AND_REPORT}\n\n(Action ${actionCalls} this turn — over the limit. Write your answer as plain text now; further non-navigation calls will also be blocked.)`,
-        actionLimitStopReason(ctx),
-        actionLimitStopReason(ctx),
+        limitReason,
+        limitReason,
         { authoritativeLimitStop: true },
       );
       return { ...blocked, vinciActionLimitStop: actionLimitStop };
@@ -1645,7 +1742,7 @@ export default function (pi: ExtensionAPI) {
     // exempt; after two grace calls this gate still bounds bespoke/non-navigation investigation and
     // leaves the action budget for edit, test, diagnosis, correction, and final proof.
     const preMutationVerification = verificationCall;
-    const requiredOwnershipInspection = isPendingVinciSourceOwnershipInspection(tool, event.input);
+    const requiredOwnershipInspection = isPendingVinciSourceOwnershipInspection(tool, event.input, ctx.cwd);
     if (
       implementationPending &&
       !mutationSucceeded &&
@@ -1726,6 +1823,10 @@ export default function (pi: ExtensionAPI) {
     // forever — 12 identical block/retry rounds observed live. And meta tools must NOT skip this:
     // an identical `todo` update repeated verbatim is a loop too (observed live: three identical
     // todo calls after a length-cut "continue", uncaught while meta tools bypassed everything).
+    if (readOnlyNavigation && readOnlyNavigationCalls >= READ_ONLY_NAVIGATION_CEILING) {
+      readOnlyNavigationCalls += 1;
+      return blockNavigationLimit(ctx);
+    }
     const key = callKey(tool, event.input);
     const n = (seen.get(key) ?? 0) + 1;
     seen.set(key, n);

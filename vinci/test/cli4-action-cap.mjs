@@ -492,17 +492,17 @@ try {
         // Exercise the real read-only shell hook with escalation disabled and no shell execution.
         runner.createContext = () => Object.defineProperty(createContext(), "model", { value: undefined });
         const blocks = [];
-        for (let i = 1; i <= 7; i++) {
+        for (let i = 1; i <= 5; i++) {
           const result = await runner.emitToolCall({
             type: "tool_call", toolName: "bash", toolCallId: `status-${i}`, input: { command: "git status" },
           });
           blocks.push(result?.reason);
         }
+        const actionCapReason =
+          "Vinci reached the limit of 25 actions allowed in one turn before finishing. Type continue to start a fresh turn on the same task.";
         assert.deepEqual(blocks, [undefined, undefined,
-          "Vinci paused a repeated action to try another approach.",
-          "Vinci paused a repeated action and reconsidered it.",
-          ...Array(3).fill("Vinci stopped a repeated action before it could run again."),
-        ], "three firm fixation blocks follow the first action-cap block");
+          ...Array(3).fill(actionCapReason),
+        ], "three post-cap repeat blocks follow the first action-cap block with the authoritative cap reason");
         const signal = session.agent.signal;
         fire();
         assert.equal(signal.aborted, true, "the repeat block's timer aborts the original run");

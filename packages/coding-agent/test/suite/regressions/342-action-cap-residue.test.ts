@@ -13,6 +13,7 @@ import {
 import { clearVinciHardStop } from "../../../../../vinci/extensions/lib/hard-stop.ts";
 import {
 	addVinciSourceOwnershipCandidates,
+	isPendingVinciSourceOwnershipInspection,
 	pendingVinciSourceOwnershipPaths,
 	resetVinciSourceOwnership,
 } from "../../../../../vinci/extensions/lib/source-ownership-state.ts";
@@ -376,19 +377,53 @@ describe("Issue #342: action-cap residue regressions", () => {
 		);
 
 		// 1st, 2nd, and 3rd repeat interventions after the cap:
+		// All three must return the authoritative action-cap stop reason (never "try another approach" / "reconsidered").
 		const repeat1 = await capFirst.call("bash", statusCmd);
 		const repeat2 = await capFirst.call("bash", statusCmd);
 		const repeat3 = await capFirst.call("bash", statusCmd);
-		expect(repeat1?.block).toBe(true);
-		expect(repeat2?.block).toBe(true);
-		expect(repeat3?.block).toBe(true);
+		for (const repeatBlock of [repeat1, repeat2, repeat3]) {
+			expect(repeatBlock?.block).toBe(true);
+			expect(repeatBlock?.reason).toMatch(/reached the limit of 25 actions/i);
+			expect(repeatBlock?.reason).not.toMatch(/try another approach|reconsidered|stopped a repeated action/i);
+		}
 		expect(capFirst.controls.length).toBe(controlsAtCap);
 		expect(capFirst.notifications.length).toBe(notificationsAtCap);
 		expect(getApiKeyAndHeaders).not.toHaveBeenCalled();
 		// Post-cap repeat must not arm the advisor ceiling exemption either.
 		const postCapAdvisor = await capFirst.call("advisor", { question: "what next?" });
+		const postCapCouncil = await capFirst.call("convene_council", { question: "what next?" });
 		expect(postCapAdvisor?.block).toBe(true);
+		expect(postCapAdvisor?.reason).toMatch(/reached the limit of 25 actions/i);
+		expect(postCapCouncil?.block).toBe(true);
+		expect(postCapCouncil?.reason).toMatch(/reached the limit of 25 actions/i);
 		expect(getVinciAutomationStop().reason).toBe(stopAtCap.reason);
+
+		// Ordering C: repeat BEFORE the cap arms the advisor exemption, then the action cap fires on a non-advisor call.
+		// Once the cap has fired, the pre-cap armed exemption must be cleared so neither advisor nor convene_council runs.
+		clearVinciAutomationStop();
+		const armedBeforeCap = createLoopbreakFixture(repo);
+		await armedBeforeCap.start("Check repo state and update file");
+		expect(await armedBeforeCap.call("bash", statusCmd)).toBeUndefined();
+		await armedBeforeCap.result("bash", statusCmd, "fatal: not a git repository", true);
+		const preCapRepeat = await armedBeforeCap.call("bash", statusCmd); // arms fixationAdvisorExemption before cap
+		expect(preCapRepeat?.block).toBe(true);
+		for (let i = 1; i <= TURN_CALL_CEILING; i++) {
+			expect(
+				await armedBeforeCap.call("edit", {
+					path: `armed-before-cap-${i}.ts`,
+					edits: [{ oldText: "a", newText: "b" }],
+				}),
+			).toBeUndefined();
+		}
+		const armedCapHit = await armedBeforeCap.call("bash", { command: "node -e 'process.exit(0)'" });
+		expect(armedCapHit?.block).toBe(true);
+		expect(armedCapHit?.reason).toMatch(/reached the limit of 25 actions/i);
+		const blockedAdvisorAfterCap = await armedBeforeCap.call("advisor", { question: "still allowed?" });
+		expect(blockedAdvisorAfterCap?.block).toBe(true);
+		expect(blockedAdvisorAfterCap?.reason).toMatch(/reached the limit of 25 actions/i);
+		const blockedCouncilAfterCap = await armedBeforeCap.call("convene_council", { question: "still allowed?" });
+		expect(blockedCouncilAfterCap?.block).toBe(true);
+		expect(blockedCouncilAfterCap?.reason).toMatch(/reached the limit of 25 actions/i);
 
 		// Ordering B: repeat firm stop fires FIRST (interventions 1, 2, 3), then action cap fires.
 		// The cap refusal must override the latched repeat reason with the authoritative action-cap reason.
@@ -1035,13 +1070,9 @@ describe("Issue #342: action-cap residue regressions", () => {
 		for (let i = 1; i <= READ_ONLY_NAVIGATION_CEILING; i++) {
 			expect(await f.call("bash", { command: `git diff HEAD~${i} -- pkg/src/app.mjs` })).toBeUndefined();
 		}
-		const lookupCapBlock = await f.call("bash", {
+		const overBudgetCmd = {
 			command: `git diff HEAD~${READ_ONLY_NAVIGATION_CEILING + 1} -- pkg/src/app.mjs`,
-		});
-		expect(lookupCapBlock?.block).toBe(true);
-		expect(lookupCapBlock?.reason).toMatch(/reached the limit of \d+ read-only lookups/i);
-		expect(lookupCapBlock?.reason).not.toMatch(/stopped a repeated action/i);
-
+		};
 		const bashToolDef: ToolDefinition = {
 			name: "bash",
 			label: "bash",
@@ -1053,61 +1084,162 @@ describe("Issue #342: action-cap residue regressions", () => {
 			renderResult: (result, options, thm, ctx) =>
 				bashResultRenderer!(result, options, thm, ctx as { isError: boolean; expanded: boolean }) as never,
 		};
-		const lookupComp = new ToolExecutionComponent(
-			"bash",
-			"call-lookup-cap",
-			{ command: `git diff HEAD~${READ_ONLY_NAVIGATION_CEILING + 1} -- pkg/src/app.mjs` },
-			{},
-			bashToolDef,
-			createFakeTui(),
-			repo,
-		);
-		lookupComp.setExpanded(false);
-		lookupComp.updateResult(
-			{
-				content: [{ type: "text", text: lookupCapBlock!.reason! }],
-				details: { vinciBlocked: true },
-				isError: true,
-			},
-			false,
-		);
-		const collapsedLookup = stripAnsi(lookupComp.render(120).join("\n"));
-		expect(collapsedLookup).toMatch(/lookup limit/i);
-		expect(collapsedLookup).not.toMatch(/repeat detector/i);
+		// 1st, 2nd, AND 3rd over-budget bash lookup attempts must ALL return and render `lookup limit`, never `repeat detector`.
+		for (let attempt = 1; attempt <= 3; attempt++) {
+			const lookupCapBlock = await f.call("bash", overBudgetCmd);
+			expect(lookupCapBlock?.block, `attempt ${attempt} should block`).toBe(true);
+			expect(lookupCapBlock?.reason, `attempt ${attempt} should report lookup limit`).toMatch(
+				/reached the limit of \d+ read-only lookups/i,
+			);
+			expect(lookupCapBlock?.reason, `attempt ${attempt} must not report repeat refusal`).not.toMatch(
+				/paused a repeated action|stopped a repeated action|try another approach|reconsidered/i,
+			);
 
-		lookupComp.setExpanded(true);
-		const expandedLookup = stripAnsi(lookupComp.render(120).join("\n"));
-		expect(expandedLookup).toContain("Vinci paused this action before it ran. (lookup limit)");
-		expect(expandedLookup).not.toMatch(/repeat detector/i);
+			const lookupComp = new ToolExecutionComponent(
+				"bash",
+				`call-lookup-cap-${attempt}`,
+				overBudgetCmd,
+				{},
+				bashToolDef,
+				createFakeTui(),
+				repo,
+			);
+			lookupComp.setExpanded(false);
+			lookupComp.updateResult(
+				{
+					content: [{ type: "text", text: lookupCapBlock!.reason! }],
+					details: { vinciBlocked: true },
+					isError: true,
+				},
+				false,
+			);
+			const collapsedLookup = stripAnsi(lookupComp.render(120).join("\n"));
+			expect(collapsedLookup, `collapsed attempt ${attempt}`).toMatch(/lookup limit/i);
+			expect(collapsedLookup, `collapsed attempt ${attempt}`).not.toMatch(/repeat detector/i);
 
-		// Contrast: structured `read` lookup cap also renders lookup limit, not repeat detector.
+			lookupComp.setExpanded(true);
+			const expandedLookup = stripAnsi(lookupComp.render(120).join("\n"));
+			expect(expandedLookup, `expanded attempt ${attempt}`).toContain(
+				"Vinci paused this action before it ran. (lookup limit)",
+			);
+			expect(expandedLookup, `expanded attempt ${attempt}`).not.toMatch(/repeat detector/i);
+		}
+
+		// Contrast: structured `read` lookup cap also renders lookup limit across 1st, 2nd, and 3rd attempts, never repeat detector.
 		const fRead = createLoopbreakFixture(repo);
 		await fRead.start("Inspect many files");
 		for (let i = 1; i <= READ_ONLY_NAVIGATION_CEILING; i++) {
 			expect(await fRead.call("read", { path: `file-${i}.ts` })).toBeUndefined();
 		}
-		const readLookupCap = await fRead.call("read", { path: `file-${READ_ONLY_NAVIGATION_CEILING + 1}.ts` });
-		expect(readLookupCap?.block).toBe(true);
-		expect(readLookupCap?.reason).toMatch(/reached the limit of \d+ read-only lookups/i);
-		const readComp = new ToolExecutionComponent(
-			"read",
-			"call-read-lookup-cap",
-			{ path: `file-${READ_ONLY_NAVIGATION_CEILING + 1}.ts` },
-			{},
-			undefined,
-			createFakeTui(),
-			repo,
-		);
-		readComp.updateResult(
-			{
-				content: [{ type: "text", text: readLookupCap!.reason! }],
-				details: { vinciBlocked: true },
-				isError: true,
-			},
-			false,
-		);
-		const renderedReadLookup = stripAnsi(readComp.render(120).join("\n"));
-		expect(renderedReadLookup).toContain("Vinci paused this action before it ran. (lookup limit)");
-		expect(renderedReadLookup).not.toMatch(/repeat detector/i);
+		for (let attempt = 1; attempt <= 3; attempt++) {
+			const readLookupCap = await fRead.call("read", { path: `file-${READ_ONLY_NAVIGATION_CEILING + 1}.ts` });
+			expect(readLookupCap?.block, `read attempt ${attempt} should block`).toBe(true);
+			expect(readLookupCap?.reason, `read attempt ${attempt} should report lookup limit`).toMatch(
+				/reached the limit of \d+ read-only lookups/i,
+			);
+			expect(readLookupCap?.reason, `read attempt ${attempt} must not report identical lookup repeat`).not.toMatch(
+				/paused this identical lookup/i,
+			);
+			const readComp = new ToolExecutionComponent(
+				"read",
+				`call-read-lookup-cap-${attempt}`,
+				{ path: `file-${READ_ONLY_NAVIGATION_CEILING + 1}.ts` },
+				{},
+				undefined,
+				createFakeTui(),
+				repo,
+			);
+			readComp.updateResult(
+				{
+					content: [{ type: "text", text: readLookupCap!.reason! }],
+					details: { vinciBlocked: true },
+					isError: true,
+				},
+				false,
+			);
+			const renderedReadLookup = stripAnsi(readComp.render(120).join("\n"));
+			expect(renderedReadLookup, `read render attempt ${attempt}`).toContain(
+				"Vinci paused this action before it ran. (lookup limit)",
+			);
+			expect(renderedReadLookup, `read render attempt ${attempt}`).not.toMatch(/repeat detector/i);
+		}
+	});
+
+	it("(2h) cd && sed / cd && cat on pkg/src/app.mjs clears ONLY pkg/src/app.mjs and leaves src/app.mjs pending", async () => {
+		vi.stubEnv("VINCI_CODE", "1");
+		const repo = createDisposableGitRepo();
+		tempDirs.push(repo);
+		mkdirSync(join(repo, "src"), { recursive: true });
+		writeFileSync(join(repo, "src", "app.mjs"), "export function rootAdd(a, b) {\n  return a - b;\n}\n", "utf8");
+		execFileSync("git", ["add", "src/app.mjs"], { cwd: repo, stdio: "ignore" });
+		execFileSync("git", ["commit", "-m", "add root src/app.mjs"], { cwd: repo, stdio: "ignore" });
+
+		const f = createLoopbreakFixture(repo, {
+			beforeExtensions: [scope as unknown as (pi: never) => void],
+			extraCtx: { hasUI: false },
+		});
+		await f.start("Fix add in src/app.mjs");
+
+		addVinciSourceOwnershipCandidates(["pkg/src/app.mjs", "src/app.mjs"]);
+		expect(pendingVinciSourceOwnershipPaths()).toEqual(["pkg/src/app.mjs", "src/app.mjs"]);
+
+		// Reading pkg/src/app.mjs via cd pkg && sed must clear ONLY pkg/src/app.mjs, NOT src/app.mjs.
+		const pkgSed = { command: "cd pkg && sed -n '1,10p' src/app.mjs" };
+		expect(await f.call("bash", pkgSed)).toBeUndefined();
+		await f.result("bash", pkgSed, "export function add(a, b) {\n  return a - b;\n}", false);
+		expect(pendingVinciSourceOwnershipPaths()).toEqual(["src/app.mjs"]);
+
+		// Re-checking pkg/src/app.mjs does not match pending src/app.mjs.
+		expect(isPendingVinciSourceOwnershipInspection("bash", pkgSed, repo)).toBe(false);
+
+		// cd pkg && cat src/app.mjs also must NOT clear src/app.mjs.
+		const pkgCat = { command: "cd pkg && cat src/app.mjs" };
+		expect(await f.call("bash", pkgCat)).toBeUndefined();
+		await f.result("bash", pkgCat, "export function add(a, b) {\n  return a - b;\n}", false);
+		expect(pendingVinciSourceOwnershipPaths()).toEqual(["src/app.mjs"]);
+
+		// Editing src/app.mjs remains blocked while src/app.mjs is still pending.
+		const editRoot = { path: "src/app.mjs", edits: [{ oldText: "return a - b;", newText: "return a + b;" }] };
+		const blockedEdit = await f.call("edit", editRoot);
+		expect(blockedEdit?.block).toBe(true);
+		expect(blockedEdit?.reason).toContain("src/app.mjs");
+
+		// Reading src/app.mjs itself (even via absolute path) clears the remaining candidate and unblocks the edit.
+		const absRead = { path: join(repo, "src", "app.mjs") };
+		expect(isPendingVinciSourceOwnershipInspection("read", absRead, repo)).toBe(true);
+		await f.result("read", absRead, "export function rootAdd(a, b) {\n  return a - b;\n}", false);
+		expect(pendingVinciSourceOwnershipPaths()).toEqual([]);
+		expect(await f.call("edit", editRoot)).toBeUndefined();
+	});
+
+	it("(1f) failed-read guard preserves whitespace inside quoted shell arguments so distinct files do not collide", async () => {
+		vi.stubEnv("VINCI_CODE", "1");
+		const repo = createDisposableGitRepo();
+		tempDirs.push(repo);
+		writeFileSync(join(repo, "a  b.ts"), "export const doubleSpace = 2;\n", "utf8");
+		writeFileSync(join(repo, "a b.ts"), "export const singleSpace = 1;\n", "utf8");
+		execFileSync("git", ["add", "a  b.ts", "a b.ts"], { cwd: repo, stdio: "ignore" });
+		execFileSync("git", ["commit", "-m", "add spaced filenames"], { cwd: repo, stdio: "ignore" });
+
+		const f = createLoopbreakFixture(repo);
+		await f.start("Inspect spaced files");
+
+		// Single-quoted: failed read of 'a  b.ts' blocks exact retry (and unquoted-space dodge),
+		// but MUST NOT block first read of 'a b.ts'.
+		const failSingle = { command: "cat 'a  b.ts'" };
+		expect(await f.call("bash", failSingle)).toBeUndefined();
+		await f.result("bash", failSingle, "cat: a  b.ts: Permission denied", true);
+
+		expect((await f.call("bash", failSingle))?.block).toBe(true);
+		expect((await f.call("bash", { command: "cat   'a  b.ts'" }))?.block).toBe(true);
+		expect(await f.call("bash", { command: "cat 'a b.ts'" })).toBeUndefined();
+
+		// Double-quoted: failed read of "a  b.ts" MUST NOT block first read of "a b.ts".
+		const failDouble = { command: 'cat "a  b.ts"' };
+		expect(await f.call("bash", failDouble)).toBeUndefined();
+		await f.result("bash", failDouble, "cat: a  b.ts: Permission denied", true);
+
+		expect((await f.call("bash", failDouble))?.block).toBe(true);
+		expect(await f.call("bash", { command: 'cat "a b.ts"' })).toBeUndefined();
 	});
 });

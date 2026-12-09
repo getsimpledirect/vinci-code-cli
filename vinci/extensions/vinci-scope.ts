@@ -845,9 +845,9 @@ export default function (pi: ExtensionAPI) {
     const input = event.input as { path?: unknown; file_path?: unknown; command?: unknown };
     if (!event.isError && event.toolName === "read") {
       const path = normalizedProjectPath(String(input.path ?? input.file_path ?? ""), ctx.cwd);
-      if (path && !INSTALLED_DEPENDENCY.test(path)) recordVinciSourceInspection(path);
+      if (path && !INSTALLED_DEPENDENCY.test(path)) recordVinciSourceInspection(path, ctx.cwd);
     } else if (!event.isError && event.toolName === "bash") {
-      recordVinciSourceShellInspection(String(input.command ?? ""));
+      recordVinciSourceShellInspection(String(input.command ?? ""), ctx.cwd);
     }
 
     if (dependencyGuidanceSent || event.isError) return undefined;
@@ -864,7 +864,7 @@ export default function (pi: ExtensionAPI) {
       ? await trackedDependencyReferences(pi, ctx, dependency)
       : { sourcePaths: [], text: "" };
     dependencyName = dependency;
-    addVinciSourceOwnershipCandidates(references.sourcePaths);
+    addVinciSourceOwnershipCandidates(references.sourcePaths, ctx.cwd);
     return {
       content: [
         ...event.content,
