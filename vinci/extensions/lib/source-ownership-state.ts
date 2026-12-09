@@ -109,7 +109,12 @@ function safeAndChainSegments(command: string): string[] | undefined {
     ) {
       return undefined;
     }
-    if (character === "#" && isShellCommentStart(command, index)) return undefined;
+    if (character === "#" && isShellCommentStart(command, index)) {
+      const segment = command.slice(start, index).trim();
+      if (!segment) return undefined;
+      segments.push(segment);
+      return segments;
+    }
     if (character === "|" || (character === "&" && command[index + 1] !== "&")) return undefined;
     if (character === ";") return undefined;
     if (character === "&" && command[index + 1] === "&") {
@@ -251,45 +256,74 @@ function resolveShellOperand(dirPrefix: string | null, operand: string, cwd?: st
   return normalizeOwnershipPath(joinDirPrefix(dirPrefix, cleaned), cwd);
 }
 
-function splitFallbackShellSegments(command: string): Array<{ prevOp: string | null; segment: string }> {
-  const result: Array<{ prevOp: string | null; segment: string }> = [];
+interface FallbackShellItem {
+  prevOp: "&&" | "||" | null;
+  segment: string;
+}
+
+function splitFallbackShellStatements(command: string): FallbackShellItem[][] {
+  const statements: FallbackShellItem[][] = [];
+  let currentStatement: FallbackShellItem[] = [];
   let quote: "'" | '"' | null = null;
   let parenDepth = 0;
   let braceDepth = 0;
-  let start = 0;
-  let commentStart: number | null = null;
-  let prevOp: string | null = null;
-  const push = (end: number, nextOp: string | null) => {
-    result.push({ prevOp, segment: command.slice(start, commentStart ?? end).trim() });
-    commentStart = null;
-    prevOp = nextOp;
+  let cleaned = "";
+  let prevOp: "&&" | "||" | null = null;
+  let pendingLineContinuationOp: "&&" | "||" | null = null;
+
+  const pushItem = (nextOp: "&&" | "||" | null) => {
+    const segment = cleaned.trim();
+    cleaned = "";
+    if (segment) {
+      currentStatement.push({ prevOp: pendingLineContinuationOp ?? prevOp, segment });
+      pendingLineContinuationOp = null;
+      prevOp = nextOp;
+    } else if (nextOp !== null) {
+      pendingLineContinuationOp = null;
+      prevOp = nextOp;
+    } else if (prevOp !== null) {
+      pendingLineContinuationOp = prevOp;
+      prevOp = null;
+    }
   };
+
+  const endStatement = () => {
+    pushItem(null);
+    if (currentStatement.length > 0) {
+      statements.push(currentStatement);
+      currentStatement = [];
+    }
+    prevOp = null;
+    pendingLineContinuationOp = null;
+  };
+
   for (let index = 0; index < command.length; index++) {
     const ch = command[index];
     if (quote === "'") {
+      cleaned += ch;
       if (ch === "'") quote = null;
       continue;
     }
     if (quote === '"') {
+      cleaned += ch;
       if (ch === "\\") {
-        if (index + 1 < command.length && '$`"\\'.includes(command[index + 1])) index++;
+        if (index + 1 < command.length) cleaned += command[++index];
         continue;
       }
       if (ch === '"') quote = null;
       continue;
     }
     if (ch === "\\") {
-      if (index + 1 < command.length) index++;
+      cleaned += ch;
+      if (index + 1 < command.length) cleaned += command[++index];
       continue;
     }
     if (ch === "'" || ch === '"') {
       quote = ch;
+      cleaned += ch;
       continue;
     }
     if (ch === "#" && isShellCommentStart(command, index)) {
-      if (parenDepth === 0 && braceDepth === 0 && commentStart === null) {
-        commentStart = index;
-      }
       while (index + 1 < command.length && command[index + 1] !== "\n") {
         index++;
       }
@@ -297,104 +331,131 @@ function splitFallbackShellSegments(command: string): Array<{ prevOp: string | n
     }
     if (ch === "(") {
       parenDepth++;
+      cleaned += ch;
       continue;
     }
     if (ch === ")") {
       if (parenDepth > 0) parenDepth--;
+      cleaned += ch;
       continue;
     }
     if (ch === "{") {
       braceDepth++;
+      cleaned += ch;
       continue;
     }
     if (ch === "}") {
       if (braceDepth > 0) braceDepth--;
+      cleaned += ch;
       continue;
     }
-    if (parenDepth > 0 || braceDepth > 0) continue;
-    if (ch === ";" || ch === "\n") {
-      push(index, ch);
-      start = index + 1;
+    if (parenDepth > 0 || braceDepth > 0) {
+      cleaned += ch;
+      continue;
+    }
+    if (ch === ";") {
+      endStatement();
+      continue;
+    }
+    if (ch === "\n") {
+      if (cleaned.trim() === "" && (prevOp !== null || pendingLineContinuationOp !== null)) {
+        pendingLineContinuationOp = pendingLineContinuationOp ?? prevOp;
+        prevOp = null;
+      } else {
+        endStatement();
+      }
       continue;
     }
     if (ch === "&" && command[index + 1] === "&") {
-      push(index, "&&");
+      pushItem("&&");
       index++;
-      start = index + 1;
+      prevOp = "&&";
       continue;
     }
     if (ch === "|" && command[index + 1] === "|") {
-      push(index, "||");
+      pushItem("||");
       index++;
-      start = index + 1;
+      prevOp = "||";
+      continue;
+    }
+    cleaned += ch;
+  }
+  endStatement();
+  return statements;
+}
+
+function addShellSegmentReadPaths(
+  words: readonly string[],
+  dirPrefix: string | null,
+  cwd: string | undefined,
+  addPath: (resolved: string) => void,
+): void {
+  const executable = words[0];
+  if (executable === "cat") {
+    for (const operand of catOperands(words)) {
+      const resolved = resolveShellOperand(dirPrefix, operand, cwd);
+      if (resolved) addPath(resolved);
+    }
+  } else if (executable === "sed") {
+    const operands = readOnlySedOperands(words);
+    if (!operands) return;
+    for (const operand of operands) {
+      if (!operand || operand === "-") continue;
+      const resolved = resolveShellOperand(dirPrefix, operand, cwd);
+      if (resolved) addPath(resolved);
     }
   }
-  push(command.length, null);
-  return result;
 }
 
 function completeShellInspectionPaths(command: string, cwd?: string): string[] {
   const paths: string[] = [];
   let dirPrefix: string | null = "";
-  let inOrBranch = false;
-  let conditionalCd = false;
-  let pendingRhs: "&&" | "||" | null = null;
-  for (const { prevOp, segment } of splitFallbackShellSegments(command)) {
-    if (prevOp === "||") {
-      inOrBranch = true;
-      pendingRhs = "||";
-    } else if (prevOp === "&&") {
-      pendingRhs = "&&";
-    } else if (prevOp === ";" || prevOp === "\n") {
-      if (!(prevOp === "\n" && pendingRhs !== null)) {
-        if (prevOp === ";" && pendingRhs !== null) {
+  const statements = splitFallbackShellStatements(command);
+  for (let stmtIndex = 0; stmtIndex < statements.length; stmtIndex++) {
+    const statement = statements[stmtIndex];
+    const isLastStatement = stmtIndex === statements.length - 1;
+    let inOrBranch = false;
+    let conditionalCd = false;
+
+    for (let itemIndex = 0; itemIndex < statement.length; itemIndex++) {
+      const { prevOp, segment } = statement[itemIndex];
+      if (prevOp === "||") inOrBranch = true;
+      const isOrConditional = inOrBranch || prevOp === "||";
+      const isAndConditional = prevOp === "&&";
+      const isConditionalStatement = isOrConditional || isAndConditional;
+      const hasLaterOrInStatement = statement.slice(itemIndex + 1).some((later) => later.prevOp === "||");
+      const isGuaranteedIfOuterExitsZero = !isOrConditional && (!isAndConditional || (isLastStatement && !hasLaterOrInStatement));
+
+      if (/[|<>`$(){}]/.test(segment)) {
+        if (/\bcd(?:\s|$)/.test(segment)) {
           dirPrefix = null;
-          conditionalCd = false;
-        } else if (conditionalCd) {
-          dirPrefix = null;
-          conditionalCd = false;
+          conditionalCd = isConditionalStatement;
         }
-        inOrBranch = false;
-        pendingRhs = null;
+        continue;
       }
+      const words = shellWords(segment);
+      if (!words || words.length === 0) {
+        if (/\bcd(?:\s|$)/.test(segment)) {
+          dirPrefix = null;
+          conditionalCd = isConditionalStatement;
+        }
+        continue;
+      }
+      if (words[0] === "cd") {
+        if (isOrConditional) {
+          dirPrefix = null;
+          conditionalCd = true;
+        } else {
+          dirPrefix = nextDirPrefixAfterCd(dirPrefix, words);
+          conditionalCd = isConditionalStatement;
+        }
+        continue;
+      }
+      if (!isGuaranteedIfOuterExitsZero) continue;
+      addShellSegmentReadPaths(words, dirPrefix, cwd, (resolved) => paths.push(resolved));
     }
-    if (!segment) continue;
-    const effectivePrevOp = pendingRhs ?? prevOp;
-    pendingRhs = null;
-    const isOrConditional = inOrBranch || effectivePrevOp === "||";
-    const isConditionalStatement = isOrConditional || effectivePrevOp === "&&";
-    if (/[|<>`$(){}]/.test(segment)) {
-      if (/\bcd(?:\s|$)/.test(segment)) {
-        dirPrefix = null;
-        conditionalCd = isConditionalStatement;
-      }
-      continue;
-    }
-    const words = shellWords(segment);
-    if (!words || words.length === 0) {
-      if (/\bcd(?:\s|$)/.test(segment)) {
-        dirPrefix = null;
-        conditionalCd = isConditionalStatement;
-      }
-      continue;
-    }
-    if (words[0] === "cd") {
-      if (isOrConditional) {
-        // An `|| cd ...` branch may be skipped when the preceding command succeeds.
-        dirPrefix = null;
-        conditionalCd = true;
-      } else {
-        dirPrefix = nextDirPrefixAfterCd(dirPrefix, words);
-        conditionalCd = isConditionalStatement;
-      }
-      continue;
-    }
-    if (isOrConditional) continue;
-    if (words[0] === "cat") {
-      for (const operand of catOperands(words)) {
-        const resolved = resolveShellOperand(dirPrefix, operand, cwd);
-        if (resolved) paths.push(resolved);
-      }
+    if (inOrBranch || conditionalCd) {
+      dirPrefix = null;
     }
   }
   return paths;
@@ -408,27 +469,11 @@ function shellReadInspectionPaths(command: string, cwd?: string): string[] {
   for (const segment of segments) {
     const words = shellWords(segment);
     if (!words || words.length === 0) continue;
-    const executable = words[0];
-    if (executable === "cd") {
+    if (words[0] === "cd") {
       dirPrefix = nextDirPrefixAfterCd(dirPrefix, words);
       continue;
     }
-    if (executable === "sed") {
-      const operands = readOnlySedOperands(words);
-      if (!operands) continue;
-      for (const operand of operands) {
-        if (!operand || operand === "-") continue;
-        const resolved = resolveShellOperand(dirPrefix, operand, cwd);
-        if (resolved) paths.add(resolved);
-      }
-      continue;
-    }
-    if (executable === "cat") {
-      for (const operand of catOperands(words)) {
-        const resolved = resolveShellOperand(dirPrefix, operand, cwd);
-        if (resolved) paths.add(resolved);
-      }
-    }
+    addShellSegmentReadPaths(words, dirPrefix, cwd, (resolved) => paths.add(resolved));
   }
   return Array.from(paths);
 }

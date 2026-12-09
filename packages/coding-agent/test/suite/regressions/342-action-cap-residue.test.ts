@@ -1319,5 +1319,69 @@ describe("Issue #342: action-cap residue regressions", () => {
 		expect(await f.call("bash", commentedOrCd)).toBeUndefined();
 		await f.result("bash", commentedOrCd, "export function rootAdd(a, b) {\n  return a - b;\n}", false);
 		expect(pendingVinciSourceOwnershipPaths()).toEqual(["pkg/src/app.mjs", "src/app.mjs"]);
+
+		// Trailing ; / \n / || discarding && short-circuit must never credit skipped && RHS reads.
+		const skippedAndNewline = { command: "false && # note\ncat src/app.mjs\ntrue" };
+		expect(await f.call("bash", skippedAndNewline)).toBeUndefined();
+		await f.result("bash", skippedAndNewline, "", false);
+		expect(pendingVinciSourceOwnershipPaths()).toEqual(["pkg/src/app.mjs", "src/app.mjs"]);
+
+		const skippedAndOr = { command: "false && cat src/app.mjs || true" };
+		expect(await f.call("bash", skippedAndOr)).toBeUndefined();
+		await f.result("bash", skippedAndOr, "", false);
+		expect(pendingVinciSourceOwnershipPaths()).toEqual(["pkg/src/app.mjs", "src/app.mjs"]);
+
+		// Nested comments inside subshells, brace groups, or function bodies must not poison dir tracking.
+		const nestedCommentSubshell = { command: "(true # cd pkg\n) && cat src/app.mjs" };
+		expect(await f.call("bash", nestedCommentSubshell)).toBeUndefined();
+		await f.result("bash", nestedCommentSubshell, "export function rootAdd(a, b) {\n  return a - b;\n}", false);
+		expect(pendingVinciSourceOwnershipPaths()).toEqual(["pkg/src/app.mjs"]);
+
+		// Trailing # comment must not strip read-only sed inspection credit after cd.
+		const commentedSed = { command: "cd pkg && sed -n '1,10p' src/app.mjs # inspect" };
+		expect(await f.call("bash", commentedSed)).toBeUndefined();
+		await f.result("bash", commentedSed, "export function add(a, b) {\n  return a - b;\n}", false);
+		expect(pendingVinciSourceOwnershipPaths()).toEqual([]);
+	});
+
+	it("(2k) fallback brace-group comments do not poison dir tracking on trailing cd && sed", async () => {
+		vi.stubEnv("VINCI_CODE", "1");
+		const repo = createDisposableGitRepo();
+		tempDirs.push(repo);
+		const f = createLoopbreakFixture(repo, {
+			beforeExtensions: [scope as unknown as (pi: never) => void],
+			extraCtx: { hasUI: false },
+		});
+		await f.start("Check brace-group comment fallback ownership");
+		addVinciSourceOwnershipCandidates(["pkg/src/app.mjs"]);
+		const braceCommentedSed = { command: "{ true # cd nope\n} && cd pkg && sed -n '1,10p' src/app.mjs # inspect" };
+		expect(await f.call("bash", braceCommentedSed)).toBeUndefined();
+		await f.result("bash", braceCommentedSed, "export function add(a, b) {\n  return a - b;\n}", false);
+		expect(pendingVinciSourceOwnershipPaths()).toEqual([]);
+	});
+
+	it("(2j) loopbreak repeat detection keeps comment-ending newlines distinct from inline comment text", async () => {
+		vi.stubEnv("VINCI_CODE", "1");
+		const repo = createDisposableGitRepo();
+		tempDirs.push(repo);
+		const f = createLoopbreakFixture(repo);
+		await f.start("Check comment newline normalization in loopbreak");
+
+		const inlineComment = { command: "echo ready # note echo ready" };
+		expect(await f.call("bash", inlineComment)).toBeUndefined();
+		await f.result("bash", inlineComment, "ready", false);
+		expect(await f.call("bash", inlineComment)).toBeUndefined();
+		await f.result("bash", inlineComment, "ready", false);
+
+		// A comment terminated by \n executes the second command and must NOT collide with inline comment text.
+		const newlineCommand = { command: "echo ready # note\necho ready" };
+		expect(await f.call("bash", newlineCommand)).toBeUndefined();
+		await f.result("bash", newlineCommand, "ready\nready", false);
+
+		// Identical command with indentation after the newline matches and trips on the 3rd repeat.
+		const indentedNewlineCommand = { command: "echo ready # note\n  echo ready" };
+		expect(await f.call("bash", indentedNewlineCommand)).toBeUndefined();
+		await f.result("bash", indentedNewlineCommand, "ready\nready", false);
+		expect((await f.call("bash", newlineCommand))?.block).toBe(true);
 	});
 });

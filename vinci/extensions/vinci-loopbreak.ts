@@ -481,13 +481,13 @@ function normalizeShellWhitespace(command: string): string {
       continue;
     }
     if (ch === "\\" && index + 1 < command.length) {
-      if (pendingSpace && out.length > 0) out += " ";
+      if (pendingSpace && out.length > 0 && !out.endsWith("\n")) out += " ";
       pendingSpace = false;
       out += ch + command[++index];
       continue;
     }
     if (ch === "$" && command[index + 1] === "'") {
-      if (pendingSpace && out.length > 0) out += " ";
+      if (pendingSpace && out.length > 0 && !out.endsWith("\n")) out += " ";
       pendingSpace = false;
       quote = "ansi";
       out += "$'";
@@ -495,17 +495,28 @@ function normalizeShellWhitespace(command: string): string {
       continue;
     }
     if (ch === "'" || ch === '"') {
-      if (pendingSpace && out.length > 0) out += " ";
+      if (pendingSpace && out.length > 0 && !out.endsWith("\n")) out += " ";
       pendingSpace = false;
       quote = ch;
       out += ch;
+      continue;
+    }
+    if (ch === "#" && (index === 0 || /[\s;|&(){}]/.test(command[index - 1]))) {
+      if (pendingSpace && out.length > 0 && !out.endsWith("\n")) out += " ";
+      pendingSpace = false;
+      while (index < command.length && command[index] !== "\n") {
+        out += command[index++];
+      }
+      if (index < command.length && command[index] === "\n") {
+        out += "\n";
+      }
       continue;
     }
     if (/\s/.test(ch)) {
       pendingSpace = true;
       continue;
     }
-    if (pendingSpace && out.length > 0) out += " ";
+    if (pendingSpace && out.length > 0 && !out.endsWith("\n")) out += " ";
     pendingSpace = false;
     out += ch;
   }
