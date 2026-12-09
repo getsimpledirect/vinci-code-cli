@@ -1830,10 +1830,8 @@ export default function (pi: ExtensionAPI) {
     const key = callKey(tool, event.input);
     const n = (seen.get(key) ?? 0) + 1;
     seen.set(key, n);
-    if (readOnlyNavigation && n >= IDENTICAL_LIMIT) {
-      if (!actionLimitStop) {
-        sendVinciControl(pi, "vinci-read-recovery", `${READ_RECOVERY_STEER}\n\n(Exact lookup repeat #${n}.)`);
-      }
+    if (readOnlyNavigation && n >= IDENTICAL_LIMIT && !actionLimitStop) {
+      sendVinciControl(pi, "vinci-read-recovery", `${READ_RECOVERY_STEER}\n\n(Exact lookup repeat #${n}.)`);
       return {
         block: true,
         reason: "Vinci paused this identical lookup. Read the whole file, use another path/offset, or search a different pattern.",

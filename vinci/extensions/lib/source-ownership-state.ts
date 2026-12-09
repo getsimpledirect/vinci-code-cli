@@ -236,25 +236,103 @@ function resolveShellOperand(dirPrefix: string | null, operand: string, cwd?: st
   return normalizeOwnershipPath(joinDirPrefix(dirPrefix, cleaned), cwd);
 }
 
+function splitFallbackShellSegments(command: string): Array<{ prevOp: string | null; segment: string }> {
+  const result: Array<{ prevOp: string | null; segment: string }> = [];
+  let quote: "'" | '"' | null = null;
+  let start = 0;
+  let prevOp: string | null = null;
+  const push = (end: number, nextOp: string | null) => {
+    result.push({ prevOp, segment: command.slice(start, end).trim() });
+    prevOp = nextOp;
+  };
+  for (let index = 0; index < command.length; index++) {
+    const ch = command[index];
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === "\\") {
+        if (index + 1 < command.length && '$`"\\'.includes(command[index + 1])) index++;
+        continue;
+      }
+      if (ch === '"') quote = null;
+      continue;
+    }
+    if (ch === "\\") {
+      if (index + 1 < command.length) index++;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (ch === ";" || ch === "\n") {
+      push(index, ch);
+      start = index + 1;
+      continue;
+    }
+    if (ch === "&" && command[index + 1] === "&") {
+      push(index, "&&");
+      index++;
+      start = index + 1;
+      continue;
+    }
+    if (ch === "|" && command[index + 1] === "|") {
+      push(index, "||");
+      index++;
+      start = index + 1;
+    }
+  }
+  push(command.length, null);
+  return result;
+}
+
 function completeShellInspectionPaths(command: string, cwd?: string): string[] {
   const paths: string[] = [];
   let dirPrefix: string | null = "";
-  for (const rawSegment of command.split(/&&|\|\||[;\n]/)) {
-    const segment = rawSegment.trim();
+  let inOrBranch = false;
+  let conditionalCd = false;
+  for (const { prevOp, segment } of splitFallbackShellSegments(command)) {
+    if (prevOp === ";" || prevOp === "\n") {
+      inOrBranch = false;
+      if (conditionalCd) {
+        dirPrefix = null;
+        conditionalCd = false;
+      }
+    } else if (prevOp === "||") {
+      inOrBranch = true;
+    }
     if (!segment) continue;
-    if (/[|<>`$]/.test(segment)) {
-      if (/^\s*cd(?:\s|$)/.test(segment)) dirPrefix = null;
+    const isOrConditional = inOrBranch || prevOp === "||";
+    const isConditionalStatement = isOrConditional || prevOp === "&&";
+    if (/[|<>`$(){}]/.test(segment)) {
+      if (/\bcd(?:\s|$)/.test(segment)) {
+        dirPrefix = null;
+        conditionalCd = isConditionalStatement;
+      }
       continue;
     }
     const words = shellWords(segment);
     if (!words || words.length === 0) {
-      if (/^\s*cd(?:\s|$)/.test(segment)) dirPrefix = null;
+      if (/\bcd(?:\s|$)/.test(segment)) {
+        dirPrefix = null;
+        conditionalCd = isConditionalStatement;
+      }
       continue;
     }
     if (words[0] === "cd") {
-      dirPrefix = nextDirPrefixAfterCd(dirPrefix, words);
+      if (isOrConditional) {
+        // An `|| cd ...` branch may be skipped when the preceding command succeeds.
+        dirPrefix = null;
+        conditionalCd = true;
+      } else {
+        dirPrefix = nextDirPrefixAfterCd(dirPrefix, words);
+        conditionalCd = isConditionalStatement;
+      }
       continue;
     }
+    if (isOrConditional) continue;
     if (words[0] === "cat") {
       for (const operand of catOperands(words)) {
         const resolved = resolveShellOperand(dirPrefix, operand, cwd);

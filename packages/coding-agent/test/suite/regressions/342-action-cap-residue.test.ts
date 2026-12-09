@@ -1242,4 +1242,62 @@ describe("Issue #342: action-cap residue regressions", () => {
 		expect((await f.call("bash", failDouble))?.block).toBe(true);
 		expect(await f.call("bash", { command: 'cat "a b.ts"' })).toBeUndefined();
 	});
+
+	it("(1g) post-cap 3rd identical structured read returns authoritative action-cap stop instead of lookup-repeat wording", async () => {
+		vi.stubEnv("VINCI_CODE", "1");
+		vi.stubEnv("VINCI_NO_TURNSTOP", "1");
+		const repo = createDisposableGitRepo();
+		tempDirs.push(repo);
+		const f = createLoopbreakFixture(repo);
+		await f.start("Check repo state and update file");
+
+		for (let i = 1; i <= TURN_CALL_CEILING; i++) {
+			const editInput = { path: `read-cap-${i}.ts`, edits: [{ oldText: "a", newText: "b" }] };
+			expect(await f.call("edit", editInput)).toBeUndefined();
+			if (i === 1) await f.result("edit", editInput, `Updated read-cap-${i}.ts`, false);
+		}
+		const capRefusal = await f.call("bash", { command: "node -e 'process.exit(0)'" });
+		expect(capRefusal?.block).toBe(true);
+		expect(capRefusal?.reason).toMatch(/limit of 25 actions/i);
+
+		const controlsAtCap = f.controls.length;
+		const readTarget = { path: "pkg/src/app.mjs", offset: 1, limit: 10 };
+		expect(await f.call("read", readTarget)).toBeUndefined();
+		expect(await f.call("read", readTarget)).toBeUndefined();
+		const thirdRead = (await f.call("read", readTarget)) as
+			| { block?: boolean; reason?: string; vinciActionLimitStop?: unknown }
+			| undefined;
+		expect(thirdRead?.block).toBe(true);
+		expect(thirdRead?.reason).toMatch(/limit of 25 actions/i);
+		expect(thirdRead?.reason).not.toMatch(/paused this identical lookup|other path\/offset/i);
+		expect(thirdRead?.vinciActionLimitStop).toBeDefined();
+		expect(f.controls.length).toBe(controlsAtCap);
+	});
+
+	it("(2i) fallback shell ownership parser never applies skipped cd after ||", async () => {
+		vi.stubEnv("VINCI_CODE", "1");
+		const repo = createDisposableGitRepo();
+		tempDirs.push(repo);
+		mkdirSync(join(repo, "src"), { recursive: true });
+		writeFileSync(join(repo, "src", "app.mjs"), "export function rootAdd(a, b) {\n  return a - b;\n}\n", "utf8");
+		execFileSync("git", ["add", "src/app.mjs"], { cwd: repo, stdio: "ignore" });
+		execFileSync("git", ["commit", "-m", "add root src/app.mjs for || guard"], { cwd: repo, stdio: "ignore" });
+
+		const f = createLoopbreakFixture(repo, {
+			beforeExtensions: [scope as unknown as (pi: never) => void],
+			extraCtx: { hasUI: false },
+		});
+		await f.start("Inspect root app.mjs without false pkg credit");
+
+		addVinciSourceOwnershipCandidates(["pkg/src/app.mjs", "src/app.mjs"]);
+		const skippedCdCat = { command: "true || cd pkg; cat src/app.mjs" };
+		expect(await f.call("bash", skippedCdCat)).toBeUndefined();
+		await f.result("bash", skippedCdCat, "export function rootAdd(a, b) {\n  return a - b;\n}", false);
+		expect(pendingVinciSourceOwnershipPaths()).toEqual(["pkg/src/app.mjs", "src/app.mjs"]);
+
+		const skippedOrCat = { command: "true || cat src/app.mjs" };
+		expect(await f.call("bash", skippedOrCat)).toBeUndefined();
+		await f.result("bash", skippedOrCat, "", false);
+		expect(pendingVinciSourceOwnershipPaths()).toEqual(["pkg/src/app.mjs", "src/app.mjs"]);
+	});
 });
