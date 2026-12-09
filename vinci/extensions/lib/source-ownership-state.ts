@@ -239,6 +239,8 @@ function resolveShellOperand(dirPrefix: string | null, operand: string, cwd?: st
 function splitFallbackShellSegments(command: string): Array<{ prevOp: string | null; segment: string }> {
   const result: Array<{ prevOp: string | null; segment: string }> = [];
   let quote: "'" | '"' | null = null;
+  let parenDepth = 0;
+  let braceDepth = 0;
   let start = 0;
   let prevOp: string | null = null;
   const push = (end: number, nextOp: string | null) => {
@@ -267,6 +269,23 @@ function splitFallbackShellSegments(command: string): Array<{ prevOp: string | n
       quote = ch;
       continue;
     }
+    if (ch === "(") {
+      parenDepth++;
+      continue;
+    }
+    if (ch === ")") {
+      if (parenDepth > 0) parenDepth--;
+      continue;
+    }
+    if (ch === "{") {
+      braceDepth++;
+      continue;
+    }
+    if (ch === "}") {
+      if (braceDepth > 0) braceDepth--;
+      continue;
+    }
+    if (parenDepth > 0 || braceDepth > 0) continue;
     if (ch === ";" || ch === "\n") {
       push(index, ch);
       start = index + 1;
@@ -293,19 +312,31 @@ function completeShellInspectionPaths(command: string, cwd?: string): string[] {
   let dirPrefix: string | null = "";
   let inOrBranch = false;
   let conditionalCd = false;
+  let pendingRhs: "&&" | "||" | null = null;
   for (const { prevOp, segment } of splitFallbackShellSegments(command)) {
-    if (prevOp === ";" || prevOp === "\n") {
-      inOrBranch = false;
-      if (conditionalCd) {
-        dirPrefix = null;
-        conditionalCd = false;
-      }
-    } else if (prevOp === "||") {
+    if (prevOp === "||") {
       inOrBranch = true;
+      pendingRhs = "||";
+    } else if (prevOp === "&&") {
+      pendingRhs = "&&";
+    } else if (prevOp === ";" || prevOp === "\n") {
+      if (!(prevOp === "\n" && pendingRhs !== null)) {
+        if (prevOp === ";" && pendingRhs !== null) {
+          dirPrefix = null;
+          conditionalCd = false;
+        } else if (conditionalCd) {
+          dirPrefix = null;
+          conditionalCd = false;
+        }
+        inOrBranch = false;
+        pendingRhs = null;
+      }
     }
     if (!segment) continue;
-    const isOrConditional = inOrBranch || prevOp === "||";
-    const isConditionalStatement = isOrConditional || prevOp === "&&";
+    const effectivePrevOp = pendingRhs ?? prevOp;
+    pendingRhs = null;
+    const isOrConditional = inOrBranch || effectivePrevOp === "||";
+    const isConditionalStatement = isOrConditional || effectivePrevOp === "&&";
     if (/[|<>`$(){}]/.test(segment)) {
       if (/\bcd(?:\s|$)/.test(segment)) {
         dirPrefix = null;

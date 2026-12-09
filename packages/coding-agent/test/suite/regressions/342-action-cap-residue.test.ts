@@ -1299,5 +1299,15 @@ describe("Issue #342: action-cap residue regressions", () => {
 		expect(await f.call("bash", skippedOrCat)).toBeUndefined();
 		await f.result("bash", skippedOrCat, "", false);
 		expect(pendingVinciSourceOwnershipPaths()).toEqual(["pkg/src/app.mjs", "src/app.mjs"]);
+
+		const subshellCd = { command: "(true; cd pkg; true); cat src/app.mjs" };
+		expect(await f.call("bash", subshellCd)).toBeUndefined();
+		await f.result("bash", subshellCd, "export function rootAdd(a, b) {\n  return a - b;\n}", false);
+		expect(pendingVinciSourceOwnershipPaths()).toEqual(["pkg/src/app.mjs", "src/app.mjs"]);
+
+		const multilineOrCd = { command: "true ||\ncd pkg\ncat src/app.mjs" };
+		expect(await f.call("bash", multilineOrCd)).toBeUndefined();
+		await f.result("bash", multilineOrCd, "export function rootAdd(a, b) {\n  return a - b;\n}", false);
+		expect(pendingVinciSourceOwnershipPaths()).toEqual(["pkg/src/app.mjs", "src/app.mjs"]);
 	});
 });
