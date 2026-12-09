@@ -1914,7 +1914,8 @@ describe("Issue #342: action-cap residue regressions", () => {
 		await new Promise((resolveTimer) => setTimeout(resolveTimer, 260));
 		expect(abortedCount).toBe(0);
 
-		// Also verify AgentSession's extension abort() keeps held followUp when this.agent.signal is undefined.
+		// Also verify AgentSession's extension abort() keeps held followUp when this.agent.signal is undefined
+		// even after the cap timer already aborted holdSignal and compaction stays enabled.
 		let extAbort: (() => void) | undefined;
 		const harness = await createHarness({
 			tools: [],
@@ -1926,11 +1927,12 @@ describe("Issue #342: action-cap residue regressions", () => {
 					});
 				},
 			],
-			settings: { retry: { enabled: false }, compaction: { enabled: false } },
+			settings: { retry: { enabled: false } },
 		});
 		harnesses.push(harness);
 		await bindInteractive(harness);
-		const holdSignal = new AbortController().signal;
+		const holdController = new AbortController();
+		const holdSignal = holdController.signal;
 		const sessionInternal = harness.session as unknown as {
 			_vinciPrompt?: { followUp?: { text: string; signal: AbortSignal; stop: { turnstopSignal?: AbortSignal } } };
 			_followUpMessages: string[];
@@ -1938,6 +1940,7 @@ describe("Issue #342: action-cap residue regressions", () => {
 		sessionInternal._vinciPrompt = {
 			followUp: { text: "continue", signal: holdSignal, stop: { turnstopSignal: holdSignal } },
 		};
+		holdController.abort();
 		sessionInternal._followUpMessages = ["continue"];
 		expect(harness.session.agent.signal).toBeUndefined();
 		extAbort?.();
@@ -2066,6 +2069,22 @@ describe("Issue #342: action-cap residue regressions", () => {
 		const multiSed = { command: "sed -n '1p' src/other.mjs && sed -n '999999p' src/app.mjs" };
 		expect(await f.call("bash", multiSed)).toBeUndefined();
 		await f.result("bash", multiSed, "export const other = 1;\n", false);
+		expect(pendingVinciSourceOwnershipPaths()).toEqual(["src/app.mjs"]);
+
+		const cdDashSed = { command: "cd pkg && cd - && sed -n '999999p' src/app.mjs" };
+		expect(await f.call("bash", cdDashSed)).toBeUndefined();
+		await f.result("bash", cdDashSed, "/repo\n", false);
+		expect(pendingVinciSourceOwnershipPaths()).toEqual(["src/app.mjs"]);
+
+		const multiOperandSed = { command: "sed -n '1p' src/other.mjs src/app.mjs" };
+		expect(await f.call("bash", multiOperandSed)).toBeUndefined();
+		await f.result("bash", multiOperandSed, "export const other = 1;\n", false);
+		expect(pendingVinciSourceOwnershipPaths()).toEqual(["src/app.mjs"]);
+
+		const validDollarSed = { command: "cd pkg && sed -n '$p' src/app.mjs" };
+		addVinciSourceOwnershipCandidates(["pkg/src/app.mjs"]);
+		expect(await f.call("bash", validDollarSed)).toBeUndefined();
+		await f.result("bash", validDollarSed, "export const last = 1;\n", false);
 		expect(pendingVinciSourceOwnershipPaths()).toEqual(["src/app.mjs"]);
 
 		const validRangeSed = { command: "sed -n '1,5p' src/app.mjs" };
@@ -2338,44 +2357,47 @@ describe("Issue #342: action-cap residue regressions", () => {
 
 		harness.setResponses([
 			fauxAssistantMessage([fauxToolCall("probe", {}, { id: "cancel-p1" })], { stopReason: "toolUse" }),
-			fauxAssistantMessage("Waiting after canceled user continue and extension follow-up."),
-			fauxAssistantMessage("After extension follow-up."),
+			fauxAssistantMessage("Waiting after canceled user continue."),
+			fauxAssistantMessage("Idle after extension sendUserMessage."),
 		]);
 
 		let triggered = false;
-		let attemptsAfterExtension: number | undefined;
-		let stoppedAfterExtension: boolean | undefined;
+		let attemptsAtMessageStart: number | undefined;
+		let stoppedAtMessageStart: boolean | undefined;
+		let waitingSecondTurn = false;
 		const unsub = harness.session.agent.subscribe(async (event) => {
 			if (event.type === "tool_execution_end" && event.toolCallId === "cancel-p1" && !triggered) {
 				triggered = true;
-				// User queues "continue" mid-stream, then cancels/dequeues it before delivery.
-				await harness.session.followUp("continue", undefined, "rpc");
+				// Queue user "continue" through prompt() so input hooks record queuedUserInputs, then cancel it.
+				await harness.session.prompt("continue", { streamingBehavior: "followUp", source: "interactive" });
 				harness.session.clearQueue();
-				recordVinciMutation();
-				recordVinciVerification("node --test test/focused.test.mjs", false, "1 failed", true, "behavioral");
-				recordVinciVerificationRecovery();
-				recordVinciVerificationRecovery();
-				requestVinciAutomationStop("verification exhausted");
-				await harness.session.sendUserMessage("continue", { deliverAs: "followUp" });
 			}
-			if (event.type === "message_start" && event.message.role === "user") {
+			if (waitingSecondTurn && event.type === "message_start" && event.message.role === "user") {
 				const text = (event.message.content as Array<{ type: string; text?: string }>)
 					.map((p) => p.text ?? "")
 					.join("");
 				if (text === "continue") {
 					const vs = getVinciVerificationState();
-					attemptsAfterExtension = vs.variant === "normal" ? vs.recoveryAttempts : -1;
-					stoppedAfterExtension = getVinciAutomationStop().stopped;
+					attemptsAtMessageStart = vs.variant === "normal" ? vs.recoveryAttempts : -1;
+					stoppedAtMessageStart = getVinciAutomationStop().stopped;
 				}
 			}
 		});
 		try {
-			await harness.session.prompt("Run with canceled queue then extension followUp");
+			await harness.session.prompt("Run turn 1 with canceled streaming continue");
+			recordVinciMutation();
+			recordVinciVerification("node --test test/focused.test.mjs", false, "1 failed", true, "behavioral");
+			recordVinciVerificationRecovery();
+			recordVinciVerificationRecovery();
+			requestVinciAutomationStop("verification exhausted");
+			waitingSecondTurn = true;
+			await harness.session.sendUserMessage("continue");
 		} finally {
 			unsub();
 		}
 
-		expect(stoppedAfterExtension).toBe(true);
-		expect(attemptsAfterExtension).toBe(2);
+		expect(stoppedAtMessageStart).toBe(true);
+		expect(attemptsAtMessageStart).toBe(2);
+		expect(getVinciAutomationStop().stopped).toBe(true);
 	});
 });

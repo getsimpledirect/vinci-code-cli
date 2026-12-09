@@ -863,6 +863,46 @@ export function recordVinciSourceInspection(path: string, cwd?: string): void {
   }
 }
 
+function hasUnquotedShellMetaOrExpansion(text: string): boolean {
+  let quote: "'" | '"' | null = null;
+  for (let index = 0; index < text.length; index++) {
+    const character = text[index];
+    if (quote === "'") {
+      if (character === "'") quote = null;
+      continue;
+    }
+    if (quote === '"') {
+      if (character === "\\") {
+        if (index + 1 < text.length && '$`"\\'.includes(text[index + 1])) {
+          index++;
+        }
+        continue;
+      }
+      if (character === "`" || character === "$") return true;
+      if (character === '"') quote = null;
+      continue;
+    }
+    if (character === "\\") {
+      if (index + 1 < text.length) index++;
+      continue;
+    }
+    if (character === "'" || character === '"') {
+      quote = character;
+      continue;
+    }
+    if ("|<>`$(){}&".includes(character)) return true;
+  }
+  return quote !== null;
+}
+
+function isSilentCdInvocation(words: readonly string[]): boolean {
+  if (words[0] !== "cd") return false;
+  if (words.length === 1) return true;
+  if (words.length === 2) return !words[1].startsWith("-");
+  if (words.length === 3 && words[1] === "--") return words[2] !== "-";
+  return false;
+}
+
 function isGuaranteedSilentSegment(segment: string, depth = 0): boolean {
   const trimmed = segment.trim();
   if (!trimmed) return true;
@@ -881,10 +921,10 @@ function isGuaranteedSilentSegment(segment: string, depth = 0): boolean {
       );
     }
   }
-  if (/[|<>`$(){}&]/.test(trimmed)) return false;
+  if (hasUnquotedShellMetaOrExpansion(trimmed)) return false;
   const words = shellWords(trimmed);
   if (!words || words.length === 0) return false;
-  return words[0] === "cd" || words[0] === "true" || words[0] === ":";
+  return isSilentCdInvocation(words) || words[0] === "true" || words[0] === ":";
 }
 
 function commandHasSingleOutputSed(command: string): boolean {
@@ -897,12 +937,13 @@ function commandHasSingleOutputSed(command: string): boolean {
     for (const { prevOp, segment } of statement.items) {
       if (prevOp === "||") return false;
       if (isGuaranteedSilentSegment(segment)) continue;
-      if (/[|<>`$(){}&]/.test(segment)) return false;
+      if (hasUnquotedShellMetaOrExpansion(segment)) return false;
       const words = shellWords(segment);
       if (!words || words.length === 0) return false;
       outputProducerCount += 1;
       if (outputProducerCount > 1) return false;
-      sawReadOnlySed = words[0] === "sed" && readOnlySedOperands(words) !== undefined;
+      const operands = words[0] === "sed" ? readOnlySedOperands(words) : undefined;
+      sawReadOnlySed = operands !== undefined && operands.length === 1;
     }
   }
   return outputProducerCount === 1 && sawReadOnlySed;

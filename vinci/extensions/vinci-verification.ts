@@ -2578,6 +2578,10 @@ export default function (pi: ExtensionAPI) {
       queuedUserInputs.length = 0;
       clearVinciAutomationStop();
       await applyUserPromptVerificationBoundary(event.text ?? "", ctx.cwd, wasStopped);
+      return;
+    }
+    if (event.source === "extension" && !event.streamingBehavior && !ctx.hasPendingMessages?.()) {
+      queuedUserInputs.length = 0;
     }
   });
 

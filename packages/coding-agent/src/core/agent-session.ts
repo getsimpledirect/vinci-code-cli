@@ -940,10 +940,19 @@ export class AgentSession {
 			await this._extensionRunner.emit(extensionEvent);
 			this._turnIndex++;
 		} else if (event.type === "message_start") {
+			let effectiveInputSource = queuedInputSource;
+			if (
+				effectiveInputSource === undefined &&
+				event.message.role === "user" &&
+				this._directExtensionPromptPending
+			) {
+				effectiveInputSource = "extension";
+				this._directExtensionPromptPending = false;
+			}
 			const extensionEvent: MessageStartEvent = {
 				type: "message_start",
 				message: event.message,
-				...(queuedInputSource !== undefined ? { inputSource: queuedInputSource } : {}),
+				...(effectiveInputSource !== undefined ? { inputSource: effectiveInputSource } : {}),
 			};
 			await this._extensionRunner.emit(extensionEvent);
 		} else if (event.type === "message_update") {
@@ -1295,6 +1304,7 @@ export class AgentSession {
 
 	// [vinci] Set when a THRESHOLD compaction ends a turn; consumed by the auto-continue loop below.
 	private _vinciThresholdCompacted = false;
+	private _directExtensionPromptPending = false;
 
 	/**
 	 * [vinci] Did the current turn actually change files (call the edit or write tool)? Scans back to
@@ -1317,10 +1327,11 @@ export class AgentSession {
 		return false;
 	}
 
-	private async _runAgentPrompt(messages: AgentMessage | AgentMessage[]): Promise<void> {
+	private async _runAgentPrompt(messages: AgentMessage | AgentMessage[], source?: InputSource): Promise<void> {
 		const prompt: { followUp?: VinciFreshFollowUp } = {};
 		const replacedFollowUp = this._vinciPrompt?.followUp;
 		this._vinciPrompt = prompt;
+		this._directExtensionPromptPending = source === "extension";
 		let followUp: VinciFreshFollowUp | undefined;
 		try {
 			if (replacedFollowUp) this._emitQueueUpdate();
@@ -1467,6 +1478,7 @@ export class AgentSession {
 				}
 			}
 		} finally {
+			this._directExtensionPromptPending = false;
 			this._systemPromptOverride = undefined;
 			if (this._vinciPrompt === prompt) {
 				followUp = prompt.followUp;
@@ -1907,6 +1919,7 @@ export class AgentSession {
 		preflightState: PromptPreflightState | undefined,
 		restoreActive: PromptPreflightState | undefined,
 		nestedStartIndex: number,
+		source?: InputSource,
 	): Promise<void> {
 		// Clear _activePromptPreflight before starting the agent loop so synchronous/microtask
 		// agent_end handlers never observe this completed preflight as active, and queue all
@@ -1914,7 +1927,7 @@ export class AgentSession {
 		if (preflightState && this._activePromptPreflight === preflightState) {
 			this._activePromptPreflight = restoreActive;
 		}
-		const runPromise = this._runAgentPrompt(messages);
+		const runPromise = this._runAgentPrompt(messages, source);
 		runPromise.catch(() => {});
 		this._queueNestedSync(preflightState, nestedStartIndex);
 		return runPromise;
@@ -1922,7 +1935,7 @@ export class AgentSession {
 
 	private async _prepareFirstReadyNested(
 		preflightState: PromptPreflightState | undefined,
-	): Promise<{ firstIdx: number; messages: AgentMessage[] } | undefined> {
+	): Promise<{ firstIdx: number; messages: AgentMessage[]; source: InputSource } | undefined> {
 		if (!preflightState || preflightState.nested.length === 0) {
 			return undefined;
 		}
@@ -1936,7 +1949,7 @@ export class AgentSession {
 		first.consumed = true;
 		this._emitQueueUpdate();
 		const messages = await this._preparePromptMessages(first.text!, first.images);
-		return { firstIdx, messages };
+		return { firstIdx, messages, source: first.source ?? "interactive" };
 	}
 
 	private async _executePromptBody(
@@ -1949,7 +1962,7 @@ export class AgentSession {
 		heldEntry?: HeldPreflightPrompt,
 	): Promise<{ runPromise?: Promise<void>; caughtError?: { error: unknown } }> {
 		let messages: AgentMessage[] | undefined;
-		let promoted: { firstIdx: number; messages: AgentMessage[] } | undefined;
+		let promoted: { firstIdx: number; messages: AgentMessage[]; source: InputSource } | undefined;
 		let wasHandled = false;
 		let wasQueued = false;
 
@@ -2013,6 +2026,7 @@ export class AgentSession {
 							preflightState,
 							restoreActive,
 							fallbackPromoted.firstIdx + 1,
+							fallbackPromoted.source,
 						);
 						return { runPromise, caughtError: { error } };
 					}
@@ -2037,6 +2051,7 @@ export class AgentSession {
 					preflightState,
 					restoreActive,
 					promoted.firstIdx + 1,
+					promoted.source,
 				),
 			};
 		}
@@ -2049,7 +2064,7 @@ export class AgentSession {
 		}
 
 		return {
-			runPromise: this._launchRunAndDrainNested(messages, preflightState, restoreActive, 0),
+			runPromise: this._launchRunAndDrainNested(messages, preflightState, restoreActive, 0, options?.source),
 		};
 	}
 
@@ -3293,7 +3308,6 @@ export class AgentSession {
 						const followUp = this._vinciPrompt?.followUp;
 						const keepFollowUp =
 							!!followUp &&
-							!followUp.signal.aborted &&
 							followUp.stop.turnstopSignal === followUp.signal &&
 							(!signal || signal === followUp.signal);
 						this._extensionAbortHandler(keepFollowUp);
