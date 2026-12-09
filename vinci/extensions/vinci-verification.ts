@@ -2575,6 +2575,7 @@ export default function (pi: ExtensionAPI) {
       return;
     }
     if (!event.streamingBehavior && event.source !== "extension") {
+      queuedUserInputs.length = 0;
       clearVinciAutomationStop();
       await applyUserPromptVerificationBoundary(event.text ?? "", ctx.cwd, wasStopped);
     }
@@ -2582,11 +2583,12 @@ export default function (pi: ExtensionAPI) {
 
   pi.on("message_start", async (event, ctx) => {
     if (event.message.role !== "user") return;
+    const inputSource = (event as { inputSource?: string }).inputSource;
+    if (inputSource === "extension") return;
     const text = userMessageText(event.message.content);
     const index = queuedUserInputs.findIndex((queued) => queued.text === text);
-    const inputSource = (event as { inputSource?: string }).inputSource;
     const isUserQueuedDelivery =
-      index !== -1 || (inputSource !== undefined && inputSource !== "extension" && text.trim().length > 0);
+      index !== -1 || (inputSource !== undefined && text.trim().length > 0);
     if (!isUserQueuedDelivery) return;
     const queued = index !== -1 ? queuedUserInputs.splice(index, 1)[0] : undefined;
     const wasStopped = Boolean(queued?.wasStopped) || getVinciAutomationStop().stopped;
@@ -3149,6 +3151,12 @@ export default function (pi: ExtensionAPI) {
     } catch (error) {
       clearVerificationWorking();
       throw error;
+    }
+  });
+
+  pi.on("agent_end", async (event, ctx) => {
+    if (!event.willRetry && !ctx.hasPendingMessages()) {
+      queuedUserInputs.length = 0;
     }
   });
 }

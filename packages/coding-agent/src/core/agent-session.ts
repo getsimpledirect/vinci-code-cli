@@ -3292,10 +3292,10 @@ export class AgentSession {
 						const signal = this.agent.signal;
 						const followUp = this._vinciPrompt?.followUp;
 						const keepFollowUp =
-							!!signal &&
-							!signal.aborted &&
-							followUp?.signal === signal &&
-							followUp.stop.turnstopSignal === signal;
+							!!followUp &&
+							!followUp.signal.aborted &&
+							followUp.stop.turnstopSignal === followUp.signal &&
+							(!signal || signal === followUp.signal);
 						this._extensionAbortHandler(keepFollowUp);
 						return;
 					}

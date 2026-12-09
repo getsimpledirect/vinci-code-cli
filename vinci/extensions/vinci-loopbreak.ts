@@ -1186,7 +1186,7 @@ export default function (pi: ExtensionAPI) {
     setTimeout(() => {
       try {
         if (scheduledEpoch !== turnEpoch) return;
-        if (scheduledSignal && ctx.signal && ctx.signal !== scheduledSignal) return;
+        if (scheduledSignal && ctx.signal !== scheduledSignal) return;
         const cappedStop = actionLimitStop;
         const signal = cappedStop && canTypeFreshTurnContinue(ctx) ? (ctx.signal ?? scheduledSignal) : undefined;
         if (cappedStop && signal) {

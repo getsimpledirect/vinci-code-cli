@@ -1848,6 +1848,102 @@ describe("Issue #342: action-cap residue regressions", () => {
 		expect(limitStop?.turnstopSignal).toBe(signalController.signal);
 	});
 
+	it("(3d-iii) skips deferred abort after armed run ends (ctx.signal undefined) and preserves held followUp on extension abort", async () => {
+		vi.stubEnv("VINCI_CODE", "1");
+		const repo = createDisposableGitRepo();
+		tempDirs.push(repo);
+		const handlers: Record<string, Array<(event: unknown, ctx: unknown) => Promise<unknown>>> = {};
+		const signalController = new AbortController();
+		let abortedCount = 0;
+		const ctx: {
+			hasUI: boolean;
+			mode: string;
+			cwd: string;
+			signal: AbortSignal | undefined;
+			sessionManager: { getSessionId: () => string; getBranch: () => unknown[] };
+			ui: { notify: () => void };
+			abort: () => void;
+		} = {
+			hasUI: true,
+			mode: "tui",
+			cwd: repo,
+			signal: signalController.signal,
+			sessionManager: { getSessionId: () => "session-342-deferred-ended", getBranch: () => [] },
+			ui: { notify() {} },
+			abort() {
+				abortedCount++;
+			},
+		};
+		loopbreak({
+			on(name: string, fn: (event: unknown, ctx: unknown) => Promise<unknown>) {
+				if (!handlers[name]) handlers[name] = [];
+				handlers[name].push(fn);
+			},
+			sendMessage() {},
+			registerCommand() {},
+			registerTool() {},
+			appendEntry() {},
+		} as never);
+
+		for (const fn of handlers.input ?? []) await fn({ text: "Update lots of files", source: "interactive" }, ctx);
+		for (const fn of handlers.agent_start ?? []) await fn({}, ctx);
+
+		for (let i = 0; i < 6; i++) {
+			for (const fn of handlers.message_end ?? []) {
+				await fn(
+					{
+						message: {
+							role: "toolResult",
+							toolName: "edit",
+							isError: true,
+							content: [
+								{
+									type: "text",
+									text: "Validation failed for tool \"edit\": must have required property 'edits'",
+								},
+							],
+						},
+					},
+					ctx,
+				);
+			}
+		}
+
+		// Original run finishes cleanly (ctx.signal cleared while compaction or follow-up is pending).
+		ctx.signal = undefined;
+		await new Promise((resolveTimer) => setTimeout(resolveTimer, 260));
+		expect(abortedCount).toBe(0);
+
+		// Also verify AgentSession's extension abort() keeps held followUp when this.agent.signal is undefined.
+		let extAbort: (() => void) | undefined;
+		const harness = await createHarness({
+			tools: [],
+			initialActiveToolNames: [],
+			extensionFactories: [
+				(pi) => {
+					pi.on("session_start", (_event, sessionCtx) => {
+						extAbort = () => sessionCtx.abort();
+					});
+				},
+			],
+			settings: { retry: { enabled: false }, compaction: { enabled: false } },
+		});
+		harnesses.push(harness);
+		await bindInteractive(harness);
+		const holdSignal = new AbortController().signal;
+		const sessionInternal = harness.session as unknown as {
+			_vinciPrompt?: { followUp?: { text: string; signal: AbortSignal; stop: { turnstopSignal?: AbortSignal } } };
+			_followUpMessages: string[];
+		};
+		sessionInternal._vinciPrompt = {
+			followUp: { text: "continue", signal: holdSignal, stop: { turnstopSignal: holdSignal } },
+		};
+		sessionInternal._followUpMessages = ["continue"];
+		expect(harness.session.agent.signal).toBeUndefined();
+		extAbort?.();
+		expect(harness.session.getFollowUpMessages()).toEqual(["continue"]);
+	});
+
 	it("(3e) resets persisted exhausted recoveryAttempts when user sends continue after a cold restart", async () => {
 		vi.stubEnv("VINCI_CODE", "1");
 		const persistedEntries: Array<{ type: string; customType: string; data: unknown }> = [];
@@ -1960,6 +2056,16 @@ describe("Issue #342: action-cap residue regressions", () => {
 		expect(pendingVinciSourceOwnershipPaths()).toEqual(["src/app.mjs"]);
 
 		await f.result("bash", emptyRangeSed, "   \n  ", false);
+		expect(pendingVinciSourceOwnershipPaths()).toEqual(["src/app.mjs"]);
+
+		const pipedEchoSed = { command: "echo header && sed -n '999999p' src/app.mjs" };
+		expect(await f.call("bash", pipedEchoSed)).toBeUndefined();
+		await f.result("bash", pipedEchoSed, "header\n", false);
+		expect(pendingVinciSourceOwnershipPaths()).toEqual(["src/app.mjs"]);
+
+		const multiSed = { command: "sed -n '1p' src/other.mjs && sed -n '999999p' src/app.mjs" };
+		expect(await f.call("bash", multiSed)).toBeUndefined();
+		await f.result("bash", multiSed, "export const other = 1;\n", false);
 		expect(pendingVinciSourceOwnershipPaths()).toEqual(["src/app.mjs"]);
 
 		const validRangeSed = { command: "sed -n '1,5p' src/app.mjs" };
@@ -2205,5 +2311,71 @@ describe("Issue #342: action-cap residue regressions", () => {
 		}
 		expect(stoppedAfterExtensionDelivery).toBe(true);
 		expect(attemptsAfterExtensionDelivery).toBe(2);
+	});
+
+	it("(r11-F2) dequeued user continue record cannot let later extension follow-up release automation stop", async () => {
+		vi.stubEnv("VINCI_CODE", "1");
+		vi.stubEnv("VINCI_NO_TURNSTOP", "1");
+
+		const harness = await createHarness({
+			tools: [
+				{
+					name: "probe",
+					label: "probe",
+					description: "Probe during run",
+					parameters: { type: "object", properties: {} } as never,
+					async execute() {
+						return { content: [{ type: "text", text: "ok" }], details: {} };
+					},
+				},
+			],
+			initialActiveToolNames: ["probe"],
+			extensionFactories: [verification],
+			settings: { retry: { enabled: false }, compaction: { enabled: false } },
+		});
+		harnesses.push(harness);
+		await bindInteractive(harness);
+
+		harness.setResponses([
+			fauxAssistantMessage([fauxToolCall("probe", {}, { id: "cancel-p1" })], { stopReason: "toolUse" }),
+			fauxAssistantMessage("Waiting after canceled user continue and extension follow-up."),
+			fauxAssistantMessage("After extension follow-up."),
+		]);
+
+		let triggered = false;
+		let attemptsAfterExtension: number | undefined;
+		let stoppedAfterExtension: boolean | undefined;
+		const unsub = harness.session.agent.subscribe(async (event) => {
+			if (event.type === "tool_execution_end" && event.toolCallId === "cancel-p1" && !triggered) {
+				triggered = true;
+				// User queues "continue" mid-stream, then cancels/dequeues it before delivery.
+				await harness.session.followUp("continue", undefined, "rpc");
+				harness.session.clearQueue();
+				recordVinciMutation();
+				recordVinciVerification("node --test test/focused.test.mjs", false, "1 failed", true, "behavioral");
+				recordVinciVerificationRecovery();
+				recordVinciVerificationRecovery();
+				requestVinciAutomationStop("verification exhausted");
+				await harness.session.sendUserMessage("continue", { deliverAs: "followUp" });
+			}
+			if (event.type === "message_start" && event.message.role === "user") {
+				const text = (event.message.content as Array<{ type: string; text?: string }>)
+					.map((p) => p.text ?? "")
+					.join("");
+				if (text === "continue") {
+					const vs = getVinciVerificationState();
+					attemptsAfterExtension = vs.variant === "normal" ? vs.recoveryAttempts : -1;
+					stoppedAfterExtension = getVinciAutomationStop().stopped;
+				}
+			}
+		});
+		try {
+			await harness.session.prompt("Run with canceled queue then extension followUp");
+		} finally {
+			unsub();
+		}
+
+		expect(stoppedAfterExtension).toBe(true);
+		expect(attemptsAfterExtension).toBe(2);
 	});
 });

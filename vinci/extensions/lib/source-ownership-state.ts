@@ -863,8 +863,53 @@ export function recordVinciSourceInspection(path: string, cwd?: string): void {
   }
 }
 
+function isGuaranteedSilentSegment(segment: string, depth = 0): boolean {
+  const trimmed = segment.trim();
+  if (!trimmed) return true;
+  if (depth < 2) {
+    const wrapped =
+      (trimmed.startsWith("{") && trimmed.endsWith("}")) ||
+      (trimmed.startsWith("(") && trimmed.endsWith(")"));
+    if (wrapped) {
+      const inner = trimmed.slice(1, -1);
+      const innerStatements = splitFallbackShellStatements(inner);
+      if (innerStatements.length === 0) return false;
+      return innerStatements.every(
+        (stmt) =>
+          !stmt.background &&
+          stmt.items.every((item) => item.prevOp !== "||" && isGuaranteedSilentSegment(item.segment, depth + 1)),
+      );
+    }
+  }
+  if (/[|<>`$(){}&]/.test(trimmed)) return false;
+  const words = shellWords(trimmed);
+  if (!words || words.length === 0) return false;
+  return words[0] === "cd" || words[0] === "true" || words[0] === ":";
+}
+
+function commandHasSingleOutputSed(command: string): boolean {
+  const statements = splitFallbackShellStatements(command);
+  if (statements.length === 0) return false;
+  let outputProducerCount = 0;
+  let sawReadOnlySed = false;
+  for (const statement of statements) {
+    if (statement.background) return false;
+    for (const { prevOp, segment } of statement.items) {
+      if (prevOp === "||") return false;
+      if (isGuaranteedSilentSegment(segment)) continue;
+      if (/[|<>`$(){}&]/.test(segment)) return false;
+      const words = shellWords(segment);
+      if (!words || words.length === 0) return false;
+      outputProducerCount += 1;
+      if (outputProducerCount > 1) return false;
+      sawReadOnlySed = words[0] === "sed" && readOnlySedOperands(words) !== undefined;
+    }
+  }
+  return outputProducerCount === 1 && sawReadOnlySed;
+}
+
 export function recordVinciSourceShellInspection(command: string, cwd?: string, output?: string): void {
-  const allowSedReads = hasNonEmptyShellReadOutput(output);
+  const allowSedReads = hasNonEmptyShellReadOutput(output) && commandHasSingleOutputSed(command);
   for (const inspected of shellReadInspectionPaths(command, cwd, { allowSedReads })) {
     store.successfulShellInspectionPaths.push(inspected);
     if (store.successfulShellInspectionPaths.length > 24) store.successfulShellInspectionPaths.shift();
