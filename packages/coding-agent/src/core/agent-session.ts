@@ -1346,22 +1346,38 @@ export class AgentSession {
 		);
 	}
 
-	private async _runVinciAutoContinuation(message: AgentMessage): Promise<void> {
-		const runWithAutoMarker = async (run: () => Promise<void>, autoContinuation: boolean) => {
-			this._vinciAutoContinuation = autoContinuation;
-			try {
-				await run();
-			} finally {
-				this._vinciAutoContinuation = false;
-			}
-		};
-		await runWithAutoMarker(() => this.agent.prompt(message), true);
+	private _nextContinuationAutoState(continuation: "retry" | "overflow" | "queued", currentlyAuto: boolean): boolean {
+		if (continuation === "retry") return currentlyAuto;
+		if (continuation === "overflow") return true;
+		return !this._willRunUserPromptNext();
+	}
+
+	private async _runWithAutoContinuationMarker(run: () => Promise<void>, autoContinuation: boolean): Promise<void> {
+		if (!autoContinuation) {
+			await run();
+			return;
+		}
+		this._vinciAutoContinuation = true;
+		try {
+			await run();
+		} finally {
+			this._vinciAutoContinuation = false;
+		}
+	}
+
+	private async _drainPostRunContinuations(initialAuto: boolean): Promise<void> {
+		let inAuto = initialAuto;
 		while (true) {
 			const continuation = await this._handlePostAgentRunKind();
 			if (!continuation) break;
-			const carryAuto = continuation === "retry" || continuation === "overflow" || !this._willRunUserPromptNext();
-			await runWithAutoMarker(() => this.agent.continue(), carryAuto);
+			inAuto = this._nextContinuationAutoState(continuation, inAuto);
+			await this._runWithAutoContinuationMarker(() => this.agent.continue(), inAuto);
 		}
+	}
+
+	private async _runVinciAutoContinuation(message: AgentMessage): Promise<void> {
+		await this._runWithAutoContinuationMarker(() => this.agent.prompt(message), true);
+		await this._drainPostRunContinuations(true);
 	}
 
 	/**
@@ -1400,21 +1416,7 @@ export class AgentSession {
 			if (replacedFollowUp) this._emitQueueUpdate();
 			this._vinciThresholdCompacted = false; // [vinci] fresh per user turn
 			await this.agent.prompt(messages);
-			while (true) {
-				const continuation = await this._handlePostAgentRunKind();
-				if (!continuation) break;
-				const carryAuto = continuation === "retry" || continuation === "overflow" || !this._willRunUserPromptNext();
-				if (carryAuto) {
-					this._vinciAutoContinuation = true;
-					try {
-						await this.agent.continue();
-					} finally {
-						this._vinciAutoContinuation = false;
-					}
-				} else {
-					await this.agent.continue();
-				}
-			}
+			await this._drainPostRunContinuations(false);
 			// [vinci] Auto-continue after a threshold compaction ended the turn mid-task, so the user
 			// doesn't have to type "continue". SAFE BY CONSTRUCTION: only runs when a threshold
 			// compaction was flagged this turn (otherwise this block is a no-op → identical to

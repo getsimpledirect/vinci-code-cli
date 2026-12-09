@@ -3005,7 +3005,7 @@ describe("Issue #342: action-cap residue regressions", () => {
 		expect(executed).not.toContain("after-retry-over-cap");
 		expect(observedStarts).toEqual([
 			{ autoContinuation: undefined, continuesRetry: false },
-			{ autoContinuation: true, continuesRetry: true },
+			{ autoContinuation: undefined, continuesRetry: true },
 		]);
 	});
 
