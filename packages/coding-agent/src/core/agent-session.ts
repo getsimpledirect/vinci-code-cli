@@ -352,6 +352,7 @@ export class AgentSession {
 	/** A capped prompt owns its pending fresh continue until the prompt settles. */
 	private _vinciPrompt?: { followUp?: VinciFreshFollowUp };
 	private _vinciActionLimitStop?: VinciActionLimitStop;
+	private _nextAgentStartFreshUserFollowUp = false;
 	/** Messages queued to be included with the next user prompt as context ("asides"). */
 	private _pendingNextTurnMessages: CustomMessage[] = [];
 	/** FIFO gate serializing prompt preflight in submission order without holding across LLM streaming (#188). */
@@ -691,13 +692,19 @@ export class AgentSession {
 			}
 		}
 
+		let agentEndWillRetry = false;
 		try {
 			// Emit to extensions first, then notify session listeners.
 			await this._emitExtensionEvent(event, queuedInputSource);
-			this._emit(event.type === "agent_end" ? { ...event, willRetry: this._willRetryAfterAgentEnd(event) } : event);
+			if (event.type === "agent_end") {
+				agentEndWillRetry = this._willRetryAfterAgentEnd(event);
+				this._emit({ ...event, willRetry: agentEndWillRetry });
+			} else {
+				this._emit(event);
+			}
 		} finally {
-			// Print/JSON listeners read the marker during agent_end delivery.
-			if (event.type === "agent_end") this._vinciActionLimitStop = undefined;
+			// Print/JSON listeners read the marker during terminal agent_end delivery; keep across retries.
+			if (event.type === "agent_end" && !agentEndWillRetry) this._vinciActionLimitStop = undefined;
 		}
 
 		// Handle session persistence
@@ -881,15 +888,20 @@ export class AgentSession {
 	private async _emitExtensionEvent(event: AgentEvent, queuedInputSource?: InputSource): Promise<void> {
 		if (event.type === "agent_start") {
 			this._turnIndex = 0;
-			this._vinciActionLimitStop = undefined;
+			if (this._retryAttempt === 0) {
+				this._vinciActionLimitStop = undefined;
+			}
 			// [vinci] A custom turn sent with newRequest starts a separate request (#170).
 			const newRequest = this._nextAgentStartNewRequest;
 			this._nextAgentStartNewRequest = false;
+			const freshUserFollowUp = this._nextAgentStartFreshUserFollowUp;
+			this._nextAgentStartFreshUserFollowUp = false;
 			await this._extensionRunner.emit({
 				type: "agent_start",
 				continuesRetry: this._retryAttempt > 0,
 				...(this._vinciAutoContinuation ? { autoContinuation: true } : {}),
 				...(newRequest ? { newRequest: true } : {}),
+				...(freshUserFollowUp ? { freshUserFollowUp: true } : {}),
 			});
 		} else if (event.type === "agent_end") {
 			// Surface the pending auto-retry so extensions do not record a terminal outcome
@@ -1370,8 +1382,14 @@ export class AgentSession {
 		while (true) {
 			const continuation = await this._handlePostAgentRunKind();
 			if (!continuation) break;
-			inAuto = this._nextContinuationAutoState(continuation, inAuto);
-			await this._runWithAutoContinuationMarker(() => this.agent.continue(), inAuto);
+			const nextAuto = this._nextContinuationAutoState(continuation, inAuto);
+			this._nextAgentStartFreshUserFollowUp = continuation === "queued" && !nextAuto;
+			inAuto = nextAuto;
+			try {
+				await this._runWithAutoContinuationMarker(() => this.agent.continue(), inAuto);
+			} finally {
+				this._nextAgentStartFreshUserFollowUp = false;
+			}
 		}
 	}
 

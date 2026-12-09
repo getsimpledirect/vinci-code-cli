@@ -729,6 +729,8 @@ export interface AgentStartEvent {
 	/** [vinci] Set when the turn was started by sendMessage(..., { triggerTurn: true, newRequest: true }):
 	 *  a separate request, not a continuation of the previous one. Absent otherwise. */
 	newRequest?: boolean;
+	/** [vinci] Set when a queued non-continueish user prompt starts after draining continuations. */
+	freshUserFollowUp?: boolean;
 }
 
 /** Fired when an agent loop ends */

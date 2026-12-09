@@ -265,14 +265,14 @@ async function capturePrint(session, mode) {
   }
 }
 
-async function retryAtActionCap(mode) {
+async function retryAtActionCap(mode, { textOnlyRetry = false } = {}) {
   const { session, faux, executed } = await fixture();
   session.settingsManager.setRetryEnabled(true);
   const retryWrites = Array.from({ length: 26 }, (_, index) => call("write", `retry-write-${index + 1}`));
   faux.setResponses([
     exhaust(),
     fauxAssistantMessage([], { stopReason: "error", errorMessage: "503 Service Unavailable" }),
-    fauxAssistantMessage(retryWrites, { stopReason: "toolUse" }),
+    ...(textOnlyRetry ? [] : [fauxAssistantMessage(retryWrites, { stopReason: "toolUse" })]),
     fauxAssistantMessage(closing),
   ]);
   const result = await capturePrint(session, mode);
@@ -555,6 +555,56 @@ try {
       "JSON has no vinciActionLimit field on the will-retry agent_end");
     assert.deepEqual(ends[1].vinciActionLimit, { limit: 25, resumeCommand },
       "the final capped agent_end carries vinciActionLimit");
+  });
+
+  await check("N1b text-only retry preserves action-cap diagnostics on terminal agent_end", async () => {
+    for (const mode of ["text", "json"]) {
+      const { stdout, stderr, ends: [retryEnd, finalEnd] } = await retryAtActionCap(mode, { textOnlyRetry: true });
+      assert.doesNotMatch(stderr.slice(retryEnd.stderrOffset, finalEnd.stderrOffset).join(""), /Vinci stopped at the limit/,
+        `${mode} text-only retry: stderr has no cap line on willRetry agent_end`);
+      assert.equal(stderr.slice(finalEnd.stderrOffset).join(""), `${capLine}\n`,
+        `${mode} text-only retry: stderr emits cap line on terminal agent_end`);
+      if (mode === "json") {
+        const ends = jsonEvents(stdout).filter((event) => event.type === "agent_end");
+        assert.deepEqual(ends.map((event) => event.willRetry), [true, false]);
+        assert.equal(Object.hasOwn(ends[0], "vinciActionLimit"), false);
+        assert.deepEqual(ends[1].vinciActionLimit, { limit: 25, resumeCommand });
+      }
+    }
+  });
+
+  await check("N2 extension streaming steer during auto-continuation does not steal budget from deferred user follow-up", async () => {
+    const { session, faux, executed } = await fixture();
+    const firstTurnWrites = Array.from({ length: 25 }, (_, i) => call("write", `turn1-write-${i + 1}`));
+    faux.setResponses([
+      fauxAssistantMessage(firstTurnWrites, { stopReason: "toolUse" }),
+      fauxAssistantMessage("Partial answer truncated at length.", { stopReason: "length" }),
+      fauxAssistantMessage("Continuing carefully."),
+      fauxAssistantMessage("Auto-continuation handled extension steer."),
+      fauxAssistantMessage([call("write", "fresh-followup-write-1")], { stopReason: "toolUse" }),
+      fauxAssistantMessage("Fresh user follow-up succeeded."),
+    ]);
+    let sentQueued = false;
+    let queuedPromises;
+    const unsubscribe = session.agent.subscribe((event) => {
+      if (sentQueued || event.type !== "message_update" || event.assistantMessageEvent.type !== "text_delta") return;
+      if (!String(event.assistantMessageEvent.delta).includes("Continuing")) return;
+      sentQueued = true;
+      queuedPromises = Promise.all([
+        session.prompt("Complete the next user request.", { source: "interactive", streamingBehavior: "followUp" }),
+        session.prompt("Extension mid-run guidance.", { source: "extension", streamingBehavior: "steer" }),
+      ]);
+    });
+    try {
+      await session.prompt("Write 25 files first.");
+      await queuedPromises;
+      await session.agent.waitForIdle();
+      assert.equal(sentQueued, true, "auto-continuation test queued followUp and extension steer during streaming");
+      assert.equal(executed.includes("fresh-followup-write-1"), true, "deferred user follow-up gets a fresh 25-action budget");
+    } finally {
+      unsubscribe();
+      session.dispose();
+    }
   });
 
   await check("M5 print keeps a streaming continue in the capped run", async () => {

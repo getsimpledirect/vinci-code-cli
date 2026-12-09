@@ -1101,8 +1101,14 @@ export default function (pi: ExtensionAPI) {
   pi.on("agent_start", async (event) => {
     stopScheduled = false;
     limitStopSteerSent = false;
-    const startEvent = event as { autoContinuation?: unknown; continuesRetry?: unknown } | undefined;
-    if (startEvent?.autoContinuation === true || startEvent?.continuesRetry === true) {
+    const startEvent = event as {
+      autoContinuation?: unknown;
+      continuesRetry?: unknown;
+      freshUserFollowUp?: unknown;
+    } | undefined;
+    if (startEvent?.freshUserFollowUp === true) {
+      carryRepeats = false;
+    } else if (startEvent?.autoContinuation === true || startEvent?.continuesRetry === true) {
       carryRepeats = true;
     }
     if (!carryRepeats) {
@@ -1156,6 +1162,15 @@ export default function (pi: ExtensionAPI) {
   // escalation context would tell a stronger teammate nothing. Other continuations keep the budget.
   pi.on("input", async (event, ctx) => {
     limitStopSteerSent = false;
+    // A streaming steer (interactive or extension) or streaming extension message runs inside the
+    // currently active run without spawning its own agent_start; never let it clobber carryRepeats
+    // or `task` for a deferred follow-up turn.
+    if (
+      event.streamingBehavior === "steer" ||
+      (event.source === "extension" && Boolean(event.streamingBehavior))
+    ) {
+      return;
+    }
     if (typeof event.text !== "string") {
       carryRepeats = true;
       continueWithPriorMutation = false;
