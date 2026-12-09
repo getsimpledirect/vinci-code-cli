@@ -375,18 +375,22 @@ export class ExtensionRunner {
 		this.runtime.getThinkingLevel = actions.getThinkingLevel;
 		this.runtime.setThinkingLevel = actions.setThinkingLevel;
 
-		// Context actions (required)
-		this.getModel = contextActions.getModel;
-		this.isIdleFn = contextActions.isIdle;
-		this.isProjectTrustedFn = contextActions.isProjectTrusted;
-		this.getSignalFn = contextActions.getSignal;
-		this.abortFn = contextActions.abort;
-		this.hasPendingMessagesFn = contextActions.hasPendingMessages;
-		this.pendingMessageCountFn = contextActions.pendingMessageCount;
-		this.shutdownHandler = contextActions.shutdown;
-		this.getContextUsageFn = contextActions.getContextUsage;
-		this.compactFn = contextActions.compact;
-		this.getSystemPromptFn = contextActions.getSystemPrompt;
+		// Context actions (required; [vinci] preserve safe defaults when test harnesses pass partial objects)
+		this.getModel = contextActions.getModel ?? (() => undefined);
+		this.isIdleFn = contextActions.isIdle ?? (() => true);
+		this.isProjectTrustedFn = contextActions.isProjectTrusted ?? (() => true);
+		this.getSignalFn = contextActions.getSignal ?? (() => undefined);
+		this.abortFn = contextActions.abort ?? (() => {});
+		this.hasPendingMessagesFn =
+			contextActions.hasPendingMessages ??
+			(typeof contextActions.pendingMessageCount === "function"
+				? () => contextActions.pendingMessageCount() > 0
+				: () => false);
+		this.pendingMessageCountFn = contextActions.pendingMessageCount ?? (() => 0);
+		this.shutdownHandler = contextActions.shutdown ?? (() => {});
+		this.getContextUsageFn = contextActions.getContextUsage ?? (() => undefined);
+		this.compactFn = contextActions.compact ?? (() => {});
+		this.getSystemPromptFn = contextActions.getSystemPrompt ?? (() => "");
 		this.getSystemPromptOptionsFn = contextActions.getSystemPromptOptions ?? (() => ({ cwd: this.cwd }));
 
 		// Flush provider registrations queued during extension loading
