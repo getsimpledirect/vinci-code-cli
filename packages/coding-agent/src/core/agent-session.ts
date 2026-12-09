@@ -339,10 +339,16 @@ export class AgentSession {
 	private _steeringMessages: string[] = [];
 	/** Parallel origins for pending steering messages so delivery identifies user vs extension inputs. */
 	private _steeringSources: InputSource[] = [];
+	/** Exact message object references matching _steeringMessages/_steeringSources to avoid identical-text collisions. */
+	private _steeringObjects: AgentMessage[] = [];
 	/** Tracks pending follow-up messages for UI display. Removed when delivered. */
 	private _followUpMessages: string[] = [];
 	/** Parallel origins for pending follow-up messages so delivery identifies user vs extension inputs. */
 	private _followUpSources: InputSource[] = [];
+	/** Exact message object references matching _followUpMessages/_followUpSources to avoid identical-text collisions. */
+	private _followUpObjects: AgentMessage[] = [];
+	/** Exact input origin for non-queued direct prompt messages dispatched by _runAgentPrompt. */
+	private _directPromptSources = new WeakMap<AgentMessage, InputSource>();
 	/** A capped prompt owns its pending fresh continue until the prompt settles. */
 	private _vinciPrompt?: { followUp?: VinciFreshFollowUp };
 	private _vinciActionLimitStop?: VinciActionLimitStop;
@@ -664,21 +670,42 @@ export class AgentSession {
 		let queuedInputSource: InputSource | undefined;
 		if (event.type === "message_start" && event.message.role === "user") {
 			this._overflowRecoveryAttempted = false;
-			const messageText = this._getUserMessageText(event.message);
-			if (messageText) {
-				// Check steering queue first
-				const steeringIndex = this._steeringMessages.indexOf(messageText);
-				if (steeringIndex !== -1) {
-					this._steeringMessages.splice(steeringIndex, 1);
-					queuedInputSource = this._steeringSources.splice(steeringIndex, 1)[0];
+			const isDirectPrompt = this._directPromptSources.has(event.message);
+			if (!isDirectPrompt) {
+				const steeringObjIndex = this._steeringObjects.indexOf(event.message);
+				if (steeringObjIndex !== -1) {
+					this._steeringMessages.splice(steeringObjIndex, 1);
+					queuedInputSource = this._steeringSources.splice(steeringObjIndex, 1)[0];
+					this._steeringObjects.splice(steeringObjIndex, 1);
 					this._emitQueueUpdate();
 				} else {
-					// Check follow-up queue
-					const followUpIndex = this._followUpMessages.indexOf(messageText);
-					if (followUpIndex !== -1) {
-						this._followUpMessages.splice(followUpIndex, 1);
-						queuedInputSource = this._followUpSources.splice(followUpIndex, 1)[0];
+					const followUpObjIndex = this._followUpObjects.indexOf(event.message);
+					if (followUpObjIndex !== -1) {
+						this._followUpMessages.splice(followUpObjIndex, 1);
+						queuedInputSource = this._followUpSources.splice(followUpObjIndex, 1)[0];
+						this._followUpObjects.splice(followUpObjIndex, 1);
 						this._emitQueueUpdate();
+					} else if (!this._directExtensionPromptPending) {
+						const messageText = this._getUserMessageText(event.message);
+						if (messageText) {
+							// Check steering queue first (legacy/external caller fallback)
+							const steeringIndex = this._steeringMessages.indexOf(messageText);
+							if (steeringIndex !== -1) {
+								this._steeringMessages.splice(steeringIndex, 1);
+								queuedInputSource = this._steeringSources.splice(steeringIndex, 1)[0];
+								this._steeringObjects.splice(steeringIndex, 1);
+								this._emitQueueUpdate();
+							} else {
+								// Check follow-up queue
+								const followUpIndex = this._followUpMessages.indexOf(messageText);
+								if (followUpIndex !== -1) {
+									this._followUpMessages.splice(followUpIndex, 1);
+									queuedInputSource = this._followUpSources.splice(followUpIndex, 1)[0];
+									this._followUpObjects.splice(followUpIndex, 1);
+									this._emitQueueUpdate();
+								}
+							}
+						}
 					}
 				}
 			}
@@ -941,13 +968,17 @@ export class AgentSession {
 			this._turnIndex++;
 		} else if (event.type === "message_start") {
 			let effectiveInputSource = queuedInputSource;
-			if (
-				effectiveInputSource === undefined &&
-				event.message.role === "user" &&
-				this._directExtensionPromptPending
-			) {
-				effectiveInputSource = "extension";
-				this._directExtensionPromptPending = false;
+			if (effectiveInputSource === undefined && event.message.role === "user") {
+				const directSource = this._directPromptSources.get(event.message);
+				if (directSource === "extension") {
+					effectiveInputSource = "extension";
+					this._directExtensionPromptPending = false;
+				} else if (directSource !== undefined) {
+					this._directExtensionPromptPending = false;
+				} else if (this._directExtensionPromptPending) {
+					effectiveInputSource = "extension";
+					this._directExtensionPromptPending = false;
+				}
 			}
 			const extensionEvent: MessageStartEvent = {
 				type: "message_start",
@@ -1332,6 +1363,12 @@ export class AgentSession {
 		const replacedFollowUp = this._vinciPrompt?.followUp;
 		this._vinciPrompt = prompt;
 		this._directExtensionPromptPending = source === "extension";
+		const resolvedDirectSource: InputSource = source ?? "interactive";
+		for (const msg of Array.isArray(messages) ? messages : [messages]) {
+			if (msg.role === "user") {
+				this._directPromptSources.set(msg, resolvedDirectSource);
+			}
+		}
 		let followUp: VinciFreshFollowUp | undefined;
 		try {
 			if (replacedFollowUp) this._emitQueueUpdate();
@@ -2189,18 +2226,20 @@ export class AgentSession {
 	 * Internal: Queue a steering message (already expanded, no extension command check).
 	 */
 	private _queueSteerSync(text: string, images?: ImageContent[], source: InputSource = "interactive"): void {
-		this._steeringMessages.push(text);
-		this._steeringSources.push(source);
-		this._emitQueueUpdate();
 		const content: (TextContent | ImageContent)[] = [{ type: "text", text }];
 		if (images) {
 			content.push(...images);
 		}
-		this.agent.steer({
+		const message: AgentMessage = {
 			role: "user",
 			content,
 			timestamp: Date.now(),
-		});
+		};
+		this._steeringMessages.push(text);
+		this._steeringSources.push(source);
+		this._steeringObjects.push(message);
+		this._emitQueueUpdate();
+		this.agent.steer(message);
 	}
 
 	private async _queueSteer(
@@ -2215,18 +2254,20 @@ export class AgentSession {
 	 * Internal: Queue a follow-up message (already expanded, no extension command check).
 	 */
 	private _queueFollowUpSync(text: string, images?: ImageContent[], source: InputSource = "interactive"): void {
-		this._followUpMessages.push(text);
-		this._followUpSources.push(source);
-		this._emitQueueUpdate();
 		const content: (TextContent | ImageContent)[] = [{ type: "text", text }];
 		if (images) {
 			content.push(...images);
 		}
-		this.agent.followUp({
+		const message: AgentMessage = {
 			role: "user",
 			content,
 			timestamp: Date.now(),
-		});
+		};
+		this._followUpMessages.push(text);
+		this._followUpSources.push(source);
+		this._followUpObjects.push(message);
+		this._emitQueueUpdate();
+		this.agent.followUp(message);
 	}
 
 	private async _queueFollowUp(
@@ -2367,8 +2408,10 @@ export class AgentSession {
 		if (!keepVinciFreshFollowUps && this._vinciPrompt) this._vinciPrompt.followUp = undefined;
 		this._steeringMessages = [];
 		this._steeringSources = [];
+		this._steeringObjects = [];
 		this._followUpMessages = [];
 		this._followUpSources = [];
+		this._followUpObjects = [];
 		for (const state of this._preflightStack) {
 			for (const entry of state.nested) {
 				if (!entry.consumed) {

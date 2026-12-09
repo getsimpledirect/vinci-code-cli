@@ -924,7 +924,7 @@ function isGuaranteedSilentSegment(segment: string, depth = 0): boolean {
   if (hasUnquotedShellMetaOrExpansion(trimmed)) return false;
   const words = shellWords(trimmed);
   if (!words || words.length === 0) return false;
-  return isSilentCdInvocation(words) || words[0] === "true" || words[0] === ":";
+  return words[0] === "true" || words[0] === ":";
 }
 
 function commandHasSingleOutputSed(command: string): boolean {
@@ -934,12 +934,23 @@ function commandHasSingleOutputSed(command: string): boolean {
   let sawReadOnlySed = false;
   for (const statement of statements) {
     if (statement.background) return false;
-    for (const { prevOp, segment } of statement.items) {
+    for (let index = 0; index < statement.items.length; index++) {
+      const { prevOp, segment } = statement.items[index]!;
       if (prevOp === "||") return false;
       if (isGuaranteedSilentSegment(segment)) continue;
       if (hasUnquotedShellMetaOrExpansion(segment)) return false;
       const words = shellWords(segment);
       if (!words || words.length === 0) return false;
+      // Only allow silent `cd` in a single-statement `&&` chain gating the subsequent command
+      // (so cd failure fails the whole tool call rather than emitting stderr before `; true`).
+      if (
+        statements.length === 1 &&
+        index < statement.items.length - 1 &&
+        statement.items[index + 1]!.prevOp === "&&" &&
+        isSilentCdInvocation(words)
+      ) {
+        continue;
+      }
       outputProducerCount += 1;
       if (outputProducerCount > 1) return false;
       const operands = words[0] === "sed" ? readOnlySedOperands(words) : undefined;
@@ -949,7 +960,15 @@ function commandHasSingleOutputSed(command: string): boolean {
   return outputProducerCount === 1 && sawReadOnlySed;
 }
 
-export function recordVinciSourceShellInspection(command: string, cwd?: string, output?: string): void {
+export function recordVinciSourceShellInspection(
+  command: string,
+  cwd?: string,
+  output?: string,
+  options?: { hasStdout?: boolean },
+): void {
+  // If execution attested zero non-whitespace stdout bytes, output came purely from stderr
+  // (e.g. failed cd/cat/sed masked by `; true`) and never inspected any source lines.
+  if (options?.hasStdout === false) return;
   const allowSedReads = hasNonEmptyShellReadOutput(output) && commandHasSingleOutputSed(command);
   for (const inspected of shellReadInspectionPaths(command, cwd, { allowSedReads })) {
     store.successfulShellInspectionPaths.push(inspected);

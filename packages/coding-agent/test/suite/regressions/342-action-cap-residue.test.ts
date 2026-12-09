@@ -2400,4 +2400,206 @@ describe("Issue #342: action-cap residue regressions", () => {
 		expect(attemptsAtMessageStart).toBe(2);
 		expect(getVinciAutomationStop().stopped).toBe(true);
 	});
+
+	it("(r12-F1) abandoned queued user continue cannot leak user provenance onto queued or direct extension sendUserMessage", async () => {
+		vi.stubEnv("VINCI_CODE", "1");
+		vi.stubEnv("VINCI_NO_TURNSTOP", "1");
+
+		// Subcase A: abandoned user follow-up ahead of an extension follow-up with identical text
+		// must not hijack source attribution via FIFO / string fallback (_followUpObjects identity).
+		const queuedHarness = await createHarness({
+			tools: [
+				{
+					name: "probe",
+					label: "probe",
+					description: "Probe during run",
+					parameters: { type: "object", properties: {} } as never,
+					async execute() {
+						await queuedHarness.session.followUp("continue", undefined, "interactive");
+						queuedHarness.session.agent.clearFollowUpQueue();
+						recordVinciMutation();
+						recordVinciVerification("node --test test/focused.test.mjs", false, "1 failed", true, "behavioral");
+						recordVinciVerificationRecovery();
+						recordVinciVerificationRecovery();
+						requestVinciAutomationStop("verification exhausted");
+						await queuedHarness.session.sendUserMessage("continue", { deliverAs: "followUp" });
+						return { content: [{ type: "text", text: "ok" }], details: {} };
+					},
+				},
+			],
+			initialActiveToolNames: ["probe"],
+			extensionFactories: [verification],
+			settings: { retry: { enabled: false }, compaction: { enabled: false } },
+		});
+		harnesses.push(queuedHarness);
+		await bindInteractive(queuedHarness);
+
+		queuedHarness.setResponses([
+			fauxAssistantMessage([fauxToolCall("probe", {}, { id: "queued-p1" })], { stopReason: "toolUse" }),
+			fauxAssistantMessage("Turn 1 after probe."),
+			fauxAssistantMessage("Extension followUp continue response."),
+		]);
+
+		let attemptsAtQueuedExtStart: number | undefined;
+		let stoppedAtQueuedExtStart: boolean | undefined;
+		const unsubQueued = queuedHarness.session.agent.subscribe((event) => {
+			if (event.type === "message_start" && event.message.role === "user") {
+				const text = (event.message.content as Array<{ type: string; text?: string }>)
+					.map((p) => p.text ?? "")
+					.join("");
+				if (text === "continue") {
+					const vs = getVinciVerificationState();
+					attemptsAtQueuedExtStart = vs.variant === "normal" ? vs.recoveryAttempts : -1;
+					stoppedAtQueuedExtStart = getVinciAutomationStop().stopped;
+				}
+			}
+		});
+		try {
+			await queuedHarness.session.prompt("Run turn 1 with stale interactive follow-up before extension followUp");
+			await queuedHarness.session.agent.waitForIdle();
+		} finally {
+			unsubQueued();
+		}
+		expect(attemptsAtQueuedExtStart).toBe(2);
+		expect(stoppedAtQueuedExtStart).toBe(true);
+		expect(queuedHarness.session.getFollowUpMessages()).toEqual(["continue"]);
+
+		// Subcase B: abandoned user follow-up on a finished run must not be consumed or leak source
+		// onto a subsequent direct idle extension sendUserMessage("continue") (_directPromptSources).
+		const directHarness = await createHarness({
+			tools: [
+				{
+					name: "probe",
+					label: "probe",
+					description: "Probe during run",
+					parameters: { type: "object", properties: {} } as never,
+					async execute() {
+						await directHarness.session.followUp("continue", undefined, "rpc");
+						directHarness.session.agent.clearFollowUpQueue();
+						return { content: [{ type: "text", text: "ok" }], details: {} };
+					},
+				},
+			],
+			initialActiveToolNames: ["probe"],
+			extensionFactories: [verification],
+			settings: { retry: { enabled: false }, compaction: { enabled: false } },
+		});
+		harnesses.push(directHarness);
+		await bindInteractive(directHarness);
+
+		directHarness.setResponses([
+			fauxAssistantMessage([fauxToolCall("probe", {}, { id: "direct-p1" })], { stopReason: "toolUse" }),
+			fauxAssistantMessage("Finished turn with orphaned session follow-up."),
+		]);
+
+		let attemptsAtExtensionStart: number | undefined;
+		let stoppedAtExtensionStart: boolean | undefined;
+		let watchingExtensionTurn = false;
+		let capturedFirst = false;
+		const unsubDirect = directHarness.session.agent.subscribe((event) => {
+			if (
+				watchingExtensionTurn &&
+				!capturedFirst &&
+				event.type === "message_start" &&
+				event.message.role === "user"
+			) {
+				const text = (event.message.content as Array<{ type: string; text?: string }>)
+					.map((p) => p.text ?? "")
+					.join("");
+				if (text === "continue") {
+					capturedFirst = true;
+					const vs = getVinciVerificationState();
+					attemptsAtExtensionStart = vs.variant === "normal" ? vs.recoveryAttempts : -1;
+					stoppedAtExtensionStart = getVinciAutomationStop().stopped;
+				}
+			}
+		});
+		try {
+			await directHarness.session.prompt("Run turn 1 with orphaned rpc follow-up");
+			await directHarness.session.agent.waitForIdle();
+			expect(directHarness.session.getFollowUpMessages()).toEqual(["continue"]);
+
+			directHarness.setResponses([fauxAssistantMessage("Idle after direct extension sendUserMessage.")]);
+			recordVinciMutation();
+			recordVinciVerification("node --test test/focused.test.mjs", false, "1 failed", true, "behavioral");
+			recordVinciVerificationRecovery();
+			recordVinciVerificationRecovery();
+			requestVinciAutomationStop("verification exhausted");
+			watchingExtensionTurn = true;
+			await directHarness.session.sendUserMessage("continue");
+		} finally {
+			unsubDirect();
+		}
+
+		expect(capturedFirst).toBe(true);
+		expect(stoppedAtExtensionStart).toBe(true);
+		expect(attemptsAtExtensionStart).toBe(2);
+		expect(directHarness.session.getFollowUpMessages()).toEqual(["continue"]);
+	});
+
+	it("(r12-F2) stderr-only bash execution exiting 0 and trailing failing cd do not satisfy source ownership", async () => {
+		resetVinciSourceOwnership();
+		const repo = createDisposableGitRepo();
+		const makeEditInput = (tag: string) => ({
+			path: "pkg/src/app.mjs",
+			edits: [{ oldText: "return a - b;", newText: `return a + b; // ${tag}` }],
+		});
+		try {
+			const f = createLoopbreakFixture(repo, { extraExtensions: [scope] });
+			await f.start("Inspect and fix pkg/src/app.mjs");
+			addVinciSourceOwnershipCandidates(["pkg/src/app.mjs"], repo);
+			const block1 = await f.call("edit", makeEditInput("probe-1"));
+			expect(block1?.block).toBe(true);
+			expect(block1?.reason ?? "").not.toContain("paused a repeated action");
+
+			const bashTool = createBashTool(repo);
+
+			// Real bash execution whose command produces stderr only while exiting 0 (hasStdout: false).
+			const stderrCmd = { command: "sed -n '1,10p' missing-file.mjs; true" };
+			expect(await f.call("bash", stderrCmd)).toBeUndefined();
+			const stderrResult = await bashTool.execute("bash-stderr-only", stderrCmd);
+			const stderrText = stderrResult.content
+				.filter((part): part is { type: "text"; text: string } => part.type === "text")
+				.map((part) => part.text)
+				.join("\n");
+			expect(stderrResult.details?.hasStdout).toBe(false);
+			await f.result("bash", stderrCmd, stderrText, false, stderrResult.details);
+			expect(pendingVinciSourceOwnershipPaths()).toEqual(["pkg/src/app.mjs"]);
+			const block2 = await f.call("edit", makeEditInput("probe-2"));
+			expect(block2?.block).toBe(true);
+			expect(block2?.reason ?? "").not.toContain("paused a repeated action");
+
+			// Real bash execution with a trailing failing `cd` masked by `; true`: multi-statement `cd`
+			// is no longer assumed silent or part of single-output sed.
+			const cdMaskCmd = { command: "cd pkg && sed -n '1,10p' src/app.mjs; cd missing-dir; true" };
+			expect(await f.call("bash", cdMaskCmd)).toBeUndefined();
+			const cdMaskResult = await bashTool.execute("bash-cd-masked", cdMaskCmd);
+			const cdMaskText = cdMaskResult.content
+				.filter((part): part is { type: "text"; text: string } => part.type === "text")
+				.map((part) => part.text)
+				.join("\n");
+			expect(cdMaskResult.details?.hasStdout).toBe(true);
+			await f.result("bash", cdMaskCmd, cdMaskText, false, cdMaskResult.details);
+			expect(pendingVinciSourceOwnershipPaths()).toEqual(["pkg/src/app.mjs"]);
+			const block3 = await f.call("edit", makeEditInput("probe-3"));
+			expect(block3?.block).toBe(true);
+			expect(block3?.reason ?? "").not.toContain("paused a repeated action");
+
+			// Positive control: a single-statement succeeding `cd && sed` satisfies ownership and unblocks edit.
+			const sedSuccessCmd = { command: "cd pkg && sed -n -e '1,10p' src/app.mjs" };
+			expect(await f.call("bash", sedSuccessCmd)).toBeUndefined();
+			const successResult = await bashTool.execute("bash-cd-sed-ok", sedSuccessCmd);
+			const successText = successResult.content
+				.filter((part): part is { type: "text"; text: string } => part.type === "text")
+				.map((part) => part.text)
+				.join("\n");
+			expect(successResult.details?.hasStdout).toBe(true);
+			await f.result("bash", sedSuccessCmd, successText, false, successResult.details);
+			expect(pendingVinciSourceOwnershipPaths()).toEqual([]);
+			expect(await f.call("edit", makeEditInput("probe-final"))).toBeUndefined();
+		} finally {
+			resetVinciSourceOwnership();
+			rmSync(repo, { recursive: true, force: true });
+		}
+	});
 });

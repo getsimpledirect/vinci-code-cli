@@ -861,7 +861,11 @@ export default function (pi: ExtensionAPI) {
             .map((part) => part.text)
             .join("\n")
         : "";
-      recordVinciSourceShellInspection(String(input.command ?? ""), ctx.cwd, output);
+      const detailsRecord = event.details as { hasStdout?: unknown; execution?: { hasStdout?: unknown } } | undefined;
+      const rawHasStdout =
+        typeof detailsRecord?.hasStdout === "boolean" ? detailsRecord.hasStdout : detailsRecord?.execution?.hasStdout;
+      const hasStdout = typeof rawHasStdout === "boolean" ? rawHasStdout : undefined;
+      recordVinciSourceShellInspection(String(input.command ?? ""), ctx.cwd, output, { hasStdout });
     }
 
     if (dependencyGuidanceSent || event.isError) return undefined;
