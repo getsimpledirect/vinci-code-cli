@@ -156,6 +156,7 @@ await emit(
   "message_start",
   {
     type: "message_start",
+    inputSource: "interactive",
     message: {
       role: "user",
       content: [{ type: "text", text: "Search the official installation documentation instead" }],

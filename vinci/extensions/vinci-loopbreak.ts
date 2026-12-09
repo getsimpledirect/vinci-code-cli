@@ -1101,10 +1101,7 @@ export default function (pi: ExtensionAPI) {
   // can silently buy another full tool budget after the original turn has already exhausted it.
   pi.on("agent_start", async (event) => {
     stopScheduled = false;
-    if (
-      (event as { autoContinuation?: unknown } | undefined)?.autoContinuation === true ||
-      (event as { continuesRetry?: unknown } | undefined)?.continuesRetry === true
-    ) {
+    if ((event as { autoContinuation?: unknown } | undefined)?.autoContinuation === true) {
       carryRepeats = true;
     }
     if (!carryRepeats) {
