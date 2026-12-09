@@ -855,7 +855,13 @@ export default function (pi: ExtensionAPI) {
       const path = normalizedProjectPath(String(input.path ?? input.file_path ?? ""), ctx.cwd);
       if (path && !INSTALLED_DEPENDENCY.test(path)) recordVinciSourceInspection(path, ctx.cwd);
     } else if (!event.isError && !resultTruncated && event.toolName === "bash") {
-      recordVinciSourceShellInspection(String(input.command ?? ""), ctx.cwd);
+      const output = Array.isArray(event.content)
+        ? event.content
+            .filter((part): part is { type: "text"; text: string } => part.type === "text" && typeof part.text === "string")
+            .map((part) => part.text)
+            .join("\n")
+        : "";
+      recordVinciSourceShellInspection(String(input.command ?? ""), ctx.cwd, output);
     }
 
     if (dependencyGuidanceSent || event.isError) return undefined;

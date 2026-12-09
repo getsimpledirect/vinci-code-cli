@@ -1411,17 +1411,20 @@ export default function (pi: ExtensionAPI) {
       (event.details !== null &&
         typeof event.details === "object" &&
         (event.details as { applied?: unknown }).applied === true);
-    const failed =
-      !crewWorkApplied ||
-      (!isVerificationCall(event.toolName, event.input) &&
-        (!!event.isError ||
-          /could not find the exact text|no changes|validation failed|overlap|must match exactly|didn'?t match|required propert/i.test(result) ||
-          /page doesn'?t exist|couldn'?t (?:read|reach|resolve)|took too long to load|resolves to an internal/i.test(result)));
     // A read-only shell command (git status, ls, cat) that fails changed nothing: it neither feeds nor resets the
     // edit-failure streak, so a later edit is not refused for it. It has its own bound below (READ_ONLY_ERROR_LIMIT).
+    // Plain-text edit/web failure heuristics must not treat successful read-only output (e.g. `git status`
+    // printing "no changes added to commit" or `cat` reading source) as a failed command.
     const readOnlyShell =
       event.toolName === "bash" &&
       isReadOnlyShellCommand(String((event.input as { command?: unknown }).command ?? ""), ctx.cwd);
+    const plainTextFailure =
+      !readOnlyShell &&
+      (/could not find the exact text|no changes|validation failed|overlap|must match exactly|didn'?t match|required propert/i.test(result) ||
+        /page doesn'?t exist|couldn'?t (?:read|reach|resolve)|took too long to load|resolves to an internal/i.test(result));
+    const failed =
+      !crewWorkApplied ||
+      (!isVerificationCall(event.toolName, event.input) && (!!event.isError || plainTextFailure));
     if (readOnlyShell && failed) {
       readOnlyFailStreak++;
     } else {

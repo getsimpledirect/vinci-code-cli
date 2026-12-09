@@ -318,6 +318,7 @@ interface FallbackShellStatement {
 interface PendingHeredoc {
   delimiter: string;
   stripLeadingTabs: boolean;
+  quoted: boolean;
 }
 
 function parseHeredocOperator(
@@ -327,6 +328,7 @@ function parseHeredocOperator(
   let cursor = operatorStart + 2;
   let operatorText = "<<";
   let stripLeadingTabs = false;
+  let quoted = false;
   if (command[cursor] === "-") {
     stripLeadingTabs = true;
     operatorText += "-";
@@ -340,6 +342,7 @@ function parseHeredocOperator(
   while (cursor < command.length) {
     const ch = command[cursor];
     if (ch === "'" || ch === '"') {
+      quoted = true;
       const q = ch;
       operatorText += q;
       cursor++;
@@ -358,6 +361,7 @@ function parseHeredocOperator(
       continue;
     }
     if (ch === "\\") {
+      quoted = true;
       if (cursor + 1 >= command.length || command[cursor + 1] === "\n") return undefined;
       operatorText += command[cursor] + command[cursor + 1];
       delimiter += command[cursor + 1];
@@ -370,7 +374,7 @@ function parseHeredocOperator(
     cursor++;
   }
   if (!delimiter) return undefined;
-  return { operatorText, nextIndex: cursor, spec: { delimiter, stripLeadingTabs } };
+  return { operatorText, nextIndex: cursor, spec: { delimiter, stripLeadingTabs, quoted } };
 }
 
 const GIT_SAFE_NO_ARG_FLAGS = new Set([
@@ -434,7 +438,7 @@ export function readOnlyGitSubcommand(words: readonly string[]): string | undefi
   return undefined;
 }
 
-/** Quote-aware splitter for `;`, `&&`, `||`, and `|` pipeline/list operators. Returns undefined on unclosed quotes. */
+/** Quote-aware splitter for `;`, `\n`, standalone `&`, `&&`, `||`, and `|` operators. Returns undefined on unclosed quotes. */
 export function splitQuotedShellSegments(command: string): string[] | undefined {
   const segments: string[] = [];
   let quote: "'" | '"' | null = null;
@@ -461,16 +465,23 @@ export function splitQuotedShellSegments(command: string): string[] | undefined 
       quote = ch;
       continue;
     }
-    if (ch === ";") {
+    if (ch === ";" || ch === "\n") {
       segments.push(command.slice(start, index));
       start = index + 1;
       continue;
     }
-    if (ch === "&" && command[index + 1] === "&") {
-      segments.push(command.slice(start, index));
-      index++;
-      start = index + 1;
-      continue;
+    if (ch === "&") {
+      if (command[index + 1] === "&") {
+        segments.push(command.slice(start, index));
+        index++;
+        start = index + 1;
+        continue;
+      }
+      if (command[index - 1] !== ">" && command[index - 1] !== "<" && command[index + 1] !== ">") {
+        segments.push(command.slice(start, index));
+        start = index + 1;
+        continue;
+      }
     }
     if (ch === "|") {
       segments.push(command.slice(start, index));
@@ -525,16 +536,28 @@ function splitFallbackShellStatements(command: string): FallbackShellStatement[]
     let cursor = bodyStartIndex;
     while (pendingHeredocs.length > 0) {
       if (cursor > command.length) return undefined;
-      const lineEnd = command.indexOf("\n", cursor);
-      const rawLine = lineEnd === -1 ? command.slice(cursor) : command.slice(cursor, lineEnd);
-      const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
       const spec = pendingHeredocs[0];
-      const normalized = spec.stripLeadingTabs ? line.replace(/^\t+/, "") : line;
+      let logicalLine = "";
+      let finishedAtEof = false;
+      while (true) {
+        const lineEnd = command.indexOf("\n", cursor);
+        const rawLine = lineEnd === -1 ? command.slice(cursor) : command.slice(cursor, lineEnd);
+        const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+        const hasNewline = lineEnd !== -1;
+        cursor = hasNewline ? lineEnd + 1 : command.length;
+        if (hasNewline && !spec.quoted && countPrecedingBackslashes(line, line.length) % 2 === 1) {
+          logicalLine += line.slice(0, -1);
+          continue;
+        }
+        logicalLine += line;
+        finishedAtEof = !hasNewline;
+        break;
+      }
+      const normalized = spec.stripLeadingTabs ? logicalLine.replace(/^\t+/, "") : logicalLine;
       if (normalized === spec.delimiter) pendingHeredocs.shift();
-      if (lineEnd === -1) {
+      if (finishedAtEof) {
         return pendingHeredocs.length === 0 ? command.length : undefined;
       }
-      cursor = lineEnd + 1;
     }
     return cursor - 1;
   };
@@ -654,11 +677,17 @@ function splitFallbackShellStatements(command: string): FallbackShellStatement[]
   return statements;
 }
 
+function hasNonEmptyShellReadOutput(output: string | undefined): boolean {
+  if (output === undefined || output === "(no output)") return false;
+  return output.split(/\r?\n/).some((line) => line.trim().length > 0);
+}
+
 function addShellSegmentReadPaths(
   words: readonly string[],
   dirPrefix: string | null,
   cwd: string | undefined,
   addPath: (resolved: string) => void,
+  allowSedReads = true,
 ): void {
   const executable = words[0];
   if (executable === "cat") {
@@ -667,6 +696,7 @@ function addShellSegmentReadPaths(
       if (resolved) addPath(resolved);
     }
   } else if (executable === "sed") {
+    if (!allowSedReads) return;
     const operands = readOnlySedOperands(words);
     if (!operands) return;
     for (const operand of operands) {
@@ -681,7 +711,11 @@ const COMPOUND_OPEN_KEYWORDS = new Set(["if", "while", "until", "for", "select",
 const COMPOUND_MID_KEYWORDS = new Set(["then", "elif", "else", "do", "in"]);
 const COMPOUND_CLOSE_KEYWORDS = new Set(["fi", "done", "esac"]);
 
-function completeShellInspectionPaths(command: string, cwd?: string): string[] {
+function completeShellInspectionPaths(
+  command: string,
+  cwd?: string,
+  options?: { allowSedReads?: boolean },
+): string[] {
   const paths: string[] = [];
   let dirPrefix: string | null = "";
   let compoundDepth = 0;
@@ -756,7 +790,13 @@ function completeShellInspectionPaths(command: string, cwd?: string): string[] {
         continue;
       }
       if (!isGuaranteedIfOuterExitsZero) continue;
-      addShellSegmentReadPaths(words, dirPrefix, cwd, (resolved) => paths.push(resolved));
+      addShellSegmentReadPaths(
+        words,
+        dirPrefix,
+        cwd,
+        (resolved) => paths.push(resolved),
+        options?.allowSedReads ?? true,
+      );
     }
     if (inOrBranch || conditionalCd) {
       dirPrefix = null;
@@ -765,9 +805,13 @@ function completeShellInspectionPaths(command: string, cwd?: string): string[] {
   return paths;
 }
 
-function shellReadInspectionPaths(command: string, cwd?: string): string[] {
+function shellReadInspectionPaths(
+  command: string,
+  cwd?: string,
+  options?: { allowSedReads?: boolean },
+): string[] {
   const segments = safeAndChainSegments(command);
-  if (!segments) return Array.from(new Set<string>(completeShellInspectionPaths(command, cwd)));
+  if (!segments) return Array.from(new Set<string>(completeShellInspectionPaths(command, cwd, options)));
   const paths = new Set<string>();
   let dirPrefix: string | null = "";
   for (const segment of segments) {
@@ -777,7 +821,13 @@ function shellReadInspectionPaths(command: string, cwd?: string): string[] {
       dirPrefix = nextDirPrefixAfterCd(dirPrefix, words);
       continue;
     }
-    addShellSegmentReadPaths(words, dirPrefix, cwd, (resolved) => paths.add(resolved));
+    addShellSegmentReadPaths(
+      words,
+      dirPrefix,
+      cwd,
+      (resolved) => paths.add(resolved),
+      options?.allowSedReads ?? true,
+    );
   }
   return Array.from(paths);
 }
@@ -813,8 +863,9 @@ export function recordVinciSourceInspection(path: string, cwd?: string): void {
   }
 }
 
-export function recordVinciSourceShellInspection(command: string, cwd?: string): void {
-  for (const inspected of shellReadInspectionPaths(command, cwd)) {
+export function recordVinciSourceShellInspection(command: string, cwd?: string, output?: string): void {
+  const allowSedReads = hasNonEmptyShellReadOutput(output);
+  for (const inspected of shellReadInspectionPaths(command, cwd, { allowSedReads })) {
     store.successfulShellInspectionPaths.push(inspected);
     if (store.successfulShellInspectionPaths.length > 24) store.successfulShellInspectionPaths.shift();
     for (const candidate of store.candidates) {

@@ -32,6 +32,7 @@ import loopbreak, {
 import receipt from "../../../../../vinci/extensions/vinci-receipt.ts";
 import renderExtension from "../../../../../vinci/extensions/vinci-render.ts";
 import scope from "../../../../../vinci/extensions/vinci-scope.ts";
+import todo from "../../../../../vinci/extensions/vinci-todo.ts";
 import { bashLooksMutating } from "../../../../../vinci/extensions/vinci-undo.ts";
 import verification from "../../../../../vinci/extensions/vinci-verification.ts";
 import type { ToolDefinition } from "../../../src/core/extensions/types.ts";
@@ -1005,10 +1006,11 @@ describe("Issue #342: action-cap residue regressions", () => {
 		for (const fn of handlers.input ?? []) {
 			await fn({ text: "continue", source: "interactive", streamingBehavior: "followUp" }, ctx);
 		}
-		expect(getVinciAutomationStop().stopped).toBe(false);
+		expect(getVinciAutomationStop().stopped).toBe(true);
 		for (const fn of handlers.message_start ?? []) {
 			await fn({ message: { role: "user", content: [{ type: "text", text: "continue" }] } }, ctx);
 		}
+		expect(getVinciAutomationStop().stopped).toBe(false);
 		const afterMidStream = getVinciVerificationState();
 		expect(afterMidStream.variant === "normal" ? afterMidStream.status : "none").toBe("failed");
 		expect(afterMidStream.variant === "normal" ? afterMidStream.recoveryAttempts : -1).toBe(0);
@@ -1898,5 +1900,310 @@ describe("Issue #342: action-cap residue regressions", () => {
 		for (const fn of s2.handlers.input ?? []) await fn({ text: "continue", source: "interactive" }, s2.ctx);
 		const afterContinue = getVinciVerificationState();
 		expect(afterContinue.variant === "normal" ? afterContinue.recoveryAttempts : -1).toBe(0);
+	});
+
+	it("(r10-F1) unquoted heredoc line continuation keeps EOF open while quoted delimiter closes on EOF", async () => {
+		vi.stubEnv("VINCI_CODE", "1");
+		const repo = createDisposableGitRepo();
+		tempDirs.push(repo);
+		mkdirSync(join(repo, "src"), { recursive: true });
+		writeFileSync(join(repo, "src", "app.mjs"), "export const x = 1;\n", "utf8");
+		execFileSync("git", ["add", "src/app.mjs"], { cwd: repo, stdio: "ignore" });
+		execFileSync("git", ["commit", "-m", "add src/app.mjs"], { cwd: repo, stdio: "ignore" });
+
+		const f = createLoopbreakFixture(repo, {
+			beforeExtensions: [scope as unknown as (pi: never) => void],
+			extraCtx: { hasUI: false },
+		});
+		await f.start("Fix bug safely");
+		addVinciSourceOwnershipCandidates(["src/app.mjs"]);
+
+		const continuedUnquoted = { command: ": <<EOF\nprefix\\\nEOF\ncat src/app.mjs\nEOF" };
+		expect(await f.call("bash", continuedUnquoted)).toBeUndefined();
+		await f.result("bash", continuedUnquoted, "", false);
+		expect(pendingVinciSourceOwnershipPaths()).toEqual(["src/app.mjs"]);
+
+		// Quoted heredoc does NOT perform backslash-newline joining: first EOF closes the heredoc,
+		// so the following cat runs for real and credits ownership.
+		const continuedQuoted = { command: ": <<'EOF'\nprefix\\\nEOF\ncat src/app.mjs" };
+		expect(await f.call("bash", continuedQuoted)).toBeUndefined();
+		await f.result("bash", continuedQuoted, "export const x = 1;\n", false);
+		expect(pendingVinciSourceOwnershipPaths()).toEqual([]);
+
+		// Unquoted split delimiter `EO\` + `\n` + `F` also closes the heredoc as in Bash.
+		addVinciSourceOwnershipCandidates(["src/app.mjs"]);
+		const splitDelimiter = { command: ": <<EOF\nEO\\\nF\ncat src/app.mjs" };
+		expect(await f.call("bash", splitDelimiter)).toBeUndefined();
+		await f.result("bash", splitDelimiter, "export const x = 1;\n", false);
+		expect(pendingVinciSourceOwnershipPaths()).toEqual([]);
+	});
+
+	it("(r10-F2) sed ownership read requires at least one non-empty stdout line", async () => {
+		vi.stubEnv("VINCI_CODE", "1");
+		const repo = createDisposableGitRepo();
+		tempDirs.push(repo);
+		mkdirSync(join(repo, "src"), { recursive: true });
+		writeFileSync(join(repo, "src", "app.mjs"), "export const x = 1;\n", "utf8");
+		execFileSync("git", ["add", "src/app.mjs"], { cwd: repo, stdio: "ignore" });
+		execFileSync("git", ["commit", "-m", "add src/app.mjs"], { cwd: repo, stdio: "ignore" });
+
+		const f = createLoopbreakFixture(repo, {
+			beforeExtensions: [scope as unknown as (pi: never) => void],
+			extraCtx: { hasUI: false },
+		});
+		await f.start("Fix bug safely");
+		addVinciSourceOwnershipCandidates(["src/app.mjs"]);
+
+		const emptyRangeSed = { command: "sed -n '999999p' src/app.mjs" };
+		expect(await f.call("bash", emptyRangeSed)).toBeUndefined();
+		await f.result("bash", emptyRangeSed, "(no output)", false);
+		expect(pendingVinciSourceOwnershipPaths()).toEqual(["src/app.mjs"]);
+
+		await f.result("bash", emptyRangeSed, "   \n  ", false);
+		expect(pendingVinciSourceOwnershipPaths()).toEqual(["src/app.mjs"]);
+
+		const validRangeSed = { command: "sed -n '1,5p' src/app.mjs" };
+		expect(await f.call("bash", validRangeSed)).toBeUndefined();
+		await f.result("bash", validRangeSed, "export const x = 1;\n", false);
+		expect(pendingVinciSourceOwnershipPaths()).toEqual([]);
+	});
+
+	it("(r10-F3) splits newline and standalone & in bashLooksMutating while keeping fd redirects", async () => {
+		vi.stubEnv("VINCI_CODE", "1");
+		const repo = createDisposableGitRepo();
+		tempDirs.push(repo);
+
+		expect(bashLooksMutating("git --no-pager status\ntouch notes.txt")).toBe(true);
+		expect(bashLooksMutating("git --no-pager status & touch notes.txt")).toBe(true);
+		expect(bashLooksMutating("git --no-pager status >&2")).toBe(false);
+		expect(bashLooksMutating("git --no-pager status\ncat pkg/src/app.mjs")).toBe(false);
+
+		const f = createLoopbreakFixture(repo);
+		await f.start("Inspect and update files");
+		const failingCat = { command: "cat pkg/src/app.mjs --nonexistent" };
+		expect(await f.call("bash", failingCat)).toBeUndefined();
+		await f.result("bash", failingCat, "cat: --nonexistent: No such file or directory", true);
+
+		const mixedNewlineMutation = { command: "git --no-pager status\ntouch notes.txt" };
+		expect(await f.call("bash", mixedNewlineMutation)).toBeUndefined();
+		await f.result("bash", mixedNewlineMutation, "", false);
+
+		// Clearing failedReadOnlyShellCalls after the bash mutation lets the read retry run again.
+		expect(await f.call("bash", failingCat)).toBeUndefined();
+	});
+
+	it("(r10-F4) successful read-only shell output containing 'no changes' does not latch failed-read guard", async () => {
+		vi.stubEnv("VINCI_CODE", "1");
+		const repo = createDisposableGitRepo();
+		tempDirs.push(repo);
+		writeFileSync(join(repo, "pkg", "src", "app.mjs"), "// no changes needed\nexport const x = 1;\n", "utf8");
+		execFileSync("git", ["add", "pkg/src/app.mjs"], { cwd: repo, stdio: "ignore" });
+		execFileSync("git", ["commit", "-m", "update app"], { cwd: repo, stdio: "ignore" });
+
+		const f = createLoopbreakFixture(repo);
+		await f.start("Check repo status and inspect source");
+
+		const statusCmd = { command: "git status" };
+		expect(await f.call("bash", statusCmd)).toBeUndefined();
+		await f.result("bash", statusCmd, "On branch main\nno changes added to commit", false);
+		expect(await f.call("bash", statusCmd)).toBeUndefined();
+
+		const catCmd = { command: "cat pkg/src/app.mjs" };
+		expect(await f.call("bash", catCmd)).toBeUndefined();
+		await f.result("bash", catCmd, "// no changes needed\nexport const x = 1;\n", false);
+		expect(await f.call("bash", catCmd)).toBeUndefined();
+
+		// Negative control: an actual failing read-only shell command (isError: true) still latches immediately.
+		const failingCat = { command: "cat pkg/src/app.mjs --missing" };
+		expect(await f.call("bash", failingCat)).toBeUndefined();
+		await f.result("bash", failingCat, "cat: --missing: No such file or directory", true);
+		expect((await f.call("bash", failingCat))?.block).toBe(true);
+	});
+
+	it("(r10-F5) queued streaming followUp keeps automation stop frozen until message_start delivery", async () => {
+		vi.stubEnv("VINCI_CODE", "1");
+		vi.stubEnv("VINCI_NO_TURNSTOP", "1");
+
+		let observedStoppedWhenQueued: boolean | undefined;
+		let blockedWhileQueued: boolean | undefined;
+		let observedStoppedOnFollowUpTurn: boolean | undefined;
+
+		const harness = await createHarness({
+			tools: [
+				{
+					name: "probe",
+					label: "probe",
+					description: "Probe stop state while streaming",
+					parameters: { type: "object", properties: {} } as never,
+					async execute() {
+						return { content: [{ type: "text", text: "probed" }], details: {} };
+					},
+				},
+				{
+					name: "edit",
+					label: "edit",
+					description: "Edit a file",
+					parameters: { type: "object", properties: { path: { type: "string" } } } as never,
+					async execute() {
+						return { content: [{ type: "text", text: "edited" }], details: {} };
+					},
+				},
+			],
+			initialActiveToolNames: ["probe", "edit"],
+			extensionFactories: [verification, todo],
+			settings: { retry: { enabled: false }, compaction: { enabled: false } },
+		});
+		harnesses.push(harness);
+		await bindInteractive(harness);
+
+		harness.setResponses([
+			fauxAssistantMessage([fauxToolCall("probe", {}, { id: "p-1" })], { stopReason: "toolUse" }),
+			fauxAssistantMessage([fauxToolCall("edit", { path: "src/app.mjs" }, { id: "e-queued" })], {
+				stopReason: "toolUse",
+			}),
+			fauxAssistantMessage("Stopped before follow-up."),
+			fauxAssistantMessage([fauxToolCall("edit", { path: "src/app.mjs" }, { id: "e-delivered" })], {
+				stopReason: "toolUse",
+			}),
+			fauxAssistantMessage("Completed after follow-up delivery."),
+		]);
+
+		let queued = false;
+		const unsub = harness.session.agent.subscribe(async (event) => {
+			if (event.type === "tool_execution_end" && event.toolCallId === "p-1" && !queued) {
+				queued = true;
+				requestVinciAutomationStop("pre-cap firm stop");
+				await harness.session.prompt("continue", { source: "interactive", streamingBehavior: "followUp" });
+				observedStoppedWhenQueued = getVinciAutomationStop().stopped;
+			}
+			if (event.type === "tool_execution_end" && event.toolCallId === "e-queued") {
+				blockedWhileQueued = event.isError;
+			}
+			if (event.type === "message_start" && event.message.role === "user") {
+				const text = (event.message.content as Array<{ type: string; text?: string }>)
+					.map((p) => p.text ?? "")
+					.join("");
+				if (text === "continue") {
+					observedStoppedOnFollowUpTurn = getVinciAutomationStop().stopped;
+				}
+			}
+		});
+
+		try {
+			await harness.session.prompt("Start initial task");
+		} finally {
+			unsub();
+		}
+
+		expect(observedStoppedWhenQueued).toBe(true);
+		expect(blockedWhileQueued).toBe(true);
+		expect(observedStoppedOnFollowUpTurn).toBe(false);
+	});
+
+	it("(r10-F6) RPC followUp delivers through message_start to clear stop and reset exhausted verifier", async () => {
+		vi.stubEnv("VINCI_CODE", "1");
+		vi.stubEnv("VINCI_NO_TURNSTOP", "1");
+
+		let observedStoppedWhileQueued: boolean | undefined;
+		let attemptsAfterFollowUpDelivery: number | undefined;
+		let statusAfterFollowUpDelivery: string | undefined;
+
+		const harness = await createHarness({
+			tools: [
+				{
+					name: "probe",
+					label: "probe",
+					description: "Probe during run",
+					parameters: { type: "object", properties: {} } as never,
+					async execute() {
+						return { content: [{ type: "text", text: "ok" }], details: {} };
+					},
+				},
+			],
+			initialActiveToolNames: ["probe"],
+			extensionFactories: [verification],
+			settings: { retry: { enabled: false }, compaction: { enabled: false } },
+		});
+		harnesses.push(harness);
+		await bindInteractive(harness);
+
+		harness.setResponses([
+			fauxAssistantMessage([fauxToolCall("probe", {}, { id: "rpc-p1" })], { stopReason: "toolUse" }),
+			fauxAssistantMessage("Waiting on RPC follow-up."),
+			fauxAssistantMessage("Continued after RPC follow-up."),
+		]);
+
+		let queuedRpcFollowUp = false;
+		let queuedExtensionFollowUp = false;
+		const unsub = harness.session.agent.subscribe(async (event) => {
+			if (event.type === "tool_execution_end" && event.toolCallId === "rpc-p1" && !queuedRpcFollowUp) {
+				queuedRpcFollowUp = true;
+				recordVinciMutation();
+				recordVinciVerification("node --test test/focused.test.mjs", false, "1 failed", true, "behavioral");
+				recordVinciVerificationRecovery();
+				recordVinciVerificationRecovery();
+				requestVinciAutomationStop("verification exhausted");
+				await harness.session.followUp("continue", undefined, "rpc");
+				observedStoppedWhileQueued = getVinciAutomationStop().stopped;
+			}
+			if (event.type === "message_start" && event.message.role === "user") {
+				const text = (event.message.content as Array<{ type: string; text?: string }>)
+					.map((p) => p.text ?? "")
+					.join("");
+				if (text === "continue") {
+					const vs = getVinciVerificationState();
+					attemptsAfterFollowUpDelivery = vs.variant === "normal" ? vs.recoveryAttempts : -1;
+					statusAfterFollowUpDelivery = vs.status;
+				}
+			}
+		});
+
+		try {
+			await harness.session.prompt("Initial work");
+		} finally {
+			unsub();
+		}
+
+		expect(observedStoppedWhileQueued).toBe(true);
+		expect(getVinciAutomationStop().stopped).toBe(false);
+		expect(attemptsAfterFollowUpDelivery).toBe(0);
+		expect(statusAfterFollowUpDelivery).toBe("failed");
+
+		// Negative control: extension-originated follow-up via sendUserMessage must NOT clear stop or reset exhausted recovery.
+		harness.setResponses([
+			fauxAssistantMessage([fauxToolCall("probe", {}, { id: "ext-p1" })], { stopReason: "toolUse" }),
+			fauxAssistantMessage("Waiting on extension follow-up."),
+			fauxAssistantMessage("After extension follow-up."),
+		]);
+		let attemptsAfterExtensionDelivery: number | undefined;
+		let stoppedAfterExtensionDelivery: boolean | undefined;
+		const unsubExt = harness.session.agent.subscribe(async (event) => {
+			if (event.type === "tool_execution_end" && event.toolCallId === "ext-p1" && !queuedExtensionFollowUp) {
+				queuedExtensionFollowUp = true;
+				recordVinciMutation();
+				recordVinciVerification("node --test test/focused.test.mjs", false, "1 failed", true, "behavioral");
+				recordVinciVerificationRecovery();
+				recordVinciVerificationRecovery();
+				requestVinciAutomationStop("verification exhausted");
+				await harness.session.sendUserMessage("continue", { deliverAs: "followUp" });
+			}
+			if (event.type === "message_start" && event.message.role === "user") {
+				const text = (event.message.content as Array<{ type: string; text?: string }>)
+					.map((p) => p.text ?? "")
+					.join("");
+				if (text === "continue") {
+					const vs = getVinciVerificationState();
+					attemptsAfterExtensionDelivery = vs.variant === "normal" ? vs.recoveryAttempts : -1;
+					stoppedAfterExtensionDelivery = getVinciAutomationStop().stopped;
+				}
+			}
+		});
+		try {
+			await harness.session.prompt("Second task");
+		} finally {
+			unsubExt();
+		}
+		expect(stoppedAfterExtensionDelivery).toBe(true);
+		expect(attemptsAfterExtensionDelivery).toBe(2);
 	});
 });

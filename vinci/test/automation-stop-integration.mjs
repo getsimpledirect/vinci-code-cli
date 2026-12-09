@@ -147,7 +147,26 @@ await emit(
   },
   context,
 );
-check("a user follow-up submitted during streaming releases the bounded stop immediately", !control.getVinciAutomationStop().stopped);
+check(
+  "a user follow-up submitted during streaming keeps the bounded stop active until delivery",
+  control.getVinciAutomationStop().stopped,
+);
+await emit(
+  verificationHarness.handlers,
+  "message_start",
+  {
+    type: "message_start",
+    message: {
+      role: "user",
+      content: [{ type: "text", text: "Search the official installation documentation instead" }],
+    },
+  },
+  context,
+);
+check(
+  "delivering a queued user follow-up releases the bounded stop at message_start",
+  !control.getVinciAutomationStop().stopped,
+);
 
 control.requestVinciAutomationStop("loop breaker stopped the next turn");
 await emit(

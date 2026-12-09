@@ -2570,23 +2570,26 @@ export default function (pi: ExtensionAPI) {
 
   pi.on("input", async (event, ctx) => {
     const wasStopped = getVinciAutomationStop().stopped;
-    if (event.source !== "extension") clearVinciAutomationStop();
     if (event.streamingBehavior && event.source !== "extension" && event.text.trim()) {
       queuedUserInputs.push({ text: event.text, wasStopped });
       return;
     }
     if (!event.streamingBehavior && event.source !== "extension") {
+      clearVinciAutomationStop();
       await applyUserPromptVerificationBoundary(event.text ?? "", ctx.cwd, wasStopped);
     }
   });
 
   pi.on("message_start", async (event, ctx) => {
-    if (event.message.role !== "user" || queuedUserInputs.length === 0) return;
+    if (event.message.role !== "user") return;
     const text = userMessageText(event.message.content);
     const index = queuedUserInputs.findIndex((queued) => queued.text === text);
-    if (index === -1) return;
-    const [queued] = queuedUserInputs.splice(index, 1);
-    const wasStopped = queued.wasStopped || getVinciAutomationStop().stopped;
+    const inputSource = (event as { inputSource?: string }).inputSource;
+    const isUserQueuedDelivery =
+      index !== -1 || (inputSource !== undefined && inputSource !== "extension" && text.trim().length > 0);
+    if (!isUserQueuedDelivery) return;
+    const queued = index !== -1 ? queuedUserInputs.splice(index, 1)[0] : undefined;
+    const wasStopped = Boolean(queued?.wasStopped) || getVinciAutomationStop().stopped;
     clearVinciAutomationStop();
     await applyUserPromptVerificationBoundary(text, ctx.cwd, wasStopped);
   });

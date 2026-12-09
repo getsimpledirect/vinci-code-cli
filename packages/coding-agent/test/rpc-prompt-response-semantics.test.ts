@@ -17,7 +17,7 @@ import { ModelRegistry } from "../src/core/model-registry.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
 import { runRpcMode } from "../src/modes/rpc/rpc-mode.ts";
-import { createTestResourceLoader } from "./utilities.ts";
+import { createTestExtensionsResult, createTestResourceLoader } from "./utilities.ts";
 
 const rpcIo = vi.hoisted(() => ({
 	outputLines: [] as string[],
@@ -95,10 +95,15 @@ function sleep(ms: number): Promise<void> {
 	return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function createRuntimeHost(options: { withAuth: boolean; responseDelayMs: number; model?: Model<any> }): {
+async function createRuntimeHost(options: {
+	withAuth: boolean;
+	responseDelayMs: number;
+	model?: Model<any>;
+	extensions?: Array<Parameters<typeof createTestExtensionsResult>[0][number]>;
+}): Promise<{
 	runtimeHost: AgentSessionRuntime;
 	cleanup: () => Promise<void>;
-} {
+}> {
 	const tempDir = join(tmpdir(), `pi-rpc-prompt-${Date.now()}-${Math.random().toString(36).slice(2)}`);
 	mkdirSync(tempDir, { recursive: true });
 
@@ -134,13 +139,16 @@ function createRuntimeHost(options: { withAuth: boolean; responseDelayMs: number
 		authStorage.setRuntimeApiKey("anthropic", "test-key");
 	}
 
+	const extensionsResult = options.extensions
+		? await createTestExtensionsResult(options.extensions, tempDir)
+		: undefined;
 	const session = new AgentSession({
 		agent,
 		sessionManager,
 		settingsManager,
 		cwd: tempDir,
 		modelRegistry,
-		resourceLoader: createTestResourceLoader(),
+		resourceLoader: createTestResourceLoader({ extensionsResult }),
 	});
 
 	const runtimeHost = {
@@ -170,14 +178,19 @@ function createRuntimeHost(options: { withAuth: boolean; responseDelayMs: number
 	};
 }
 
-async function startRpcMode(options: { withAuth: boolean; responseDelayMs: number; model?: Model<any> }): Promise<{
+async function startRpcMode(options: {
+	withAuth: boolean;
+	responseDelayMs: number;
+	model?: Model<any>;
+	extensions?: Array<Parameters<typeof createTestExtensionsResult>[0][number]>;
+}): Promise<{
 	lineHandler: (line: string) => void;
 	cleanup: () => Promise<void>;
 }> {
 	rpcIo.outputLines = [];
 	rpcIo.lineHandler = undefined;
 
-	const { runtimeHost, cleanup } = createRuntimeHost(options);
+	const { runtimeHost, cleanup } = await createRuntimeHost(options);
 	void runRpcMode(runtimeHost);
 	await vi.waitFor(() => expect(rpcIo.lineHandler).toBeDefined());
 
@@ -300,6 +313,51 @@ describe("RPC prompt response semantics", () => {
 			});
 
 			await sleep(150);
+		} finally {
+			await cleanup();
+		}
+	});
+
+	it("delivers rpc follow_up and steer messages with inputSource: rpc at message_start", async () => {
+		const deliveredSources: Array<{ text: string; inputSource?: string }> = [];
+		const { lineHandler, cleanup } = await startRpcMode({
+			withAuth: true,
+			responseDelayMs: 60,
+			extensions: [
+				(pi) => {
+					pi.on("message_start", async (event) => {
+						if (event.message.role !== "user") return;
+						const content = event.message.content;
+						const text =
+							typeof content === "string"
+								? content
+								: content
+										.filter((part): part is { type: "text"; text: string } => part.type === "text")
+										.map((part) => part.text)
+										.join("");
+						deliveredSources.push({ text, inputSource: event.inputSource });
+					});
+				},
+			],
+		});
+
+		try {
+			lineHandler(JSON.stringify({ id: "p-start", type: "prompt", message: "Start" }));
+			await vi.waitFor(() => {
+				expect(getPromptResponses(rpcIo.outputLines, "p-start")).toHaveLength(1);
+			});
+
+			lineHandler(JSON.stringify({ id: "f-rpc", type: "follow_up", message: "continue" }));
+			lineHandler(JSON.stringify({ id: "s-rpc", type: "steer", message: "adjust" }));
+
+			await vi.waitFor(() => {
+				expect(deliveredSources).toHaveLength(3);
+			});
+			expect(deliveredSources).toEqual([
+				{ text: "Start", inputSource: undefined },
+				{ text: "adjust", inputSource: "rpc" },
+				{ text: "continue", inputSource: "rpc" },
+			]);
 		} finally {
 			await cleanup();
 		}

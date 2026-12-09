@@ -786,6 +786,8 @@ export interface TurnEndEvent {
 export interface MessageStartEvent {
 	type: "message_start";
 	message: AgentMessage;
+	/** [vinci] Origin when a queued message is delivered from steering/follow-up queues. */
+	inputSource?: InputSource;
 }
 
 /** Fired during assistant message streaming with token-by-token updates */
