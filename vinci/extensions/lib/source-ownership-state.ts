@@ -63,6 +63,10 @@ function pathMatches(candidate: string, inspected: string): boolean {
   return Boolean(candidate) && inspected === candidate;
 }
 
+function isShellCommentStart(text: string, index: number): boolean {
+  return index === 0 || /[\s;|&(){}]/.test(text[index - 1]);
+}
+
 function safeAndChainSegments(command: string): string[] | undefined {
   const segments: string[] = [];
   let quote: "'" | '"' | null = null;
@@ -92,9 +96,20 @@ function safeAndChainSegments(command: string): string[] | undefined {
       quote = character;
       continue;
     }
-    if (character === "`" || character === "$" || character === "<" || character === ">" || character === "\n") {
+    if (
+      character === "`" ||
+      character === "$" ||
+      character === "<" ||
+      character === ">" ||
+      character === "\n" ||
+      character === "(" ||
+      character === ")" ||
+      character === "{" ||
+      character === "}"
+    ) {
       return undefined;
     }
+    if (character === "#" && isShellCommentStart(command, index)) return undefined;
     if (character === "|" || (character === "&" && command[index + 1] !== "&")) return undefined;
     if (character === ";") return undefined;
     if (character === "&" && command[index + 1] === "&") {
@@ -242,9 +257,11 @@ function splitFallbackShellSegments(command: string): Array<{ prevOp: string | n
   let parenDepth = 0;
   let braceDepth = 0;
   let start = 0;
+  let commentStart: number | null = null;
   let prevOp: string | null = null;
   const push = (end: number, nextOp: string | null) => {
-    result.push({ prevOp, segment: command.slice(start, end).trim() });
+    result.push({ prevOp, segment: command.slice(start, commentStart ?? end).trim() });
+    commentStart = null;
     prevOp = nextOp;
   };
   for (let index = 0; index < command.length; index++) {
@@ -267,6 +284,15 @@ function splitFallbackShellSegments(command: string): Array<{ prevOp: string | n
     }
     if (ch === "'" || ch === '"') {
       quote = ch;
+      continue;
+    }
+    if (ch === "#" && isShellCommentStart(command, index)) {
+      if (parenDepth === 0 && braceDepth === 0 && commentStart === null) {
+        commentStart = index;
+      }
+      while (index + 1 < command.length && command[index + 1] !== "\n") {
+        index++;
+      }
       continue;
     }
     if (ch === "(") {
