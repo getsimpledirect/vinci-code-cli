@@ -13,6 +13,7 @@ import {
 import { clearVinciHardStop } from "../../../../../vinci/extensions/lib/hard-stop.ts";
 import {
 	addVinciSourceOwnershipCandidates,
+	pendingVinciSourceOwnershipPaths,
 	resetVinciSourceOwnership,
 } from "../../../../../vinci/extensions/lib/source-ownership-state.ts";
 import { getVinciTaskOutcome, setVinciTaskOutcome } from "../../../../../vinci/extensions/lib/task-outcome.ts";
@@ -23,9 +24,13 @@ import {
 	recordVinciVerificationRecovery,
 	resetVinciVerificationState,
 } from "../../../../../vinci/extensions/lib/verification-state.ts";
-import loopbreak, { TURN_CALL_CEILING } from "../../../../../vinci/extensions/vinci-loopbreak.ts";
+import loopbreak, {
+	READ_ONLY_NAVIGATION_CEILING,
+	TURN_CALL_CEILING,
+} from "../../../../../vinci/extensions/vinci-loopbreak.ts";
 import receipt from "../../../../../vinci/extensions/vinci-receipt.ts";
 import renderExtension from "../../../../../vinci/extensions/vinci-render.ts";
+import scope from "../../../../../vinci/extensions/vinci-scope.ts";
 import verification from "../../../../../vinci/extensions/vinci-verification.ts";
 import type { ToolDefinition } from "../../../src/core/extensions/types.ts";
 import { createBashTool } from "../../../src/core/tools/bash.ts";
@@ -81,7 +86,14 @@ function createDisposableGitRepo(): string {
 	return initDisposableGitRepo(mkdtempSync(join(tmpdir(), "vinci-342-repo-")));
 }
 
-function createLoopbreakFixture(cwd: string) {
+function createLoopbreakFixture(
+	cwd: string,
+	options: {
+		beforeExtensions?: Array<(pi: never) => void>;
+		extraExtensions?: Array<(pi: never) => void>;
+		extraCtx?: Record<string, unknown>;
+	} = {},
+) {
 	const handlers: Record<string, Array<(event: unknown, ctx: unknown) => Promise<unknown>>> = {};
 	const controls: Array<{ message: { customType: string; content: string; display: boolean }; options: unknown }> = [];
 	const notifications: Array<{ message: string; level: string }> = [];
@@ -96,19 +108,23 @@ function createLoopbreakFixture(cwd: string) {
 			},
 		},
 		abort() {},
+		...options.extraCtx,
 	};
-	loopbreak({
+	const piApi = {
 		on(name: string, fn: (event: unknown, ctx: unknown) => Promise<unknown>) {
 			if (!handlers[name]) handlers[name] = [];
 			handlers[name].push(fn);
 		},
-		sendMessage(message: { customType: string; content: string; display: boolean }, options: unknown) {
-			controls.push({ message, options });
+		sendMessage(message: { customType: string; content: string; display: boolean }, opts: unknown) {
+			controls.push({ message, options: opts });
 		},
 		registerCommand() {},
 		registerTool() {},
 		appendEntry() {},
-	} as never);
+	};
+	for (const ext of options.beforeExtensions ?? []) ext(piApi as never);
+	loopbreak(piApi as never);
+	for (const ext of options.extraExtensions ?? []) ext(piApi as never);
 	const emit = async (name: string, event: unknown) => {
 		let last: unknown;
 		for (const fn of handlers[name] ?? []) {
@@ -121,16 +137,20 @@ function createLoopbreakFixture(cwd: string) {
 		ctx,
 		controls,
 		notifications,
-		async start(text: string, options: { source?: string; streamingBehavior?: string } = {}) {
+		async start(text: string, opts: { source?: string; streamingBehavior?: string } = {}) {
 			await emit("input", {
 				text,
-				source: options.source ?? "interactive",
-				streamingBehavior: options.streamingBehavior,
+				source: opts.source ?? "interactive",
+				streamingBehavior: opts.streamingBehavior,
 			});
 			await emit("agent_start", {});
 		},
-		call(toolName: string, input: unknown) {
-			return emit("tool_call", { toolName, input }) as Promise<{ block?: boolean; reason?: string } | undefined>;
+		async call(toolName: string, input: unknown) {
+			for (const fn of handlers.tool_call ?? []) {
+				const res = (await fn({ toolName, input }, ctx)) as { block?: boolean; reason?: string } | undefined;
+				if (res?.block) return res;
+			}
+			return undefined;
 		},
 		result(toolName: string, input: unknown, text: string, isError: boolean) {
 			return emit("tool_result", {
@@ -315,21 +335,115 @@ describe("Issue #342: action-cap residue regressions", () => {
 		expect(expandedBlocked).toMatch(/repeat detector/i);
 	});
 
-	it("(1b & 1c) does not repeat an unchanged failed git status and emits no second stale stop after the cap", async () => {
+	it("(1b & 1c) action cap overrides prior repeat firm stop and suppresses all post-cap repeat interventions (1st, 2nd, 3rd)", async () => {
+		vi.stubEnv("VINCI_CODE", "1");
+		vi.stubEnv("VINCI_NO_TURNSTOP", "1");
+		const repo = createDisposableGitRepo();
+		tempDirs.push(repo);
+
+		// Ordering A: cap fires FIRST, then failed-read repeats trigger interventions 1, 2, and 3.
+		// None of the 3 repeat interventions may send recovery guidance, notify UI, arm advisor exemption,
+		// request a model completion via getUnstuck, or overwrite the latched action-cap reason.
+		const getApiKeyAndHeaders = vi.fn(async () => ({ ok: true as const, apiKey: "unused" }));
+		const capFirst = createLoopbreakFixture(repo, {
+			extraCtx: {
+				model: { id: "vinci-mezzo", name: "Vinci Mezzo" },
+				modelRegistry: { getApiKeyAndHeaders, find: () => undefined },
+			},
+		});
+		await capFirst.start("Check repo state and update file");
+		for (let i = 1; i <= TURN_CALL_CEILING; i++) {
+			expect(
+				await capFirst.call("edit", { path: `cap-first-${i}.ts`, edits: [{ oldText: "a", newText: "b" }] }),
+			).toBeUndefined();
+		}
+		const capRefusal = await capFirst.call("bash", { command: "node -e 'process.exit(0)'" });
+		expect(capRefusal?.block).toBe(true);
+		const stopAtCap = getVinciAutomationStop();
+		expect(stopAtCap.stopped).toBe(true);
+		expect(stopAtCap.reason).toMatch(/limit of 25 actions/);
+
+		const controlsAtCap = capFirst.controls.length;
+		const notificationsAtCap = capFirst.notifications.length;
+
+		const statusCmd = { command: "git status --porcelain" };
+		expect(await capFirst.call("bash", statusCmd)).toBeUndefined();
+		await capFirst.result(
+			"bash",
+			statusCmd,
+			"fatal: not a git repository (or any of the parent directories): .git\n\nCommand exited with code 128",
+			true,
+		);
+
+		// 1st, 2nd, and 3rd repeat interventions after the cap:
+		const repeat1 = await capFirst.call("bash", statusCmd);
+		const repeat2 = await capFirst.call("bash", statusCmd);
+		const repeat3 = await capFirst.call("bash", statusCmd);
+		expect(repeat1?.block).toBe(true);
+		expect(repeat2?.block).toBe(true);
+		expect(repeat3?.block).toBe(true);
+		expect(capFirst.controls.length).toBe(controlsAtCap);
+		expect(capFirst.notifications.length).toBe(notificationsAtCap);
+		expect(getApiKeyAndHeaders).not.toHaveBeenCalled();
+		// Post-cap repeat must not arm the advisor ceiling exemption either.
+		const postCapAdvisor = await capFirst.call("advisor", { question: "what next?" });
+		expect(postCapAdvisor?.block).toBe(true);
+		expect(getVinciAutomationStop().reason).toBe(stopAtCap.reason);
+
+		// Ordering B: repeat firm stop fires FIRST (interventions 1, 2, 3), then action cap fires.
+		// The cap refusal must override the latched repeat reason with the authoritative action-cap reason.
+		clearVinciAutomationStop();
+		const repeatFirst = createLoopbreakFixture(repo);
+		await repeatFirst.start("Check repo state and update file");
+		for (let i = 1; i <= TURN_CALL_CEILING; i++) {
+			expect(
+				await repeatFirst.call("edit", { path: `repeat-first-${i}.ts`, edits: [{ oldText: "a", newText: "b" }] }),
+			).toBeUndefined();
+		}
+		expect(await repeatFirst.call("bash", statusCmd)).toBeUndefined();
+		await repeatFirst.result(
+			"bash",
+			statusCmd,
+			"fatal: not a git repository (or any of the parent directories): .git\n\nCommand exited with code 128",
+			true,
+		);
+		expect((await repeatFirst.call("bash", statusCmd))?.block).toBe(true); // 1st intervention
+		expect((await repeatFirst.call("bash", statusCmd))?.block).toBe(true); // 2nd intervention
+		expect((await repeatFirst.call("bash", statusCmd))?.block).toBe(true); // 3rd intervention -> firmBlock!
+		expect(getVinciAutomationStop().stopped).toBe(true);
+		expect(getVinciAutomationStop().reason).toMatch(/repeating the same action/i);
+
+		const capAfterRepeat = await repeatFirst.call("bash", { command: "node -e 'process.exit(0)'" });
+		expect(capAfterRepeat?.block).toBe(true);
+		const stopAfterCap = getVinciAutomationStop();
+		expect(stopAfterCap.stopped).toBe(true);
+		expect(stopAfterCap.reason).toMatch(/limit of 25 actions/);
+
+		// Subsequent repeat after cap must not emit another vinci-loop-stop or overwrite the cap reason.
+		const loopStopsAtCap = repeatFirst.controls.filter(
+			(entry) => entry.message.customType === "vinci-loop-stop",
+		).length;
+		expect((await repeatFirst.call("bash", statusCmd))?.block).toBe(true);
+		expect(getVinciAutomationStop().reason).toBe(stopAfterCap.reason);
+		expect(repeatFirst.controls.filter((entry) => entry.message.customType === "vinci-loop-stop").length).toBe(
+			loopStopsAtCap,
+		);
+	});
+
+	it("(1d) blocks an unchanged repeated failed read even when an earlier call with the same command succeeded", async () => {
 		vi.stubEnv("VINCI_CODE", "1");
 		const repo = createDisposableGitRepo();
 		tempDirs.push(repo);
 		const f = createLoopbreakFixture(repo);
-		await f.start("Check repo state and update file");
-
-		for (let i = 1; i <= TURN_CALL_CEILING; i++) {
-			const r = await f.call("edit", { path: `file-${i}.ts`, edits: [{ oldText: "a", newText: "b" }] });
-			expect(r).toBeUndefined();
-		}
+		await f.start("Inspect git status and update file");
 
 		const statusCmd = { command: "git status --porcelain" };
-		const first = await f.call("bash", statusCmd);
-		expect(first).toBeUndefined();
+		// 1. First call succeeds.
+		expect(await f.call("bash", statusCmd)).toBeUndefined();
+		await f.result("bash", statusCmd, " M pkg/src/app.mjs", false);
+
+		// 2. Second identical call fails with different output (result-aware reset deletes `seen`).
+		expect(await f.call("bash", statusCmd)).toBeUndefined();
 		await f.result(
 			"bash",
 			statusCmd,
@@ -337,25 +451,50 @@ describe("Issue #342: action-cap residue regressions", () => {
 			true,
 		);
 
-		const second = await f.call("bash", statusCmd);
-		expect(second?.block).toBe(true);
-		const third = await f.call("bash", statusCmd);
-		expect(third?.block).toBe(true);
+		// 3. Third identical call with no intervening mutation MUST be blocked immediately.
+		const repeatedFail = await f.call("bash", statusCmd);
+		expect(repeatedFail?.block).toBe(true);
 
-		const capStop = await f.call("bash", { command: "node -e 'process.exit(0)'" });
-		expect(capStop?.block).toBe(true);
-		const stopBeforeRepeat = getVinciAutomationStop();
-		expect(stopBeforeRepeat.stopped).toBe(true);
-		expect(stopBeforeRepeat.reason).toMatch(/limit of 25 actions/);
+		// Positive control: after a real edit succeeds, git status is allowed again.
+		const editInput = { path: "pkg/src/app.mjs", edits: [{ oldText: "return a - b;", newText: "return a + b;" }] };
+		expect(await f.call("edit", editInput)).toBeUndefined();
+		await f.result("edit", editInput, "Updated pkg/src/app.mjs", false);
+		expect(await f.call("bash", statusCmd)).toBeUndefined();
+	});
 
-		const loopStopsAtCap = f.controls.filter((entry) => entry.message.customType === "vinci-loop-stop").length;
-		const afterCapFourth = await f.call("bash", statusCmd);
-		expect(afterCapFourth?.block).toBe(true);
+	it("(2e) rejects shell variable expansion in sed read-only allowlist while allowing single-quoted and escaped literals", async () => {
+		vi.stubEnv("VINCI_CODE", "1");
+		vi.stubEnv("VINCI_NO_TURNSTOP", "1");
+		const repo = createDisposableGitRepo();
+		tempDirs.push(repo);
+		const f = createLoopbreakFixture(repo);
+		await f.start("Inspect pkg/src/app.mjs");
 
-		const stopAfterRepeat = getVinciAutomationStop();
-		expect(stopAfterRepeat.reason).toBe(stopBeforeRepeat.reason);
-		const loopStopsAfter = f.controls.filter((entry) => entry.message.customType === "vinci-loop-stop").length;
-		expect(loopStopsAfter).toBe(loopStopsAtCap);
+		// Spend the full action budget so any command NOT exempted as read-only hits TURN_CALL_CEILING.
+		for (let i = 1; i <= TURN_CALL_CEILING; i++) {
+			expect(await f.call("edit", { path: `cap-${i}.ts`, edits: [{ oldText: "a", newText: "b" }] })).toBeUndefined();
+		}
+
+		// Safe literal read-only sed forms stay exempted.
+		expect(await f.call("bash", { command: "sed -n '$p' pkg/src/app.mjs" })).toBeUndefined();
+		expect(await f.call("bash", { command: "sed -n '1,20p' pkg/src/app.mjs" })).toBeUndefined();
+		expect(await f.call("bash", { command: "cd pkg && sed -n '1,20p' src/app.mjs" })).toBeUndefined();
+		expect(await f.call("bash", { command: 'sed -n "1,20p" pkg/src/app.mjs' })).toBeUndefined();
+		expect(await f.call("bash", { command: 'sed -n "\\$p" pkg/src/app.mjs' })).toBeUndefined();
+
+		// Double-quoted or unquoted `$` expressions trigger shell expansion and MUST NOT be exempted.
+		for (const unsafeCommand of [
+			'sed -n "$p" pkg/src/app.mjs',
+			'sed -n "1,$p" pkg/src/app.mjs',
+			`sed -n "\${p}" pkg/src/app.mjs`,
+			'sed -n "\\\\$p" pkg/src/app.mjs',
+			"sed -n $p pkg/src/app.mjs",
+			'cd pkg && sed -n "$p" src/app.mjs',
+		]) {
+			const blocked = await f.call("bash", { command: unsafeCommand });
+			expect(blocked?.block, `expected shell expansion command to hit action cap: ${unsafeCommand}`).toBe(true);
+			expect(blocked?.reason, `expected action-cap refusal for: ${unsafeCommand}`).toMatch(/limit of 25 actions/);
+		}
 	});
 
 	it("(2a & 2c) allows read-only compound cd && sed -n past pre-mutation runway and names blocker+next step when genuinely blocked", async () => {
@@ -474,10 +613,30 @@ describe("Issue #342: action-cap residue regressions", () => {
 			fauxAssistantMessage("Stopped at cap."),
 		];
 
-		// Turn 2 after continue: tries 11 compound sed -n reads + git status (not passing!),
-		// then verification recovery forces rerun_check/passing check after fixing the bug.
+		// Turn 2 after continue:
+		// 1) 8 distinct `read` calls BEFORE any Turn 2 edit hit `calls >= PRE_MUTATION_STEER` (8)
+		//    without taking the read-only bash early return, directly exercising restored
+		//    `mutationSucceeded = true` (without restoration, call 8 emits `vinci-source-ownership`).
+		// 2) Compound `cd pkg && sed -n` reads also remain allowed.
+		// 3) `git status` does not satisfy the pending check, so verification recovery triggers
+		//    `t2-fix` + `rerun_check` and closes DONE.
+		const turn2ReadCalls = [
+			{ path: "pkg/src/app.mjs", offset: 1, limit: 1 },
+			{ path: "pkg/src/app.mjs", offset: 2, limit: 1 },
+			{ path: "pkg/src/app.mjs", offset: 3, limit: 1 },
+			{ path: "test/focused.test.mjs", offset: 1, limit: 1 },
+			{ path: "test/focused.test.mjs", offset: 2, limit: 1 },
+			{ path: "test/focused.test.mjs", offset: 3, limit: 1 },
+			{ path: "test/focused.test.mjs", offset: 4, limit: 1 },
+			{ path: "package.json", offset: 1, limit: 1 },
+		];
 		const turn2Responses = [
-			...Array.from({ length: 11 }, (_, index) =>
+			...turn2ReadCalls.map((readInput, index) =>
+				fauxAssistantMessage([fauxToolCall("read", readInput, { id: `t2-read-${index + 1}` })], {
+					stopReason: "toolUse",
+				}),
+			),
+			...Array.from({ length: 3 }, (_, index) =>
 				fauxAssistantMessage(
 					[
 						{
@@ -548,17 +707,59 @@ describe("Issue #342: action-cap residue regressions", () => {
 
 		expect(submittedContinue).toBe(true);
 		const toolResults = harness.session.messages.filter((m) => m.role === "toolResult");
-		const reservedRefusal = toolResults.find((m) =>
+		const preMutationReservedRefusal = toolResults.find((m) =>
 			m.content.some(
 				(c) =>
 					c.type === "text" &&
 					c.text.includes("Vinci reserved the remaining actions for implementation or an answer."),
 			),
 		);
-		expect(reservedRefusal).toBeUndefined();
+		expect(preMutationReservedRefusal).toBeUndefined();
+		// Restored mutation pacing MUST prevent pre-mutation ownership steering on the 8 Turn 2 reads
+		// before `t2-fix` runs. Removing `mutationSucceeded = continueWithPriorMutation` causes
+		// `vinci-source-ownership` to fire on `t2-read-8` and fails this assertion.
+		const ownershipSteers = harness.session.messages.filter(
+			(m) =>
+				(m as { role?: string; customType?: string }).role === "custom" &&
+				(m as { customType?: string }).customType === "vinci-source-ownership",
+		);
+		expect(ownershipSteers).toHaveLength(0);
 		expect(executedCommands).toContain("git status --porcelain");
 		expect(getVinciVerificationState().status).toBe("passed");
 		expect(getVinciTaskOutcome()?.state).toBe("DONE");
+	});
+
+	it("(2g) after cap + continue, post-mutation inspection pacing triggers BEFORE any new Turn 2 edit", async () => {
+		vi.stubEnv("VINCI_CODE", "1");
+		const repo = createDisposableGitRepo();
+		tempDirs.push(repo);
+		const f = createLoopbreakFixture(repo);
+		await f.start("Fix add in pkg/src/app.mjs");
+
+		// Simulate Turn 1 mutation + verification state recorded before hitting the action cap.
+		recordVinciMutation();
+		recordVinciVerification("node --test test/focused.test.mjs", false, "1 failed", true, "behavioral");
+		for (let i = 1; i <= TURN_CALL_CEILING; i++) {
+			expect(await f.call("edit", { path: `t1-${i}.ts`, edits: [{ oldText: "a", newText: "b" }] })).toBeUndefined();
+		}
+		expect((await f.call("bash", { command: "node -e 'process.exit(0)'" }))?.block).toBe(true);
+
+		// Typed interactive continue starts Turn 2 with restored mutation pacing (`mutationSucceeded = true`).
+		await f.start("continue", { source: "interactive" });
+
+		// Before ANY new edit in Turn 2, 3 non-read-only probes are allowed and the 4th MUST hit
+		// the post-mutation verification reserve (not pre-mutation runway, which only starts at call 11).
+		for (let i = 1; i <= 3; i++) {
+			expect(await f.call("bash", { command: `node -e "console.log('probe-${i}')"` })).toBeUndefined();
+		}
+		const fourthProbe = await f.call("bash", { command: `node -e "console.log('probe-4')"` });
+		expect(fourthProbe?.block).toBe(true);
+		expect(fourthProbe?.reason).toContain(
+			"Vinci reserved the remaining actions for verification or the final answer.",
+		);
+		expect(fourthProbe?.reason).toContain("node --test test/focused.test.mjs");
+		expect(f.controls.some((c) => c.message.customType === "vinci-post-mutation-runway")).toBe(true);
+		expect(f.controls.some((c) => c.message.customType === "vinci-source-ownership")).toBe(false);
 	});
 
 	it("(3b) after cap + continue, running git status without passing the pending check does not mark DONE", async () => {
@@ -758,5 +959,155 @@ describe("Issue #342: action-cap residue regressions", () => {
 		for (const fn of handlers.input ?? []) await fn({ text: "continue", source: "interactive" }, ctx);
 		const afterContinue = getVinciVerificationState();
 		expect(afterContinue.variant === "normal" ? afterContinue.recoveryAttempts : -1).toBe(0);
+	});
+
+	it("(2f) admitted cd && sed ownership read satisfies pending ownership on success (not failure) and unblocks edits", async () => {
+		vi.stubEnv("VINCI_CODE", "1");
+		const repo = createDisposableGitRepo();
+		tempDirs.push(repo);
+		const f = createLoopbreakFixture(repo, {
+			beforeExtensions: [scope as unknown as (pi: never) => void],
+			extraCtx: { hasUI: false },
+		});
+		await f.start("Fix add in pkg/src/app.mjs");
+
+		// Register pending dependency-ownership candidate and exhaust pre-mutation runway.
+		addVinciSourceOwnershipCandidates(["pkg/src/app.mjs"]);
+		for (let i = 0; i < 11; i++) {
+			await f.call("bash", { command: `ownership-runway-${i}` });
+		}
+
+		// Edit before reading the candidate is blocked by vinci-scope's ownership checkpoint.
+		const editInput = { path: "pkg/src/app.mjs", edits: [{ oldText: "return a - b;", newText: "return a + b;" }] };
+		const blockedBeforeRead = await f.call("edit", editInput);
+		expect(blockedBeforeRead?.block).toBe(true);
+		expect(blockedBeforeRead?.reason).toMatch(/inspect the remaining tracked source candidates/i);
+
+		// Negative control: unsafe double-quoted $ expansion sed is neither admitted nor recorded.
+		const unsafeCmd = { command: 'cd pkg && sed -n "$p" src/app.mjs' };
+		const blockedUnsafe = await f.call("bash", unsafeCmd);
+		expect(blockedUnsafe?.block).toBe(true);
+		await f.result("bash", unsafeCmd, "export function add(a, b) {", false);
+		expect(pendingVinciSourceOwnershipPaths()).toEqual(["pkg/src/app.mjs"]);
+
+		// Negative control: a FAILED cd && sed read does NOT satisfy ownership, so edit stays blocked.
+		const sedCmd = { command: "cd pkg && sed -n '1,10p' src/app.mjs" };
+		expect(await f.call("bash", sedCmd)).toBeUndefined();
+		await f.result("bash", sedCmd, "sed: src/app.mjs: No such file or directory", true);
+		expect(pendingVinciSourceOwnershipPaths()).toEqual(["pkg/src/app.mjs"]);
+		const blockedAfterFailedSed = await f.call("edit", editInput);
+		expect(blockedAfterFailedSed?.block).toBe(true);
+		expect(blockedAfterFailedSed?.reason).toMatch(/inspect the remaining tracked source candidates/i);
+
+		// Positive path: a SUCCEEDING cd && sed read (using -e form) satisfies ownership and unblocks the edit.
+		const sedSuccessCmd = { command: "cd pkg && sed -n -e '1,10p' src/app.mjs" };
+		expect(await f.call("bash", sedSuccessCmd)).toBeUndefined();
+		await f.result("bash", sedSuccessCmd, "export function add(a, b) {\n  return a - b;\n}", false);
+		expect(pendingVinciSourceOwnershipPaths()).toEqual([]);
+		expect(await f.call("edit", editInput)).toBeUndefined();
+	});
+
+	it("(1e) lookup/navigation cap uses a distinct lookup-limit label instead of repeat detector", async () => {
+		vi.stubEnv("VINCI_CODE", "1");
+		vi.stubEnv("VINCI_NO_TURNSTOP", "1");
+		initTheme("dark");
+		const repo = createDisposableGitRepo();
+		tempDirs.push(repo);
+
+		let bashResultRenderer:
+			| ((
+					result: unknown,
+					options: { expanded: boolean; isPartial: boolean },
+					thm: typeof theme,
+					ctx: { isError: boolean; expanded: boolean },
+			  ) => { render(width: number): string[] })
+			| undefined;
+		renderExtension({
+			registerTool(def: { name: string; renderResult?: typeof bashResultRenderer }) {
+				if (def.name === "bash") bashResultRenderer = def.renderResult;
+			},
+			on() {},
+		} as never);
+		expect(bashResultRenderer).toBeDefined();
+
+		const f = createLoopbreakFixture(repo);
+		await f.start("Inspect repository history");
+		for (let i = 1; i <= READ_ONLY_NAVIGATION_CEILING; i++) {
+			expect(await f.call("bash", { command: `git diff HEAD~${i} -- pkg/src/app.mjs` })).toBeUndefined();
+		}
+		const lookupCapBlock = await f.call("bash", {
+			command: `git diff HEAD~${READ_ONLY_NAVIGATION_CEILING + 1} -- pkg/src/app.mjs`,
+		});
+		expect(lookupCapBlock?.block).toBe(true);
+		expect(lookupCapBlock?.reason).toMatch(/reached the limit of \d+ read-only lookups/i);
+		expect(lookupCapBlock?.reason).not.toMatch(/stopped a repeated action/i);
+
+		const bashToolDef: ToolDefinition = {
+			name: "bash",
+			label: "bash",
+			description: "bash",
+			parameters: createBashTool(repo).parameters,
+			async execute() {
+				return { content: [], details: {} };
+			},
+			renderResult: (result, options, thm, ctx) =>
+				bashResultRenderer!(result, options, thm, ctx as { isError: boolean; expanded: boolean }) as never,
+		};
+		const lookupComp = new ToolExecutionComponent(
+			"bash",
+			"call-lookup-cap",
+			{ command: `git diff HEAD~${READ_ONLY_NAVIGATION_CEILING + 1} -- pkg/src/app.mjs` },
+			{},
+			bashToolDef,
+			createFakeTui(),
+			repo,
+		);
+		lookupComp.setExpanded(false);
+		lookupComp.updateResult(
+			{
+				content: [{ type: "text", text: lookupCapBlock!.reason! }],
+				details: { vinciBlocked: true },
+				isError: true,
+			},
+			false,
+		);
+		const collapsedLookup = stripAnsi(lookupComp.render(120).join("\n"));
+		expect(collapsedLookup).toMatch(/lookup limit/i);
+		expect(collapsedLookup).not.toMatch(/repeat detector/i);
+
+		lookupComp.setExpanded(true);
+		const expandedLookup = stripAnsi(lookupComp.render(120).join("\n"));
+		expect(expandedLookup).toContain("Vinci paused this action before it ran. (lookup limit)");
+		expect(expandedLookup).not.toMatch(/repeat detector/i);
+
+		// Contrast: structured `read` lookup cap also renders lookup limit, not repeat detector.
+		const fRead = createLoopbreakFixture(repo);
+		await fRead.start("Inspect many files");
+		for (let i = 1; i <= READ_ONLY_NAVIGATION_CEILING; i++) {
+			expect(await fRead.call("read", { path: `file-${i}.ts` })).toBeUndefined();
+		}
+		const readLookupCap = await fRead.call("read", { path: `file-${READ_ONLY_NAVIGATION_CEILING + 1}.ts` });
+		expect(readLookupCap?.block).toBe(true);
+		expect(readLookupCap?.reason).toMatch(/reached the limit of \d+ read-only lookups/i);
+		const readComp = new ToolExecutionComponent(
+			"read",
+			"call-read-lookup-cap",
+			{ path: `file-${READ_ONLY_NAVIGATION_CEILING + 1}.ts` },
+			{},
+			undefined,
+			createFakeTui(),
+			repo,
+		);
+		readComp.updateResult(
+			{
+				content: [{ type: "text", text: readLookupCap!.reason! }],
+				details: { vinciBlocked: true },
+				isError: true,
+			},
+			false,
+		);
+		const renderedReadLookup = stripAnsi(readComp.render(120).join("\n"));
+		expect(renderedReadLookup).toContain("Vinci paused this action before it ran. (lookup limit)");
+		expect(renderedReadLookup).not.toMatch(/repeat detector/i);
 	});
 });

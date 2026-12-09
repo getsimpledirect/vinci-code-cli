@@ -152,9 +152,10 @@ The three fixes are the three flaws, in order. The shape is right; it leaks at e
   the limit reached (`TURN_CALL_CEILING` / `READ_ONLY_NAVIGATION_CEILING`). The live in-turn UI
   warning omits the `continue` hint and tells the user to press `Escape` to step in.
   The blocked tool call itself returns `actionLimitStopReason(ctx)` on `TURN_CALL_CEILING` and
-  `firmBlock`'s default refusal (`"Vinci stopped a repeated action before it could run again."`) on
-  `READ_ONLY_NAVIGATION_CEILING`, while the interactive terminal displays `"Vinci paused this action
-  before it ran."` on screen for `details.vinciBlocked` results (`ToolExecutionComponent`). The
+  `navigationLimitStopReason(ctx)` on `READ_ONLY_NAVIGATION_CEILING`, while the interactive terminal
+  displays `"Vinci paused this action before it ran."` (with the matching block category such as
+  `(action limit)` or `(lookup limit)`) on screen for `details.vinciBlocked` results
+  (`ToolExecutionComponent`). The
   recorded stop sentence adds `" Type continue to start a fresh turn on the same task."` only in the
   interactive terminal (`ctx.mode === "tui"`), never in print, JSON, or RPC mode. However,
   `typedContinueGrantsFreshTurn` checks only `event.source === "interactive" && !event.streamingBehavior`:

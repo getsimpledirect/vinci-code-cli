@@ -373,8 +373,10 @@ check("npm ci stays available too", ciAtLimit === undefined);
     variedBlocked !== undefined && variedBlocked.at === 121,
   );
   check(
-    "the navigation block uses the standard firm-stop contract",
-    variedBlocked?.r?.block === true && /stopped a repeated action/i.test(variedBlocked?.r?.reason ?? ""),
+    "the navigation block reports the lookup limit rather than a repeated action",
+    variedBlocked?.r?.block === true &&
+      /reached the limit of 120 read-only lookups allowed in one turn/i.test(variedBlocked?.r?.reason ?? "") &&
+      !/stopped a repeated action/i.test(variedBlocked?.r?.reason ?? ""),
   );
 }
 

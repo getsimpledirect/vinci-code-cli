@@ -466,23 +466,34 @@ function readOnlyShellSegments(command: string): string[] | undefined {
   let start = 0;
   for (let index = 0; index < command.length; index++) {
     const character = command[index];
-    if (character === "\\") {
-      index++;
+    if (quote === "'") {
+      if (character === "'") quote = null;
       continue;
     }
-    if (quote) {
-      if (quote === '"' && (character === "`" || (character === "$" && command[index + 1] === "("))) {
+    if (quote === '"') {
+      if (character === "\\") {
+        if (index + 1 >= command.length) return undefined;
+        if ('$`"\\'.includes(command[index + 1])) index++;
+        continue;
+      }
+      if (character === "`" || character === "$") {
         return undefined;
       }
-      if (character === quote) quote = null;
+      if (character === '"') quote = null;
+      continue;
+    }
+    if (character === "\\") {
+      if (index + 1 >= command.length) return undefined;
+      index++;
       continue;
     }
     if (character === "'" || character === '"') {
       quote = character;
       continue;
     }
-    if (character === "`" || character === "<" || character === ">" || character === "\n") return undefined;
-    if (character === "$" && command[index + 1] === "(") return undefined;
+    if (character === "`" || character === "$" || character === "<" || character === ">" || character === "\n") {
+      return undefined;
+    }
     if (character === "|" || (character === "&" && command[index + 1] !== "&")) return undefined;
     if (character === ";") return undefined;
     if (character === "&" && command[index + 1] === "&") {
@@ -508,8 +519,9 @@ function shellWords(command: string): string[] | undefined {
     const character = command[index];
     if (quote) {
       if (character === quote) quote = null;
-      else if (character === "\\" && quote === '"' && index + 1 < command.length) token += command[++index];
-      else token += character;
+      else if (character === "\\" && quote === '"' && index + 1 < command.length && '$`"\\'.includes(command[index + 1])) {
+        token += command[++index];
+      } else token += character;
       continue;
     }
     if (character === "'" || character === '"') {
@@ -946,6 +958,7 @@ export default function (pi: ExtensionAPI) {
   let calls = 0; // total tool calls this user-turn
   let actionCalls = 0; // calls subject to the absolute ceiling; source navigation does not spend it
   let actionLimitStop: ActionLimitStop | undefined;
+  let limitStopLatched = false;
   let readOnlyNavigationCalls = 0; // read-only shell calls; bounded by READ_ONLY_NAVIGATION_CEILING
   let interventions = 0; // loops broken this turn (escalates the response)
   let readOnlyStreak = 0; // reads/searches since the last edit/write (catches varied exploration spirals)
@@ -994,6 +1007,7 @@ export default function (pi: ExtensionAPI) {
       calls = 0;
       actionCalls = 0;
       actionLimitStop = undefined;
+      limitStopLatched = false;
       readOnlyNavigationCalls = 0;
       interventions = 0;
       readOnlyStreak = 0;
@@ -1129,7 +1143,7 @@ export default function (pi: ExtensionAPI) {
         }
       }, 200);
     }
-    if (invalidCount >= 4) {
+    if (invalidCount >= 4 && !limitStopLatched) {
       requestVinciAutomationStop(`Vinci repeated an invalid ${tool} call ${invalidCount} times.`);
     }
     const example =
@@ -1176,10 +1190,13 @@ export default function (pi: ExtensionAPI) {
     reason: string,
     humanReason: string,
     toolResult = "Vinci stopped a repeated action before it could run again.",
-    suppressRepeatControl = false,
+    options: { suppressRepeatControl?: boolean; authoritativeLimitStop?: boolean } = {},
   ): { block: true; reason: string } {
-    if (ctx.hasUI && hardBlocks === 0) ctx.ui.notify(note, "warning");
-    if (!getVinciAutomationStop().stopped || hardBlocks === 0) {
+    const { suppressRepeatControl = false, authoritativeLimitStop = false } = options;
+    const promoteLimitStop = authoritativeLimitStop && !limitStopLatched;
+    if (promoteLimitStop) limitStopLatched = true;
+    if (ctx.hasUI && (hardBlocks === 0 || promoteLimitStop)) ctx.ui.notify(note, "warning");
+    if (promoteLimitStop || !getVinciAutomationStop().stopped || (hardBlocks === 0 && !limitStopLatched)) {
       requestVinciAutomationStop(humanReason);
     }
     if (!suppressRepeatControl) {
@@ -1210,11 +1227,14 @@ export default function (pi: ExtensionAPI) {
 
   function blockNavigationLimit(ctx: ExtensionContext) {
     actionLimitStop ??= { continuePattern: CONTINUEISH };
+    const reason = navigationLimitStopReason(ctx);
     const blocked = firmBlock(
       ctx,
       NAVIGATION_LIMIT_NOTE,
       `${STOP_AND_REPORT}\n\n(Read-only call ${readOnlyNavigationCalls} this turn — over the navigation limit. Write your answer as plain text now.)`,
-      navigationLimitStopReason(ctx),
+      reason,
+      reason,
+      { authoritativeLimitStop: true },
     );
     return { ...blocked, vinciActionLimitStop: actionLimitStop };
   }
@@ -1322,6 +1342,9 @@ export default function (pi: ExtensionAPI) {
     lastResultSig.set(key, sig);
     if (readOnlyShell && failed) {
       failedReadOnlyShellCalls.add(key);
+      // Transitioning from prior success (or different output) into failure deleted `seen` above;
+      // retain a baseline count of 1 so the very next unchanged repeat is caught immediately.
+      if ((seen.get(key) ?? 0) < 1) seen.set(key, 1);
     } else if (readOnlyShell && !failed) {
       failedReadOnlyShellCalls.delete(key);
     }
@@ -1371,28 +1394,35 @@ export default function (pi: ExtensionAPI) {
       if (tool === "bash") {
         recordFinalizationRefusal(ctx, "fixation", String((event.input as { command?: unknown }).command ?? ""), "Vinci stopped a repeated identical action.");
       }
+      const capped = actionLimitStop !== undefined;
       // TRY_DIFFERENT prescribes advisor/convene_council — arm the one-shot ceiling exemption so
       // the prescription isn't immediately blocked by the per-turn ceiling (round-2 audit P2-6).
-      fixationAdvisorExemption = true;
+      // Once a per-turn cap has already stopped the turn, never arm exemptions, emit recovery
+      // steers, or request another model completion for repeat interventions.
+      if (!capped) fixationAdvisorExemption = true;
       if (interventions === 1) {
-        if (ctx.hasUI) ctx.ui.notify("Vinci was repeating itself — nudging it to try another way.", "info");
-        sendVinciControl(pi, "vinci-loop-reframe", TRY_DIFFERENT);
+        if (!capped) {
+          if (ctx.hasUI) ctx.ui.notify("Vinci was repeating itself — nudging it to try another way.", "info");
+          sendVinciControl(pi, "vinci-loop-reframe", TRY_DIFFERENT);
+        }
         return { block: true as const, reason: "Vinci paused a repeated action to try another approach." };
       }
       if (interventions === 2) {
-        // Notify AFTER getUnstuck resolves, worded by the path actually taken: with one frontier
-        // tier serving, the climb never happens — announcing a "stronger teammate" up front was a
-        // lie on every reframe/failure path (round-2 audit P2-5).
-        const help = await getUnstuck(ctx, key, recent, task);
-        if (ctx.hasUI) {
-          ctx.ui.notify(
-            help?.escalated
-              ? "Vinci's stuck — asking a stronger teammate for a hand."
-              : "Vinci's stuck — taking a fresh look at where it went wrong.",
-            "info",
-          );
+        if (!capped) {
+          // Notify AFTER getUnstuck resolves, worded by the path actually taken: with one frontier
+          // tier serving, the climb never happens — announcing a "stronger teammate" up front was a
+          // lie on every reframe/failure path (round-2 audit P2-5).
+          const help = await getUnstuck(ctx, key, recent, task);
+          if (ctx.hasUI) {
+            ctx.ui.notify(
+              help?.escalated
+                ? "Vinci's stuck — asking a stronger teammate for a hand."
+                : "Vinci's stuck — taking a fresh look at where it went wrong.",
+              "info",
+            );
+          }
+          sendVinciControl(pi, "vinci-loop-advice", help?.text ?? STOP_AND_REPORT);
         }
-        sendVinciControl(pi, "vinci-loop-advice", help?.text ?? STOP_AND_REPORT);
         return { block: true as const, reason: "Vinci paused a repeated action and reconsidered it." };
       }
       return firmBlock(
@@ -1401,7 +1431,7 @@ export default function (pi: ExtensionAPI) {
         `${STOP_AND_REPORT}\n\n(Blocked repeat #${n} of this exact call — the result cannot change. Write your answer as plain text now.)`,
         "Vinci kept repeating the same action without progress.",
         undefined,
-        actionLimitStop !== undefined,
+        { suppressRepeatControl: capped },
       );
     };
 
@@ -1410,10 +1440,12 @@ export default function (pi: ExtensionAPI) {
       const key = callKey(tool, event.input);
       const n = (seen.get(key) ?? 0) + 1;
       seen.set(key, n);
-      if ((failedReadOnlyShellCalls.has(key) && n >= 2) || n >= IDENTICAL_LIMIT) return fixation(key, n);
+      if (failedReadOnlyShellCalls.has(key) || n >= IDENTICAL_LIMIT) return fixation(key, Math.max(n, 2));
       if (readOnlyFailStreak >= READ_ONLY_ERROR_LIMIT) {
         readOnlyFailStreak = 0;
-        sendVinciControl(pi, "vinci-readonly-error-streak", READ_ONLY_ERROR_STEER);
+        if (!actionLimitStop) {
+          sendVinciControl(pi, "vinci-readonly-error-streak", READ_ONLY_ERROR_STEER);
+        }
         return { block: true, reason: "Vinci paused after several failed read-only commands." };
       }
       readOnlyNavigationCalls += 1;
@@ -1535,6 +1567,7 @@ export default function (pi: ExtensionAPI) {
         `${STOP_AND_REPORT}\n\n(Action ${actionCalls} this turn — over the limit. Write your answer as plain text now; further non-navigation calls will also be blocked.)`,
         actionLimitStopReason(ctx),
         actionLimitStopReason(ctx),
+        { authoritativeLimitStop: true },
       );
       return { ...blocked, vinciActionLimitStop: actionLimitStop };
     }
@@ -1697,7 +1730,9 @@ export default function (pi: ExtensionAPI) {
     const n = (seen.get(key) ?? 0) + 1;
     seen.set(key, n);
     if (readOnlyNavigation && n >= IDENTICAL_LIMIT) {
-      sendVinciControl(pi, "vinci-read-recovery", `${READ_RECOVERY_STEER}\n\n(Exact lookup repeat #${n}.)`);
+      if (!actionLimitStop) {
+        sendVinciControl(pi, "vinci-read-recovery", `${READ_RECOVERY_STEER}\n\n(Exact lookup repeat #${n}.)`);
+      }
       return {
         block: true,
         reason: "Vinci paused this identical lookup. Read the whole file, use another path/offset, or search a different pattern.",
