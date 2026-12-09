@@ -448,6 +448,25 @@ const MENTOR_SYSTEM =
   "actual fix, command, or code, specific to what you see — not generic advice. 2–4 sentences. If that " +
   "last piece genuinely isn't worth the effort, tell it to skip that piece and finish the rest.";
 
+function countLoopbreakBackslashes(text: string, pos: number): number {
+  let count = 0;
+  for (let i = pos - 1; i >= 0 && text[i] === "\\"; i--) {
+    count++;
+  }
+  return count;
+}
+
+function isLoopbreakShellCommentStart(text: string, index: number): boolean {
+  let prev = index - 1;
+  while (prev >= 0 && text[prev] === "\n" && countLoopbreakBackslashes(text, prev) % 2 === 1) {
+    prev -= 2;
+  }
+  if (prev < 0) return true;
+  const ch = text[prev];
+  if (!/[\s;|&(){}]/.test(ch)) return false;
+  return countLoopbreakBackslashes(text, prev) % 2 === 0;
+}
+
 // Collapse unquoted inter-token shell whitespace while preserving whitespace inside single quotes,
 // double quotes, ANSI-C $'...' quotes, and backslash escapes so distinct filenames (e.g. 'a  b.ts'
 // vs 'a b.ts') never collide in the repeat or failed-read guards.
@@ -455,70 +474,85 @@ function normalizeShellWhitespace(command: string): string {
   let out = "";
   let quote: "'" | '"' | "ansi" | null = null;
   let pendingSpace = false;
+  let afterNewline = false;
   for (let index = 0; index < command.length; index++) {
     const ch = command[index];
     if (quote === "'") {
       out += ch;
+      afterNewline = false;
       if (ch === "'") quote = null;
       continue;
     }
     if (quote === "ansi") {
       if (ch === "\\" && index + 1 < command.length) {
         out += ch + command[++index];
+        afterNewline = false;
         continue;
       }
       out += ch;
+      afterNewline = false;
       if (ch === "'") quote = null;
       continue;
     }
     if (quote === '"') {
       if (ch === "\\" && index + 1 < command.length) {
         out += ch + command[++index];
+        afterNewline = false;
         continue;
       }
       out += ch;
+      afterNewline = false;
       if (ch === '"') quote = null;
       continue;
     }
     if (ch === "\\" && index + 1 < command.length) {
-      if (pendingSpace && out.length > 0 && !out.endsWith("\n")) out += " ";
+      if (pendingSpace && out.length > 0 && !afterNewline) out += " ";
       pendingSpace = false;
       out += ch + command[++index];
+      afterNewline = false;
       continue;
     }
     if (ch === "$" && command[index + 1] === "'") {
-      if (pendingSpace && out.length > 0 && !out.endsWith("\n")) out += " ";
+      if (pendingSpace && out.length > 0 && !afterNewline) out += " ";
       pendingSpace = false;
       quote = "ansi";
       out += "$'";
+      afterNewline = false;
       index++;
       continue;
     }
     if (ch === "'" || ch === '"') {
-      if (pendingSpace && out.length > 0 && !out.endsWith("\n")) out += " ";
+      if (pendingSpace && out.length > 0 && !afterNewline) out += " ";
       pendingSpace = false;
       quote = ch;
       out += ch;
+      afterNewline = false;
       continue;
     }
-    if (ch === "#" && (index === 0 || /[\s;|&(){}]/.test(command[index - 1]))) {
-      if (pendingSpace && out.length > 0 && !out.endsWith("\n")) out += " ";
+    if (ch === "#" && isLoopbreakShellCommentStart(command, index)) {
+      if (pendingSpace && out.length > 0 && !afterNewline) out += " ";
       pendingSpace = false;
-      while (index < command.length && command[index] !== "\n") {
-        out += command[index++];
+      out += ch;
+      while (index + 1 < command.length && command[index + 1] !== "\n") {
+        out += command[++index];
       }
-      if (index < command.length && command[index] === "\n") {
-        out += "\n";
-      }
+      afterNewline = false;
+      continue;
+    }
+    if (ch === "\n") {
+      pendingSpace = false;
+      if (out.length > 0 && !afterNewline) out += "\n";
+      afterNewline = true;
       continue;
     }
     if (/\s/.test(ch)) {
       pendingSpace = true;
       continue;
     }
-    if (pendingSpace && out.length > 0 && !out.endsWith("\n")) out += " ";
+    if (pendingSpace && out.length > 0 && !afterNewline) out += " ";
     pendingSpace = false;
     out += ch;
+    afterNewline = false;
   }
   return out;
 }

@@ -45,7 +45,7 @@ function joinDirPrefix(dirPrefix: string, target: string): string {
   const cleaned = cleanPath(target);
   if (!cleaned) return "";
   if (cleaned.startsWith("/") || !dirPrefix) return cleaned;
-  return cleanPath(`${dirPrefix}/${cleaned}`);
+  return cleanPath(dirPrefix === "/" ? `/${cleaned}` : `${dirPrefix}/${cleaned}`);
 }
 
 function inputPath(input: unknown, cwd?: string): string {
@@ -63,8 +63,36 @@ function pathMatches(candidate: string, inspected: string): boolean {
   return Boolean(candidate) && inspected === candidate;
 }
 
+function countPrecedingBackslashes(text: string, pos: number): number {
+  let count = 0;
+  for (let i = pos - 1; i >= 0 && text[i] === "\\"; i--) {
+    count++;
+  }
+  return count;
+}
+
 function isShellCommentStart(text: string, index: number): boolean {
-  return index === 0 || /[\s;|&(){}]/.test(text[index - 1]);
+  let prev = index - 1;
+  while (prev >= 0 && text[prev] === "\n" && countPrecedingBackslashes(text, prev) % 2 === 1) {
+    prev -= 2;
+  }
+  if (prev < 0) return true;
+  const ch = text[prev];
+  if (!/[\s;|&(){}]/.test(ch)) return false;
+  return countPrecedingBackslashes(text, prev) % 2 === 0;
+}
+
+function hasOnlyTrailingComments(text: string, fromIndex: number): boolean {
+  for (let tail = fromIndex; tail < text.length; tail++) {
+    const ch = text[tail];
+    if (/\s/.test(ch)) continue;
+    if (ch === "#" && isShellCommentStart(text, tail)) {
+      while (tail + 1 < text.length && text[tail + 1] !== "\n") tail++;
+      continue;
+    }
+    return false;
+  }
+  return true;
 }
 
 function safeAndChainSegments(command: string): string[] | undefined {
@@ -101,7 +129,6 @@ function safeAndChainSegments(command: string): string[] | undefined {
       character === "$" ||
       character === "<" ||
       character === ">" ||
-      character === "\n" ||
       character === "(" ||
       character === ")" ||
       character === "{" ||
@@ -111,8 +138,22 @@ function safeAndChainSegments(command: string): string[] | undefined {
     }
     if (character === "#" && isShellCommentStart(command, index)) {
       const segment = command.slice(start, index).trim();
+      while (index + 1 < command.length && command[index + 1] !== "\n") {
+        index++;
+      }
+      if (!hasOnlyTrailingComments(command, index + 1)) return undefined;
       if (!segment) return undefined;
       segments.push(segment);
+      return segments;
+    }
+    if (character === "\n") {
+      const pendingSegment = command.slice(start, index).trim();
+      if (!pendingSegment) {
+        start = index + 1;
+        continue;
+      }
+      if (!hasOnlyTrailingComments(command, index + 1)) return undefined;
+      segments.push(pendingSegment);
       return segments;
     }
     if (character === "|" || (character === "&" && command[index + 1] !== "&")) return undefined;
@@ -165,6 +206,11 @@ function shellWords(segment: string): string[] | undefined {
   return words;
 }
 
+function hasSedQuitCommand(script: string): boolean {
+  const withoutRegexAddresses = script.replace(/\/(?:\\.|[^/\\])*\//g, "");
+  return withoutRegexAddresses.includes("q");
+}
+
 function readOnlySedOperands(words: readonly string[]): string[] | undefined {
   let quiet = false;
   let endOfOptions = false;
@@ -214,6 +260,8 @@ function readOnlySedOperands(words: readonly string[]): string[] | undefined {
   }
   if (operands.length === 0) return undefined;
   if (!scripts.every((script) => READ_ONLY_SED_SCRIPT.test(script))) return undefined;
+  // A quitting sed script (e.g. `1p;1q`) exits after the matching file and leaves later operands unread.
+  if (operands.length > 1 && scripts.some(hasSedQuitCommand)) return undefined;
   return operands;
 }
 
@@ -225,9 +273,10 @@ function nextDirPrefixAfterCd(dirPrefix: string | null, words: readonly string[]
         ? words[2]
         : "";
   if (!target || target === "-" || target.startsWith("~")) return null;
-  const next = target.replaceAll("\\", "/").replace(/\/+$/, "");
+  const slashed = target.replaceAll("\\", "/");
+  if (slashed.startsWith("/")) return cleanPath(slashed);
+  const next = slashed.replace(/\/+$/, "");
   if (!next || next === ".") return dirPrefix;
-  if (next.startsWith("/")) return cleanPath(next);
   if (dirPrefix === null) return null;
   return joinDirPrefix(dirPrefix, next);
 }
@@ -261,8 +310,13 @@ interface FallbackShellItem {
   segment: string;
 }
 
-function splitFallbackShellStatements(command: string): FallbackShellItem[][] {
-  const statements: FallbackShellItem[][] = [];
+interface FallbackShellStatement {
+  items: FallbackShellItem[];
+  background: boolean;
+}
+
+function splitFallbackShellStatements(command: string): FallbackShellStatement[] {
+  const statements: FallbackShellStatement[] = [];
   let currentStatement: FallbackShellItem[] = [];
   let quote: "'" | '"' | null = null;
   let parenDepth = 0;
@@ -287,10 +341,10 @@ function splitFallbackShellStatements(command: string): FallbackShellItem[][] {
     }
   };
 
-  const endStatement = () => {
+  const endStatement = (background = false) => {
     pushItem(null);
     if (currentStatement.length > 0) {
-      statements.push(currentStatement);
+      statements.push({ items: currentStatement, background });
       currentStatement = [];
     }
     prevOp = null;
@@ -372,6 +426,16 @@ function splitFallbackShellStatements(command: string): FallbackShellItem[][] {
       prevOp = "&&";
       continue;
     }
+    if (
+      ch === "&" &&
+      command[index + 1] !== "&" &&
+      command[index - 1] !== ">" &&
+      command[index - 1] !== "<" &&
+      command[index + 1] !== ">"
+    ) {
+      endStatement(true);
+      continue;
+    }
     if (ch === "|" && command[index + 1] === "|") {
       pushItem("||");
       index++;
@@ -407,33 +471,67 @@ function addShellSegmentReadPaths(
   }
 }
 
+const COMPOUND_OPEN_KEYWORDS = new Set(["if", "while", "until", "for", "select", "case"]);
+const COMPOUND_MID_KEYWORDS = new Set(["then", "elif", "else", "do", "in"]);
+const COMPOUND_CLOSE_KEYWORDS = new Set(["fi", "done", "esac"]);
+
 function completeShellInspectionPaths(command: string, cwd?: string): string[] {
   const paths: string[] = [];
   let dirPrefix: string | null = "";
+  let compoundDepth = 0;
+  let compoundTouchedCd = false;
   const statements = splitFallbackShellStatements(command);
   for (let stmtIndex = 0; stmtIndex < statements.length; stmtIndex++) {
     const statement = statements[stmtIndex];
+    const items = statement.items;
     const isLastStatement = stmtIndex === statements.length - 1;
     let inOrBranch = false;
     let conditionalCd = false;
 
-    for (let itemIndex = 0; itemIndex < statement.length; itemIndex++) {
-      const { prevOp, segment } = statement[itemIndex];
+    for (let itemIndex = 0; itemIndex < items.length; itemIndex++) {
+      const { prevOp, segment } = items[itemIndex];
       if (prevOp === "||") inOrBranch = true;
       const isOrConditional = inOrBranch || prevOp === "||";
       const isAndConditional = prevOp === "&&";
       const isConditionalStatement = isOrConditional || isAndConditional;
-      const hasLaterOrInStatement = statement.slice(itemIndex + 1).some((later) => later.prevOp === "||");
-      const isGuaranteedIfOuterExitsZero = !isOrConditional && (!isAndConditional || (isLastStatement && !hasLaterOrInStatement));
+      const hasLaterOrInStatement = items.slice(itemIndex + 1).some((later) => later.prevOp === "||");
 
-      if (/[|<>`$(){}]/.test(segment)) {
+      const words = shellWords(segment);
+      const firstWord = words?.[0] ?? "";
+      if (COMPOUND_OPEN_KEYWORDS.has(firstWord)) {
+        compoundDepth++;
+        if (/\bcd(?:\s|$)/.test(segment)) {
+          dirPrefix = null;
+          compoundTouchedCd = true;
+        }
+        continue;
+      }
+      if (COMPOUND_CLOSE_KEYWORDS.has(firstWord)) {
+        compoundDepth = Math.max(0, compoundDepth - 1);
+        if (compoundDepth === 0 && compoundTouchedCd) {
+          dirPrefix = null;
+          compoundTouchedCd = false;
+        }
+        continue;
+      }
+      if (compoundDepth > 0 || COMPOUND_MID_KEYWORDS.has(firstWord) || firstWord === "!") {
+        if (/\bcd(?:\s|$)/.test(segment)) {
+          dirPrefix = null;
+          compoundTouchedCd = true;
+        }
+        continue;
+      }
+
+      const isGuaranteedIfOuterExitsZero =
+        !statement.background && !isOrConditional && (!isAndConditional || (isLastStatement && !hasLaterOrInStatement));
+
+      if (/[|<>`$(){}&]/.test(segment)) {
         if (/\bcd(?:\s|$)/.test(segment)) {
           dirPrefix = null;
           conditionalCd = isConditionalStatement;
         }
         continue;
       }
-      const words = shellWords(segment);
       if (!words || words.length === 0) {
         if (/\bcd(?:\s|$)/.test(segment)) {
           dirPrefix = null;
@@ -442,7 +540,7 @@ function completeShellInspectionPaths(command: string, cwd?: string): string[] {
         continue;
       }
       if (words[0] === "cd") {
-        if (isOrConditional) {
+        if (statement.background || isOrConditional) {
           dirPrefix = null;
           conditionalCd = true;
         } else {

@@ -1384,4 +1384,115 @@ describe("Issue #342: action-cap residue regressions", () => {
 		await f.result("bash", indentedNewlineCommand, "ready\nready", false);
 		expect((await f.call("bash", newlineCommand))?.block).toBe(true);
 	});
+
+	it("(2l) does not credit skipped reads after comments, inside compound blocks, early-quitting multi-file sed, or cd /", async () => {
+		vi.stubEnv("VINCI_CODE", "1");
+		const repo = createDisposableGitRepo();
+		tempDirs.push(repo);
+		const f = createLoopbreakFixture(repo, {
+			beforeExtensions: [scope as unknown as (pi: never) => void],
+			extraCtx: { hasUI: false },
+		});
+		await f.start("Check r7 ownership & loopbreak edge cases");
+
+		addVinciSourceOwnershipCandidates(["src/app.mjs", "etc/hosts"]);
+
+		// 1a. Comment before newline + `true` skips the `&& cat`, must NOT credit `src/app.mjs`.
+		const commentedAndTrue = { command: "false && cat src/app.mjs # inspect\ntrue" };
+		expect(await f.call("bash", commentedAndTrue)).toBeUndefined();
+		await f.result("bash", commentedAndTrue, "", false);
+		expect(pendingVinciSourceOwnershipPaths()).toEqual(["src/app.mjs", "etc/hosts"]);
+
+		// 1b. Trailing sed comment followed by another command must NOT credit skipped sed.
+		const commentedSedAndTrue = { command: "false && sed -n '1p' src/app.mjs # note\ntrue" };
+		expect(await f.call("bash", commentedSedAndTrue)).toBeUndefined();
+		await f.result("bash", commentedSedAndTrue, "", false);
+		expect(pendingVinciSourceOwnershipPaths()).toEqual(["src/app.mjs", "etc/hosts"]);
+
+		// 1c. Backgrounded && lists must NOT credit skipped or unawaited reads.
+		const bgSkippedCat = { command: "false && # note\ncat src/app.mjs &" };
+		expect(await f.call("bash", bgSkippedCat)).toBeUndefined();
+		await f.result("bash", bgSkippedCat, "", false);
+		expect(pendingVinciSourceOwnershipPaths()).toEqual(["src/app.mjs", "etc/hosts"]);
+
+		const bgChainCat = { command: "cat src/app.mjs && true &" };
+		expect(await f.call("bash", bgChainCat)).toBeUndefined();
+		await f.result("bash", bgChainCat, "", false);
+		expect(pendingVinciSourceOwnershipPaths()).toEqual(["src/app.mjs", "etc/hosts"]);
+
+		// 1d. Escaped space before # inside brace group is NOT a comment, so cd pkg is preserved.
+		const escapedHashBraceCd = { command: "{ : word\\ #tag; cd pkg\n} && cat src/app.mjs" };
+		expect(await f.call("bash", escapedHashBraceCd)).toBeUndefined();
+		await f.result("bash", escapedHashBraceCd, "export const pkg = true;", false);
+		expect(pendingVinciSourceOwnershipPaths()).toEqual(["src/app.mjs", "etc/hosts"]);
+
+		// 1e. Conditional `if false; then ... fi` block must NOT credit skipped `cat`.
+		const ifFalseCat = { command: "if false; then\ncat src/app.mjs\nfi" };
+		expect(await f.call("bash", ifFalseCat)).toBeUndefined();
+		await f.result("bash", ifFalseCat, "", false);
+		expect(pendingVinciSourceOwnershipPaths()).toEqual(["src/app.mjs", "etc/hosts"]);
+
+		// 2. Multi-file early-quitting `sed` must NOT credit later unread operands.
+		const quitSed = { command: "sed -n '1p;1q' README.md src/app.mjs" };
+		expect(await f.call("bash", quitSed)).toBeUndefined();
+		await f.result("bash", quitSed, "header", false);
+		expect(pendingVinciSourceOwnershipPaths()).toEqual(["src/app.mjs", "etc/hosts"]);
+
+		// 3. `cd /` updates dirPrefix to `/` so `cat etc/hosts` reads `/etc/hosts`, NOT project `etc/hosts`.
+		const cdRootCat = { command: "cd / && cat etc/hosts" };
+		expect(await f.call("bash", cdRootCat)).toBeUndefined();
+		await f.result("bash", cdRootCat, "127.0.0.1 localhost", false);
+		expect(pendingVinciSourceOwnershipPaths()).toEqual(["src/app.mjs", "etc/hosts"]);
+
+		// Control: an unconditional single-file read STILL satisfies the checkpoint.
+		const actualCat = { command: "cat src/app.mjs" };
+		expect(await f.call("bash", actualCat)).toBeUndefined();
+		await f.result("bash", actualCat, "export const x = 1;", false);
+		expect(pendingVinciSourceOwnershipPaths()).toEqual(["etc/hosts"]);
+	});
+
+	it("(2m) loopbreak repeat detection keeps ordinary command-separating newlines distinct from spaces", async () => {
+		vi.stubEnv("VINCI_CODE", "1");
+		const repo = createDisposableGitRepo();
+		tempDirs.push(repo);
+		const f = createLoopbreakFixture(repo);
+		await f.start("Check ordinary newline separation in loopbreak");
+
+		const spaceCmd = { command: "echo ready echo ready" };
+		expect(await f.call("bash", spaceCmd)).toBeUndefined();
+		await f.result("bash", spaceCmd, "ready echo ready", false);
+		expect(await f.call("bash", spaceCmd)).toBeUndefined();
+		await f.result("bash", spaceCmd, "ready echo ready", false);
+
+		// Separate command after newline must NOT collide with single-line spaceCmd.
+		const newlineCmd = { command: "echo ready\necho ready" };
+		expect(await f.call("bash", newlineCmd)).toBeUndefined();
+		await f.result("bash", newlineCmd, "ready\nready", false);
+
+		// Same multiline command with extra indent still matches and blocks on the 3rd identical repeat.
+		const indentedCmd = { command: "echo ready\n  echo ready" };
+		expect(await f.call("bash", indentedCmd)).toBeUndefined();
+		await f.result("bash", indentedCmd, "ready\nready", false);
+		expect((await f.call("bash", newlineCmd))?.block).toBe(true);
+
+		// Post-comment newlines also stay distinct from spaces.
+		const commentedLines = { command: "echo x # note\necho a\necho b" };
+		const commentedSpaces = { command: "echo x # note\necho a echo b" };
+		expect(await f.call("bash", commentedLines)).toBeUndefined();
+		await f.result("bash", commentedLines, "x\na\nb", false);
+		expect(await f.call("bash", commentedLines)).toBeUndefined();
+		await f.result("bash", commentedLines, "x\na\nb", false);
+		expect(await f.call("bash", commentedSpaces)).toBeUndefined();
+		await f.result("bash", commentedSpaces, "x\na echo b", false);
+
+		// Space after escaped newline separates arguments and must NOT collapse with unspaced form.
+		const escapedNewlineSpaced = { command: "echo a\\\n b" };
+		const escapedNewlineJoined = { command: "echo a\\\nb" };
+		expect(await f.call("bash", escapedNewlineSpaced)).toBeUndefined();
+		await f.result("bash", escapedNewlineSpaced, "a b", false);
+		expect(await f.call("bash", escapedNewlineSpaced)).toBeUndefined();
+		await f.result("bash", escapedNewlineSpaced, "a b", false);
+		expect(await f.call("bash", escapedNewlineJoined)).toBeUndefined();
+		await f.result("bash", escapedNewlineJoined, "ab", false);
+	});
 });
