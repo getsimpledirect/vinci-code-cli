@@ -173,7 +173,7 @@ function safeAndChainSegments(command: string): string[] | undefined {
   return segments;
 }
 
-function shellWords(segment: string): string[] | undefined {
+export function shellWords(segment: string): string[] | undefined {
   const words: string[] = [];
   let token = "";
   let quote: "'" | '"' | null = null;
@@ -373,6 +373,117 @@ function parseHeredocOperator(
   return { operatorText, nextIndex: cursor, spec: { delimiter, stripLeadingTabs } };
 }
 
+const GIT_SAFE_NO_ARG_FLAGS = new Set([
+  "--no-pager",
+  "--no-replace-objects",
+  "--no-lazy-fetch",
+  "--no-optional-locks",
+  "--literal-pathspecs",
+  "--glob-pathspecs",
+  "--noglob-pathspecs",
+  "--icase-pathspecs",
+]);
+
+/** Extract the git subcommand when no dangerous global/helper options are present. */
+export function readOnlyGitSubcommand(words: readonly string[]): string | undefined {
+  if (
+    words.some(
+      (w) =>
+        w === "-c" ||
+        (w.startsWith("-c") && !w.startsWith("--")) ||
+        w === "--config-env" ||
+        w.startsWith("--config-env=") ||
+        w === "--exec-path" ||
+        w.startsWith("--exec-path=") ||
+        w === "--textconv" ||
+        w === "--ext-diff" ||
+        w.startsWith("-O") ||
+        /^--(?:output|ext-diff)(?:=|$)/.test(w),
+    )
+  ) {
+    return undefined;
+  }
+  let index = 1;
+  while (index < words.length) {
+    const word = words[index];
+    if (GIT_SAFE_NO_ARG_FLAGS.has(word)) {
+      index++;
+      continue;
+    }
+    if (word === "-C" || word === "--git-dir" || word === "--work-tree" || word === "--namespace") {
+      if (!words[index + 1]) return undefined;
+      index += 2;
+      continue;
+    }
+    if (word.startsWith("-C") && !word.startsWith("--") && word.length > 2) {
+      index++;
+      continue;
+    }
+    if (
+      word.startsWith("--git-dir=") ||
+      word.startsWith("--work-tree=") ||
+      word.startsWith("--namespace=")
+    ) {
+      if (!word.slice(word.indexOf("=") + 1)) return undefined;
+      index++;
+      continue;
+    }
+    if (word.startsWith("-")) return undefined;
+    return word;
+  }
+  return undefined;
+}
+
+/** Quote-aware splitter for `;`, `&&`, `||`, and `|` pipeline/list operators. Returns undefined on unclosed quotes. */
+export function splitQuotedShellSegments(command: string): string[] | undefined {
+  const segments: string[] = [];
+  let quote: "'" | '"' | null = null;
+  let start = 0;
+  for (let index = 0; index < command.length; index++) {
+    const ch = command[index];
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === "\\" && index + 1 < command.length) {
+        index++;
+        continue;
+      }
+      if (ch === '"') quote = null;
+      continue;
+    }
+    if (ch === "\\" && index + 1 < command.length) {
+      index++;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (ch === ";") {
+      segments.push(command.slice(start, index));
+      start = index + 1;
+      continue;
+    }
+    if (ch === "&" && command[index + 1] === "&") {
+      segments.push(command.slice(start, index));
+      index++;
+      start = index + 1;
+      continue;
+    }
+    if (ch === "|") {
+      segments.push(command.slice(start, index));
+      if (command[index + 1] === "|") index++;
+      start = index + 1;
+      continue;
+    }
+  }
+  if (quote) return undefined;
+  segments.push(command.slice(start));
+  return segments;
+}
+
 function splitFallbackShellStatements(command: string): FallbackShellStatement[] {
   const statements: FallbackShellStatement[] = [];
   let currentStatement: FallbackShellItem[] = [];
@@ -489,27 +600,20 @@ function splitFallbackShellStatements(command: string): FallbackShellStatement[]
       continue;
     }
     if (ch === "\n") {
-      if (pendingHeredocs.length > 0 && parenDepth === 0 && braceDepth === 0) {
+      if (parenDepth === 0 && braceDepth === 0) {
         if (cleaned.trim() === "" && (prevOp !== null || pendingLineContinuationOp !== null)) {
           pendingLineContinuationOp = pendingLineContinuationOp ?? prevOp;
           prevOp = null;
         } else {
           endStatement();
         }
+      } else {
+        cleaned += ch;
+      }
+      if (pendingHeredocs.length > 0) {
         const resumedIndex = skipHeredocBodies(index + 1);
         if (resumedIndex === undefined) return [];
         index = resumedIndex;
-        continue;
-      }
-      if (parenDepth > 0 || braceDepth > 0) {
-        cleaned += ch;
-        continue;
-      }
-      if (cleaned.trim() === "" && (prevOp !== null || pendingLineContinuationOp !== null)) {
-        pendingLineContinuationOp = pendingLineContinuationOp ?? prevOp;
-        prevOp = null;
-      } else {
-        endStatement();
       }
       continue;
     }

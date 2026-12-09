@@ -995,6 +995,22 @@ describe("Issue #342: action-cap residue regressions", () => {
 		for (const fn of handlers.input ?? []) await fn({ text: "continue", source: "interactive" }, ctx);
 		const afterContinue = getVinciVerificationState();
 		expect(afterContinue.variant === "normal" ? afterContinue.recoveryAttempts : -1).toBe(0);
+		expect(afterContinue.variant === "normal" ? afterContinue.status : "none").toBe("failed");
+
+		// Isolated wasStopped check with 1 prior recovery attempt (not exhausted) and mid-stream queued continue.
+		recordVinciVerificationRecovery();
+		const oneAttempt = getVinciVerificationState();
+		expect(oneAttempt.variant === "normal" ? oneAttempt.recoveryAttempts : -1).toBe(1);
+		requestVinciAutomationStop("Vinci stopped this turn.");
+		for (const fn of handlers.input ?? []) {
+			await fn({ text: "continue", source: "interactive", streamingBehavior: "followUp" }, ctx);
+		}
+		for (const fn of handlers.message_start ?? []) {
+			await fn({ message: { role: "user", content: [{ type: "text", text: "continue" }] } }, ctx);
+		}
+		const afterMidStream = getVinciVerificationState();
+		expect(afterMidStream.variant === "normal" ? afterMidStream.status : "none").toBe("failed");
+		expect(afterMidStream.variant === "normal" ? afterMidStream.recoveryAttempts : -1).toBe(0);
 	});
 
 	it("(2f) admitted cd && sed ownership read satisfies pending ownership on success (not failure) and unblocks edits", async () => {
@@ -1513,10 +1529,15 @@ describe("Issue #342: action-cap residue regressions", () => {
 		await f.start("Fix bug safely");
 		addVinciSourceOwnershipCandidates(["src/app.mjs"]);
 
-		// Heredoc body must never be treated as a real shell command.
+		// Heredoc body must never be treated as a real shell command (including inside subshells).
 		const heredocNoop = { command: ": <<'EOF'\ncat src/app.mjs\nEOF" };
 		expect(await f.call("bash", heredocNoop)).toBeUndefined();
 		await f.result("bash", heredocNoop, "", false);
+		expect(pendingVinciSourceOwnershipPaths()).toEqual(["src/app.mjs"]);
+
+		const subshellHeredoc = { command: "(\n: <<'EOF'\n); cat src/app.mjs\nEOF\n)" };
+		expect(await f.call("bash", subshellHeredoc)).toBeUndefined();
+		await f.result("bash", subshellHeredoc, "", false);
 		expect(pendingVinciSourceOwnershipPaths()).toEqual(["src/app.mjs"]);
 
 		// Truncated read and bash outputs can hide the candidate completely and must not credit it.
@@ -1536,16 +1557,39 @@ describe("Issue #342: action-cap residue regressions", () => {
 		);
 		expect(pendingVinciSourceOwnershipPaths()).toEqual(["src/app.mjs"]);
 
+		// Complete untruncated reads/cats containing literal truncation-like fixture text still credit ownership.
+		await f.result(
+			"read",
+			truncatedRead,
+			"const note = '[Showing lines 1-3 of 10. Full output: /tmp/example]';\n",
+			false,
+			{},
+		);
+		expect(pendingVinciSourceOwnershipPaths()).toEqual([]);
+
+		addVinciSourceOwnershipCandidates(["src/app.mjs"]);
+		await f.result(
+			"bash",
+			truncatedBash,
+			"const note = '[Showing lines 1-3 of 10. Full output: /tmp/example]';\n",
+			false,
+			{},
+		);
+		expect(pendingVinciSourceOwnershipPaths()).toEqual([]);
+
 		// Control: an untruncated successful read credits the candidate.
+		addVinciSourceOwnershipCandidates(["src/app.mjs"]);
 		await f.result("bash", truncatedBash, "export const x = 1;\n", false);
 		expect(pendingVinciSourceOwnershipPaths()).toEqual([]);
 	});
 
-	it("(2o) keeps failed-read latch across git --no-pager status", async () => {
+	it("(2o) keeps failed-read latch across git --no-pager and --no-optional-locks status while flagging quoted mutating git", async () => {
 		vi.stubEnv("VINCI_CODE", "1");
 		const repo = createDisposableGitRepo();
 		tempDirs.push(repo);
 		expect(bashLooksMutating("git --no-pager status")).toBe(false);
+		expect(bashLooksMutating("git --no-optional-locks status")).toBe(false);
+		expect(bashLooksMutating('git -C "repo status fixtures" add tracked.txt')).toBe(true);
 		expect(bashLooksMutating("git --no-pager reset --hard")).toBe(true);
 
 		const f = createLoopbreakFixture(repo);
@@ -1559,6 +1603,10 @@ describe("Issue #342: action-cap residue regressions", () => {
 		expect(await f.call("bash", gitNoPagerStatus)).toBeUndefined();
 		await f.result("bash", gitNoPagerStatus, "nothing to commit", false);
 
+		const gitNoLocksStatus = { command: "git --no-optional-locks status" };
+		expect(await f.call("bash", gitNoLocksStatus)).toBeUndefined();
+		await f.result("bash", gitNoLocksStatus, "nothing to commit", false);
+
 		// Unchanged repeat of the failed read-only shell command must still be blocked.
 		const repeatedFailingCat = await f.call("bash", failingCat);
 		expect(repeatedFailingCat?.block).toBe(true);
@@ -1569,7 +1617,7 @@ describe("Issue #342: action-cap residue regressions", () => {
 		const repo = createDisposableGitRepo();
 		tempDirs.push(repo);
 		const readOnlyPrompt =
-			"This is a read-only verification request: you must not edit, write, stage, commit, restore, or remove any project file.";
+			"> Quoted earlier note\n\n  This is a read-only verification request: you must not edit, write, stage, commit, restore, or remove any project file.";
 		const branch: Array<{ type: string; message: { role: string; content: Array<{ type: string; text: string }> } }> =
 			[
 				{ type: "message", message: { role: "user", content: [{ type: "text", text: readOnlyPrompt }] } },
@@ -1721,6 +1769,77 @@ describe("Issue #342: action-cap residue regressions", () => {
 				);
 			}
 		}
+		await new Promise((resolveTimer) => setTimeout(resolveTimer, 260));
+		expect(abortedCount).toBe(1);
+		expect(limitStop?.turnstopSignal).toBe(signalController.signal);
+	});
+
+	it("(3d-ii) preserves queued continue when deferred abort was armed BEFORE action cap fired", async () => {
+		vi.stubEnv("VINCI_CODE", "1");
+		const repo = createDisposableGitRepo();
+		tempDirs.push(repo);
+		const handlers: Record<string, Array<(event: unknown, ctx: unknown) => Promise<unknown>>> = {};
+		const signalController = new AbortController();
+		let abortedCount = 0;
+		const ctx = {
+			hasUI: true,
+			mode: "tui",
+			cwd: repo,
+			signal: signalController.signal,
+			sessionManager: { getSessionId: () => "session-342-deferred-before-cap", getBranch: () => [] },
+			ui: { notify() {} },
+			abort() {
+				abortedCount++;
+			},
+		};
+		loopbreak({
+			on(name: string, fn: (event: unknown, ctx: unknown) => Promise<unknown>) {
+				if (!handlers[name]) handlers[name] = [];
+				handlers[name].push(fn);
+			},
+			sendMessage() {},
+			registerCommand() {},
+			registerTool() {},
+			appendEntry() {},
+		} as never);
+
+		for (const fn of handlers.input ?? []) await fn({ text: "Update lots of files", source: "interactive" }, ctx);
+		for (const fn of handlers.agent_start ?? []) await fn({}, ctx);
+
+		// Arm deferred stop BEFORE actionLimitStop exists.
+		for (let i = 0; i < 6; i++) {
+			for (const fn of handlers.message_end ?? []) {
+				await fn(
+					{
+						message: {
+							role: "toolResult",
+							toolName: "edit",
+							isError: true,
+							content: [
+								{
+									type: "text",
+									text: "Validation failed for tool \"edit\": must have required property 'edits'",
+								},
+							],
+						},
+					},
+					ctx,
+				);
+			}
+		}
+
+		// Now trip the action cap before the 200ms timer fires.
+		let limitStop: { turnstopSignal?: AbortSignal } | undefined;
+		for (let i = 1; i <= TURN_CALL_CEILING + 1; i++) {
+			for (const fn of handlers.tool_call ?? []) {
+				const res = (await fn({ toolName: "bash", input: { command: `act-late-${i}` } }, ctx)) as
+					| { vinciActionLimitStop?: { turnstopSignal?: AbortSignal } }
+					| undefined;
+				if (res?.vinciActionLimitStop) limitStop = res.vinciActionLimitStop;
+			}
+		}
+		expect(limitStop).toBeDefined();
+
 		await new Promise((resolveTimer) => setTimeout(resolveTimer, 260));
 		expect(abortedCount).toBe(1);
 		expect(limitStop?.turnstopSignal).toBe(signalController.signal);

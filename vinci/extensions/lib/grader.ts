@@ -124,7 +124,7 @@ export function currentRequestForbidsEdits(ctx: ExtensionContext): boolean {
 			.replace(/`[^`\n]*(?:`|$)|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|“[^”]*”|‘[^’]*’/g, " ");
 		if (CONTINUEISH_PROMPT.test(text) || CONTINUEISH_PROMPT.test(prose)) continue;
 		// These explicit declarations are supported, not a general natural-language intent classifier.
-		return /(?:^|[.!?;]\s+)This is a read-only (?:verification|review|assessment) request\s*[:,.]/i.test(prose) &&
+		return /(?:^|\n|[.!?;])\s*This is a read-only (?:verification|review|assessment) request\s*[:,.]/i.test(prose) &&
 			/\b(?:do|must) not edit(?:, write, stage, commit, restore, or remove)? any project files?\b/i.test(prose);
 	}
 	return false;

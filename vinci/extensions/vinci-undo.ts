@@ -32,6 +32,7 @@ import { spawnSync } from "node:child_process";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { persistVinciVerificationState } from "./lib/control.ts";
+import { readOnlyGitSubcommand, shellWords, splitQuotedShellSegments } from "./lib/source-ownership-state.ts";
 import { recordVinciMutation, vinciCheckWarrantedPath } from "./lib/verification-state.ts";
 
 // A restored file that no longer parses is a sign the backup captured a mid-edit / interrupted state, so
@@ -211,33 +212,6 @@ function wrappedCommand(words: readonly string[]): string[] | undefined {
   return [];
 }
 
-function readOnlyGitSubcommand(words: readonly string[]): string | undefined {
-  if (words.some((w) => w === "-c" || w === "--textconv" || w === "--ext-diff" || w.startsWith("-O") || /^--(?:output|ext-diff)(?:=|$)/.test(w))) {
-    return undefined;
-  }
-  let index = 1;
-  while (index < words.length) {
-    const word = words[index];
-    if (word === "--no-pager") {
-      index++;
-      continue;
-    }
-    if (word === "-C" || word === "--git-dir" || word === "--work-tree") {
-      if (!words[index + 1]) return undefined;
-      index += 2;
-      continue;
-    }
-    if (word.startsWith("--git-dir=") || word.startsWith("--work-tree=")) {
-      if (!word.slice(word.indexOf("=") + 1)) return undefined;
-      index++;
-      continue;
-    }
-    if (word.startsWith("-")) return undefined;
-    return word;
-  }
-  return undefined;
-}
-
 function bashWordsLookMutating(words: string[], segment: string): boolean {
   if (!words.length) return false;
   const cmd = words[0].replace(/^.*\//, "");
@@ -274,11 +248,16 @@ export function bashLooksMutating(command: string): boolean {
   const scrubbed = text.replace(/[&\d]?>{1,2}\s*\/dev\/null/g, " ").replace(/\d?>&\d/g, " ");
   if (scrubbed.includes(">")) return true;
   if (/\btee\b/.test(scrubbed)) return true;
-  for (const segment of scrubbed.split(/&&|\|\||;|\|/)) {
-    const words = segment
-      .trim()
-      .split(/\s+/)
-      .filter((word) => word && !/^[A-Za-z_][A-Za-z0-9_]*=/.test(word)); // skip env-var prefixes
+  const segments = splitQuotedShellSegments(scrubbed);
+  if (!segments) return true;
+  for (const rawSegment of segments) {
+    const segment = rawSegment.trim();
+    if (!segment) continue;
+    const words = shellWords(segment);
+    if (!words) return true;
+    while (words.length > 0 && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[0])) {
+      words.shift();
+    }
     if (!words.length) continue;
     if (bashWordsLookMutating(words, segment)) return true;
   }

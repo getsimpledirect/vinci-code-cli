@@ -44,7 +44,11 @@ import {
   vinciTaskIdOf,
 } from "./lib/hard-stop.ts";
 import { isVinciFinalizationCommand, isVinciUnattended } from "./lib/unattended.ts";
-import { isPendingVinciSourceOwnershipInspection, pendingVinciSourceOwnershipPaths } from "./lib/source-ownership-state.ts";
+import {
+  isPendingVinciSourceOwnershipInspection,
+  pendingVinciSourceOwnershipPaths,
+  readOnlyGitSubcommand,
+} from "./lib/source-ownership-state.ts";
 import { bashLooksMutating } from "./vinci-undo.ts";
 import { getVinciUiState } from "./lib/ui-state.ts";
 import {
@@ -734,35 +738,6 @@ function isTrackedFile(cwd: string, path: string): boolean {
   return trackedPaths(canonicalCwd).has(absolute);
 }
 
-function readOnlyGitSubcommand(words: readonly string[]): string | undefined {
-  // Configuration and textconv/ext-diff options can execute helpers/hooks even under read-only
-  // subcommands; any of them disqualifies the whole command from read-only classing (round-12).
-  if (words.some((w) => w === "-c" || w === "--textconv" || w === "--ext-diff" || w.startsWith("-O"))) {
-    return undefined;
-  }
-  let index = 1;
-  while (index < words.length) {
-    const word = words[index];
-    if (word === "--no-pager") {
-      index++;
-      continue;
-    }
-    if (word === "-C" || word === "--git-dir" || word === "--work-tree") {
-      if (!words[index + 1]) return undefined;
-      index += 2;
-      continue;
-    }
-    if (word.startsWith("--git-dir=") || word.startsWith("--work-tree=")) {
-      if (!word.slice(word.indexOf("=") + 1)) return undefined;
-      index++;
-      continue;
-    }
-    if (word.startsWith("-")) return undefined;
-    return word;
-  }
-  return undefined;
-}
-
 const READ_ONLY_SED_SCRIPT =
   /^\s*(?:(?:\d+|\$|\+\d+|\/(?:\\.|[^/\\])+\/)(?:\s*,\s*(?:\d+|\$|\+\d+|\/(?:\\.|[^/\\])+\/))?\s*!?\s*[pq=ln]\s*;?\s*)+$/;
 
@@ -1088,6 +1063,7 @@ export default function (pi: ExtensionAPI) {
   let readOnlyFailStreak = 0; // failing read-only shell commands in a row; they never feed errorStreak
   let hardBlocks = 0; // firm blocks issued this turn (arms the opt-in deferred turn-stop)
   let stopScheduled = false; // the deferred turn-stop fires at most once per turn
+  let turnEpoch = 0; // increments on each non-carried turn so an older timer never aborts a newer turn
   let carryRepeats = false; // non-interactive continuations keep budget and fixation state across turns
   let silentRounds = 0; // consecutive tool rounds with no narration (drives the talk-more nudge)
   let narrationNudges = 0; // nudges sent this turn (capped — remind, don't nag)
@@ -1126,6 +1102,7 @@ export default function (pi: ExtensionAPI) {
   pi.on("agent_start", async () => {
     stopScheduled = false;
     if (!carryRepeats) {
+      turnEpoch += 1;
       calls = 0;
       actionCalls = 0;
       actionLimitStop = undefined;
@@ -1202,14 +1179,20 @@ export default function (pi: ExtensionAPI) {
   function scheduleDeferredTurnStop(ctx: ExtensionContext): void {
     if (!TURNSTOP || stopScheduled) return;
     stopScheduled = true;
-    // The delayed abort must not interrupt a queued continue that has already started.
-    const cappedStop = actionLimitStop;
-    const stopCappedRun = cappedStop !== undefined && canTypeFreshTurnContinue(ctx);
-    const signal = stopCappedRun ? ctx.signal : undefined;
+    // Read current cap state when the timer runs so a deferred stop armed before a cap still
+    // attaches the active signal marker and preserves any queued `continue`.
+    const scheduledSignal = ctx.signal;
+    const scheduledEpoch = turnEpoch;
     setTimeout(() => {
       try {
-        if (stopCappedRun && (ctx.signal !== signal || signal?.aborted)) return;
-        if (cappedStop && signal) cappedStop.turnstopSignal = signal;
+        if (scheduledEpoch !== turnEpoch) return;
+        if (scheduledSignal && ctx.signal && ctx.signal !== scheduledSignal) return;
+        const cappedStop = actionLimitStop;
+        const signal = cappedStop && canTypeFreshTurnContinue(ctx) ? (ctx.signal ?? scheduledSignal) : undefined;
+        if (cappedStop && signal) {
+          if (signal.aborted) return;
+          cappedStop.turnstopSignal = signal;
+        }
         ctx.abort();
       } catch {
         /* best-effort — the caller already stopped or capped this turn */

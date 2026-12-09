@@ -843,18 +843,9 @@ export default function (pi: ExtensionAPI) {
 
   function toolResultIsTruncated(event: {
     details?: unknown;
-    content?: ReadonlyArray<{ type?: string; text?: string }>;
   }): boolean {
     const details = event.details as { truncation?: { truncated?: boolean; firstLineExceedsLimit?: boolean } } | undefined;
-    if (details?.truncation?.truncated || details?.truncation?.firstLineExceedsLimit) return true;
-    const text = (event.content ?? [])
-      .filter((part): part is { type: "text"; text: string } => part.type === "text" && typeof part.text === "string")
-      .map((part) => part.text)
-      .join("\n");
-    return (
-      /^\[Line \d+ is [^,\]]+, exceeds [^\]]+ limit\./m.test(text) ||
-      /\[Showing (?:lines|last) [^\]]+(?:\. Full output:|limit\])/m.test(text)
-    );
+    return Boolean(details?.truncation?.truncated || details?.truncation?.firstLineExceedsLimit);
   }
 
   pi.on("tool_result", async (event, ctx) => {

@@ -2203,7 +2203,31 @@ export default function (pi: ExtensionAPI) {
   // post-edit code (review round — mirrors the gate arm's revision equality).
   let adHocHarnessRevision = -1;
   let verificationWorkingUi: ExtensionContext["ui"] | undefined;
-  const queuedUserInputs: string[] = [];
+  const queuedUserInputs: Array<{ text: string; wasStopped: boolean }> = [];
+  const applyUserPromptVerificationBoundary = async (text: string, cwd: string, wasStopped: boolean) => {
+    clearVerificationWorking();
+    continueAfterTurn = false;
+    const stateBeforeInput = getVinciVerificationState();
+    const exhaustedRecovery =
+      stateBeforeInput.variant === "normal" && stateBeforeInput.recoveryAttempts >= MAX_RECOVERY_ATTEMPTS;
+    // "continue" after a kill+resume or stop is a CONTINUATION, not a new task: resetting here
+    // would discard pending verifier evidence while keeping spent budgets. A genuinely new prompt
+    // still resets everything.
+    if (
+      !CONTINUEISH_INPUT.test(text) &&
+      !STATUS_QUESTION_INPUT.test(text)
+    ) {
+      // A new/amended task: held steps from the previous task must not leak into this one's handoff.
+      clearVinciConfirmationGate();
+      clearVinciFactDisclaimer();
+      resetVinciVerificationState();
+      persistVerificationState();
+    } else if ((wasStopped || exhaustedRecovery) && CONTINUEISH_INPUT.test(text)) {
+      resetVinciVerificationRecovery();
+      persistVerificationState();
+    }
+    await captureTurnMutationBaseline(cwd);
+  };
   const showVerificationWorking = (ctx: ExtensionContext, message = VERIFICATION_WORKING_MESSAGE) => {
     if (!ctx.hasUI) return;
     verificationWorkingUi = ctx.ui;
@@ -2546,50 +2570,25 @@ export default function (pi: ExtensionAPI) {
 
   pi.on("input", async (event, ctx) => {
     const wasStopped = getVinciAutomationStop().stopped;
-    if (event.source !== "extension") clearVinciAutomationStop();
     if (event.streamingBehavior && event.source !== "extension" && event.text.trim()) {
-      queuedUserInputs.push(event.text);
+      queuedUserInputs.push({ text: event.text, wasStopped });
       return;
     }
     if (!event.streamingBehavior && event.source !== "extension") {
-      clearVerificationWorking();
-      continueAfterTurn = false;
-      const stateBeforeInput = getVinciVerificationState();
-      const exhaustedRecovery =
-        stateBeforeInput.variant === "normal" && stateBeforeInput.recoveryAttempts >= MAX_RECOVERY_ATTEMPTS;
-      // "continue" after a kill+resume is a CONTINUATION, not a new task: resetting here wiped the
-      // state session_start just restored, defeating the resume fix in its most common flow (found
-      // live 2026-07-16, day7 kill+resume test). A genuinely new prompt still resets everything.
-      if (
-        !CONTINUEISH_INPUT.test(event.text ?? "") &&
-        !STATUS_QUESTION_INPUT.test(event.text ?? "")
-      ) {
-        // A new/amended task: held steps from the previous task must not leak into this one's handoff.
-        clearVinciConfirmationGate();
-        clearVinciFactDisclaimer();
-        resetVinciVerificationState();
-        persistVerificationState();
-      } else if ((wasStopped || exhaustedRecovery) && CONTINUEISH_INPUT.test(event.text ?? "")) {
-        resetVinciVerificationRecovery();
-        persistVerificationState();
-      }
-      await captureTurnMutationBaseline(ctx.cwd);
+      clearVinciAutomationStop();
+      await applyUserPromptVerificationBoundary(event.text ?? "", ctx.cwd, wasStopped);
     }
   });
 
   pi.on("message_start", async (event, ctx) => {
     if (event.message.role !== "user" || queuedUserInputs.length === 0) return;
     const text = userMessageText(event.message.content);
-    const index = queuedUserInputs.indexOf(text);
+    const index = queuedUserInputs.findIndex((queued) => queued.text === text);
     if (index === -1) return;
-    queuedUserInputs.splice(index, 1);
-    continueAfterTurn = false;
+    const [queued] = queuedUserInputs.splice(index, 1);
+    const wasStopped = queued.wasStopped || getVinciAutomationStop().stopped;
     clearVinciAutomationStop();
-    clearVinciConfirmationGate();
-    clearVinciFactDisclaimer();
-    resetVinciVerificationState();
-    persistVerificationState();
-    await captureTurnMutationBaseline(ctx.cwd);
+    await applyUserPromptVerificationBoundary(text, ctx.cwd, wasStopped);
   });
 
   pi.on("tool_call", async (event, ctx) => {
