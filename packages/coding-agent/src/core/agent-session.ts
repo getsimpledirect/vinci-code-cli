@@ -1301,16 +1301,30 @@ export class AgentSession {
 	// [vinci] Set when a THRESHOLD compaction ends a turn; consumed by the auto-continue loop below.
 	private _vinciThresholdCompacted = false;
 	private _vinciAutoContinuation = false;
+	private _vinciOverflowRetry = false;
+
+	private _hasQueuedUserPrompt(): boolean {
+		return (
+			this._steeringSources.some((source) => source !== "extension") ||
+			this._followUpSources.some((source) => source !== "extension")
+		);
+	}
 
 	private async _runVinciAutoContinuation(message: AgentMessage): Promise<void> {
-		this._vinciAutoContinuation = true;
-		try {
-			await this.agent.prompt(message);
-		} finally {
-			this._vinciAutoContinuation = false;
-		}
-		while (await this._handlePostAgentRun()) {
-			await this.agent.continue();
+		const runWithAutoMarker = async (run: () => Promise<void>, autoContinuation: boolean) => {
+			this._vinciAutoContinuation = autoContinuation;
+			try {
+				await run();
+			} finally {
+				this._vinciAutoContinuation = false;
+			}
+		};
+		await runWithAutoMarker(() => this.agent.prompt(message), true);
+		while (true) {
+			const continuation = await this._handlePostAgentRunKind();
+			if (!continuation) break;
+			const carryAuto = continuation === "retry" || continuation === "overflow" || !this._hasQueuedUserPrompt();
+			await runWithAutoMarker(() => this.agent.continue(), carryAuto);
 		}
 	}
 
@@ -1350,8 +1364,19 @@ export class AgentSession {
 			if (replacedFollowUp) this._emitQueueUpdate();
 			this._vinciThresholdCompacted = false; // [vinci] fresh per user turn
 			await this.agent.prompt(messages);
-			while (await this._handlePostAgentRun()) {
-				await this.agent.continue();
+			while (true) {
+				const continuation = await this._handlePostAgentRunKind();
+				if (!continuation) break;
+				if (continuation === "overflow") {
+					this._vinciAutoContinuation = true;
+					try {
+						await this.agent.continue();
+					} finally {
+						this._vinciAutoContinuation = false;
+					}
+				} else {
+					await this.agent.continue();
+				}
 			}
 			// [vinci] Auto-continue after a threshold compaction ended the turn mid-task, so the user
 			// doesn't have to type "continue". SAFE BY CONSTRUCTION: only runs when a threshold
@@ -1495,7 +1520,7 @@ export class AgentSession {
 		}
 	}
 
-	private async _handlePostAgentRun(): Promise<boolean> {
+	private async _handlePostAgentRunKind(): Promise<"retry" | "overflow" | "queued" | false> {
 		const msg = this._lastAssistantMessage;
 		this._lastAssistantMessage = undefined;
 		if (!msg) {
@@ -1514,7 +1539,7 @@ export class AgentSession {
 			const generation = this._retryGeneration;
 			const willRetry = await this._prepareRetry(msg);
 			if (generation !== this._retryGeneration) return false;
-			if (willRetry) return true;
+			if (willRetry) return "retry";
 		}
 		// Any path that declines the pending retry (retries disabled during the wait, budget
 		// re-checked, cancellation) must still give extensions one terminal agent_end.
@@ -1530,13 +1555,16 @@ export class AgentSession {
 			this._retryAttempt = 0;
 		}
 
+		this._vinciOverflowRetry = false;
 		if (await this._checkCompaction(msg)) {
-			return true;
+			const isOverflow = this._vinciOverflowRetry;
+			this._vinciOverflowRetry = false;
+			return isOverflow ? "overflow" : "queued";
 		}
 
 		// The agent loop drains both queues before emitting agent_end. Any messages
 		// here were queued by agent_end extension handlers and need a continuation.
-		return this.agent.hasQueuedMessages();
+		return this.agent.hasQueuedMessages() ? "queued" : false;
 	}
 
 	/**
@@ -3081,6 +3109,7 @@ export class AgentSession {
 				if (lastMsg?.role === "assistant" && (lastMsg as AssistantMessage).stopReason === "error") {
 					this.agent.state.messages = messages.slice(0, -1);
 				}
+				this._vinciOverflowRetry = reason === "overflow";
 				return true;
 			}
 

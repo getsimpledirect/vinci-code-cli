@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
@@ -1008,7 +1008,10 @@ describe("Issue #342: action-cap residue regressions", () => {
 		}
 		expect(getVinciAutomationStop().stopped).toBe(true);
 		for (const fn of handlers.message_start ?? []) {
-			await fn({ message: { role: "user", content: [{ type: "text", text: "continue" }] } }, ctx);
+			await fn(
+				{ message: { role: "user", content: [{ type: "text", text: "continue" }] }, inputSource: "interactive" },
+				ctx,
+			);
 		}
 		expect(getVinciAutomationStop().stopped).toBe(false);
 		const afterMidStream = getVinciVerificationState();
@@ -2540,11 +2543,17 @@ describe("Issue #342: action-cap residue regressions", () => {
 	it("(r12-F2) stderr-only bash execution exiting 0 and trailing failing cd do not satisfy source ownership", async () => {
 		resetVinciSourceOwnership();
 		const repo = createDisposableGitRepo();
+		const binDir = mkdtempSync(join(tmpdir(), "vinci-r12-f2-bin-"));
+		const origPath = process.env.PATH ?? "";
 		const makeEditInput = (tag: string) => ({
 			path: "pkg/src/app.mjs",
 			edits: [{ oldText: "return a - b;", newText: `return a + b; // ${tag}` }],
 		});
 		try {
+			const sedShim = join(binDir, "sed");
+			writeFileSync(sedShim, "#!/bin/sh\necho 'sed: diagnostic notice on stderr' >&2\nexit 0\n", "utf8");
+			chmodSync(sedShim, 0o755);
+
 			const f = createLoopbreakFixture(repo, { extraExtensions: [scope] });
 			await f.start("Inspect and fix pkg/src/app.mjs");
 			addVinciSourceOwnershipCandidates(["pkg/src/app.mjs"], repo);
@@ -2554,14 +2563,18 @@ describe("Issue #342: action-cap residue regressions", () => {
 
 			const bashTool = createBashTool(repo);
 
-			// Real bash execution targeting pkg/src/app.mjs with zero stdout while exiting 0 (hasStdout: false).
-			const stderrCmd = { command: "sed -n '' pkg/src/app.mjs" };
+			// Real bash execution targeting pkg/src/app.mjs with valid read-only sed flags, zero stdout,
+			// non-empty stderr, and exit 0 (only `hasStdout === false` denies credit).
+			vi.stubEnv("PATH", `${binDir}:${origPath}`);
+			const stderrCmd = { command: "sed -n -e '1,10p' pkg/src/app.mjs" };
 			expect(await f.call("bash", stderrCmd)).toBeUndefined();
 			const stderrResult = await bashTool.execute("bash-stderr-only", stderrCmd);
+			vi.stubEnv("PATH", origPath);
 			const stderrText = stderrResult.content
 				.filter((part): part is { type: "text"; text: string } => part.type === "text")
 				.map((part) => part.text)
 				.join("\n");
+			expect(stderrText).toContain("diagnostic notice");
 			expect(stderrResult.details?.hasStdout).toBe(false);
 			await f.result("bash", stderrCmd, stderrText, false, stderrResult.details);
 			expect(pendingVinciSourceOwnershipPaths()).toEqual(["pkg/src/app.mjs"]);
@@ -2598,7 +2611,9 @@ describe("Issue #342: action-cap residue regressions", () => {
 			expect(pendingVinciSourceOwnershipPaths()).toEqual([]);
 			expect(await f.call("edit", makeEditInput("probe-final"))).toBeUndefined();
 		} finally {
+			vi.stubEnv("PATH", origPath);
 			resetVinciSourceOwnership();
+			rmSync(binDir, { recursive: true, force: true });
 			rmSync(repo, { recursive: true, force: true });
 		}
 	});
@@ -2674,8 +2689,10 @@ describe("Issue #342: action-cap residue regressions", () => {
 		expect(observedAgentStarts.map((e) => e.autoContinuation)).toEqual([undefined, true, undefined]);
 	});
 
-	it("(r12-F4) trailing '; echo ok' after a failed sed syntax check does not satisfy pending source ownership", async () => {
+	it("(r12-F4) trailing '; true' after a non-last read-only sed does not satisfy pending source ownership (isLastStatement mutation control)", async () => {
 		const repo = createDisposableGitRepo();
+		const binDir = mkdtempSync(join(tmpdir(), "vinci-r12-f4-bin-"));
+		const origPath = process.env.PATH ?? "";
 		tempDirs.push(repo);
 		const f = createLoopbreakFixture(repo, { extraExtensions: [scope] });
 		const makeEditInput = (oldText: string) => ({
@@ -2684,15 +2701,23 @@ describe("Issue #342: action-cap residue regressions", () => {
 		});
 
 		try {
+			const sedShim = join(binDir, "sed");
+			writeFileSync(sedShim, "#!/bin/sh\necho 'partial output before failing exit'\nexit 1\n", "utf8");
+			chmodSync(sedShim, 0o755);
+
 			await f.start("Fix pkg/src/app.mjs add()");
 			addVinciSourceOwnershipCandidates(["pkg/src/app.mjs"], repo);
 			const block1 = await f.call("edit", makeEditInput("probe-1"));
 			expect(block1?.block).toBe(true);
 
 			const bashTool = createBashTool(repo);
-			const maskedFailedSed = { command: "sed -n -e '{' pkg/src/app.mjs; echo ok" };
+			// Valid read-only sed script + single silent `; true` passes commandHasSingleOutputSed;
+			// ONLY `!isLastStatement` blocks false ownership credit when sed exits non-zero.
+			vi.stubEnv("PATH", `${binDir}:${origPath}`);
+			const maskedFailedSed = { command: "sed -n -e '1,10p' pkg/src/app.mjs; true" };
 			expect(await f.call("bash", maskedFailedSed)).toBeUndefined();
 			const maskedResult = await bashTool.execute("bash-masked-sed", maskedFailedSed);
+			vi.stubEnv("PATH", origPath);
 			const maskedText = maskedResult.content
 				.filter((part): part is { type: "text"; text: string } => part.type === "text")
 				.map((part) => part.text)
@@ -2716,7 +2741,9 @@ describe("Issue #342: action-cap residue regressions", () => {
 			expect(pendingVinciSourceOwnershipPaths()).toEqual([]);
 			expect(await f.call("edit", makeEditInput("probe-final"))).toBeUndefined();
 		} finally {
+			vi.stubEnv("PATH", origPath);
 			resetVinciSourceOwnership();
+			rmSync(binDir, { recursive: true, force: true });
 			rmSync(repo, { recursive: true, force: true });
 		}
 	});
@@ -2734,6 +2761,9 @@ describe("Issue #342: action-cap residue regressions", () => {
 					description: "Inject unmatched core agent follow-up",
 					parameters: { type: "object", properties: {} } as never,
 					async execute() {
+						// Queue and cancel a same-text user followUp directly on agent so queuedUserInputs retains it.
+						await harness.session.prompt("continue", { streamingBehavior: "followUp", source: "interactive" });
+						harness.session.agent.clearFollowUpQueue();
 						recordVinciMutation();
 						recordVinciVerification("node --test test/focused.test.mjs", false, "1 failed", true, "behavioral");
 						recordVinciVerificationRecovery();
@@ -2784,5 +2814,134 @@ describe("Issue #342: action-cap residue regressions", () => {
 		expect(getVinciAutomationStop().stopped).toBe(true);
 		const vs = getVinciVerificationState();
 		expect(vs.variant === "normal" ? vs.recoveryAttempts : -1).toBe(2);
+	});
+
+	it("(r13-F1) automatic retries and overflow compaction inside auto-continuation preserve action budget while queued user prompts reset", async () => {
+		vi.stubEnv("VINCI_CODE", "1");
+		vi.stubEnv("VINCI_NO_TURNSTOP", "1");
+
+		const executedProbes: string[] = [];
+		const observedStarts: Array<{ autoContinuation?: boolean; continuesRetry?: boolean }> = [];
+		const editTool: AgentTool = {
+			name: "edit",
+			label: "edit",
+			description: "Edit action",
+			parameters: { type: "object", properties: { step: { type: "string" } } } as never,
+			async execute(_id, params) {
+				executedProbes.push(String((params as { step?: unknown }).step ?? ""));
+				return { content: [{ type: "text", text: "ok" }], details: {} };
+			},
+		};
+
+		const harness = await createHarness({
+			tools: [editTool],
+			initialActiveToolNames: ["edit"],
+			extensionFactories: [
+				(pi) => {
+					pi.on("agent_start", async (event) => {
+						observedStarts.push({
+							autoContinuation: event.autoContinuation,
+							continuesRetry: event.continuesRetry,
+						});
+					});
+					pi.on("session_before_compact", async (event) => ({
+						compaction: {
+							summary: "compacted-summary",
+							firstKeptEntryId: event.preparation.firstKeptEntryId,
+							tokensBefore: event.preparation.tokensBefore,
+						},
+					}));
+				},
+				loopbreak,
+			],
+			settings: {
+				retry: { enabled: true, maxRetries: 2, baseDelayMs: 1 },
+				compaction: { enabled: true, keepRecentTokens: 1 },
+			},
+		});
+		harnesses.push(harness);
+		await bindInteractive(harness);
+
+		harness.setResponses([
+			...Array.from({ length: TURN_CALL_CEILING - 2 }, (_, i) =>
+				fauxAssistantMessage([fauxToolCall("edit", { step: `base-${i}` }, { id: `b-${i}` })], {
+					stopReason: "toolUse",
+				}),
+			),
+			// Ends with length cut so _runVinciAutoContinuation runs.
+			fauxAssistantMessage("Partial answer truncated by limit", { stopReason: "length" }),
+			// Inside _runVinciAutoContinuation: retryable provider error before edit #24.
+			fauxAssistantMessage("Temporary upstream failure", { stopReason: "error", errorMessage: "429 rate limit" }),
+			// Auto-retry resumes -> action #24 succeeds, then context overflow triggers compaction + continue().
+			fauxAssistantMessage([fauxToolCall("edit", { step: "retry-24" }, { id: "r-24" })], {
+				stopReason: "toolUse",
+			}),
+			fauxAssistantMessage("Context overflow error", {
+				stopReason: "error",
+				errorMessage: "prompt is too long: exceeded context window",
+			}),
+			// Overflow compaction retry resumes -> action #25 succeeds, action #26 is blocked by 25-action cap!
+			fauxAssistantMessage([fauxToolCall("edit", { step: "overflow-25" }, { id: "o-25" })], {
+				stopReason: "toolUse",
+			}),
+			fauxAssistantMessage([fauxToolCall("edit", { step: "overflow-26-over" }, { id: "o-26" })], {
+				stopReason: "toolUse",
+			}),
+			fauxAssistantMessage("Stopped after cap across retry and overflow."),
+			// Fresh queued user prompt after idle gets clean budget and no autoContinuation.
+			fauxAssistantMessage([fauxToolCall("edit", { step: "fresh-user" }, { id: "f-1" })], {
+				stopReason: "toolUse",
+			}),
+			fauxAssistantMessage("Done fresh user prompt."),
+		]);
+
+		await harness.session.prompt("Run work with auto-continuation retry and overflow");
+		expect(executedProbes).toHaveLength(TURN_CALL_CEILING);
+		expect(executedProbes).toContain("retry-24");
+		expect(executedProbes).toContain("overflow-25");
+		expect(executedProbes).not.toContain("overflow-26-over");
+		expect(getVinciAutomationStop().stopped).toBe(true);
+
+		await harness.session.prompt("Fresh explicit user turn");
+		expect(executedProbes).toContain("fresh-user");
+		expect(observedStarts).toEqual([
+			{ autoContinuation: undefined, continuesRetry: false },
+			{ autoContinuation: true, continuesRetry: false },
+			{ autoContinuation: true, continuesRetry: true },
+			{ autoContinuation: true, continuesRetry: false },
+			{ autoContinuation: undefined, continuesRetry: false },
+		]);
+	});
+
+	it("(r13-F3) failed earlier cd does not misattribute subsequent relative cat against pending ownership path", async () => {
+		resetVinciSourceOwnership();
+		const repo = createDisposableGitRepo();
+		tempDirs.push(repo);
+		// Create ./src/app.mjs in cwd while pending ownership targets missing-dir/src/app.mjs.
+		mkdirSync(join(repo, "src"), { recursive: true });
+		writeFileSync(join(repo, "src", "app.mjs"), "export const decoy = true;\n", "utf8");
+		try {
+			const f = createLoopbreakFixture(repo, { extraExtensions: [scope] });
+			await f.start("Fix missing-dir/src/app.mjs");
+			addVinciSourceOwnershipCandidates(["missing-dir/src/app.mjs"], repo);
+
+			const bashTool = createBashTool(repo);
+			const cmd = { command: "cd missing-dir; cat src/app.mjs" };
+			expect(await f.call("bash", cmd)).toBeUndefined();
+			const res = await bashTool.execute("bash-failed-cd-cat", cmd);
+			const outText = res.content
+				.filter((part): part is { type: "text"; text: string } => part.type === "text")
+				.map((part) => part.text)
+				.join("\n");
+			expect(res.details?.hasStdout).toBe(true);
+			expect(outText).toContain("decoy");
+			await f.result("bash", cmd, outText, false, res.details);
+
+			// Failed cd must never resolve relative cat src/app.mjs to missing-dir/src/app.mjs.
+			expect(pendingVinciSourceOwnershipPaths()).toEqual(["missing-dir/src/app.mjs"]);
+		} finally {
+			resetVinciSourceOwnership();
+			rmSync(repo, { recursive: true, force: true });
+		}
 	});
 });

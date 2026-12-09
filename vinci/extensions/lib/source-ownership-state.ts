@@ -780,7 +780,7 @@ function completeShellInspectionPaths(
         continue;
       }
       if (words[0] === "cd") {
-        if (statement.background || isOrConditional) {
+        if (!isGuaranteedIfOuterExitsZero) {
           dirPrefix = null;
           conditionalCd = true;
         } else {

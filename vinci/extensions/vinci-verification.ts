@@ -2588,12 +2588,10 @@ export default function (pi: ExtensionAPI) {
   pi.on("message_start", async (event, ctx) => {
     if (event.message.role !== "user") return;
     const inputSource = (event as { inputSource?: string }).inputSource;
-    if (inputSource === "extension") return;
+    if (inputSource === undefined || inputSource === "extension") return;
     const text = userMessageText(event.message.content);
+    if (!text.trim()) return;
     const index = queuedUserInputs.findIndex((queued) => queued.text === text);
-    const isUserQueuedDelivery =
-      index !== -1 || (inputSource !== undefined && text.trim().length > 0);
-    if (!isUserQueuedDelivery) return;
     const queued = index !== -1 ? queuedUserInputs.splice(index, 1)[0] : undefined;
     const wasStopped = Boolean(queued?.wasStopped) || getVinciAutomationStop().stopped;
     clearVinciAutomationStop();
