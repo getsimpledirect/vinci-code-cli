@@ -181,8 +181,21 @@ for (const mode of ["text", "json"]) {
   const erroredMsg = { role: "assistant", stopReason: "error", errorMessage: "500", content: [] };
   assert.equal(decide({ mode, lastMessage, submitted: ["finish the answer"], headlessExitHint: 3 }).exitCode, 3);
   assert.equal(decide({ mode, lastMessage, submitted: ["finish the answer"], headlessExitHint: 0 }).exitCode, 1);
-  assert.equal(decide({ mode, lastMessage: abortedMsg, submitted: ["finish the answer"], headlessExitHint: 3 }).exitCode, 3);
-  assert.equal(decide({ mode, lastMessage: abortedMsg, submitted: ["finish the answer"] }).exitCode, 1);
+  assert.equal(decide({ mode, lastMessage: abortedMsg, submitted: ["finish the answer"], headlessExitHint: 3 }).exitCode, 1);
+  assert.equal(
+    decide({
+      mode,
+      lastMessage: abortedMsg,
+      submitted: ["finish the answer"],
+      headlessExitHint: 3,
+      deferredCapAbort: true,
+    }).exitCode,
+    3,
+  );
+  assert.equal(
+    decide({ mode, lastMessage: abortedMsg, submitted: ["finish the answer"], deferredCapAbort: true }).exitCode,
+    1,
+  );
   assert.equal(decide({ mode, lastMessage: erroredMsg, submitted: ["finish the answer"], headlessExitHint: 3 }).exitCode, 1);
 }
 console.log("  print-mode exit code: provider failures are non-zero in both modes");

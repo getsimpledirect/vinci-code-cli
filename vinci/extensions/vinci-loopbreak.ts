@@ -1213,13 +1213,15 @@ export default function (pi: ExtensionAPI) {
         if (scheduledEpoch !== turnEpoch) return;
         if (scheduledSignal && ctx.signal !== scheduledSignal) return;
         const cappedStop = actionLimitStop;
-        const signal = cappedStop && canTypeFreshTurnContinue(ctx) ? (ctx.signal ?? scheduledSignal) : undefined;
+        const activeSignal = ctx.signal ?? scheduledSignal;
+        if (cappedStop && activeSignal?.aborted) return;
+        const signal = cappedStop && canTypeFreshTurnContinue(ctx) ? activeSignal : undefined;
         if (cappedStop && signal) {
-          if (signal.aborted) return;
           cappedStop.turnstopSignal = signal;
           cappedStop.turnstopSignals ??= new Set();
           cappedStop.turnstopSignals.add(signal);
         }
+        if (cappedStop) ctx.declareDeferredCapAbort?.();
         ctx.abort();
       } catch {
         /* best-effort — the caller already stopped or capped this turn */
@@ -1514,7 +1516,10 @@ export default function (pi: ExtensionAPI) {
     // The compound-check streak follows every bash call, before any early return: a different
     // command (read-only ones included) starts a new streak; other tools leave it alone.
     if (tool === "bash") {
-      const streakKey = normalizeShellWhitespace(String((event.input as { command?: unknown } | undefined)?.command ?? ""));
+      const streakKey = String((event.input as { command?: unknown } | undefined)?.command ?? "").replace(
+        /^[ \t\n\r]+|[ \t\n\r]+$/g,
+        "",
+      );
       if (streakKey !== compoundStreakKey) {
         compoundStreakKey = streakKey;
         compoundStreakBlocks = 0;

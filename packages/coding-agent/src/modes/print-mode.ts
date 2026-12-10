@@ -228,11 +228,13 @@ export function printModeExitCode({
 	lastMessage,
 	submitted,
 	headlessExitHint,
+	deferredCapAbort = false,
 }: {
 	mode: "text" | "json";
 	lastMessage: { role?: string; stopReason?: string; errorMessage?: string } | undefined;
 	submitted: string[];
 	headlessExitHint?: number;
+	deferredCapAbort?: boolean;
 }): { exitCode: number; emitText: boolean; message?: string } {
 	if (lastMessage?.role !== "assistant") {
 		const lastInput = (submitted[submitted.length - 1] ?? "").trim();
@@ -256,8 +258,8 @@ export function printModeExitCode({
 	}
 	if (lastMessage.stopReason === "aborted") {
 		return {
-			// [vinci] Preserve blocked exit 3 when a deferred action/lookup cap stop aborted the final stream.
-			exitCode: headlessExitHint === 3 ? 3 : 1,
+			// [vinci] Ordinary aborts override exit hint 3 with operational failure 1; only a deferred cap turnstop preserves blocked exit 3.
+			exitCode: deferredCapAbort && headlessExitHint === 3 ? 3 : 1,
 			emitText: false,
 			message: lastMessage.errorMessage || "Request aborted",
 		};
@@ -535,11 +537,13 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntime, options: Pr
 			// ONE decision, shared by both modes. Keeping this inline is how `--mode json` drifted to
 			// always-0 while text mode was fixed; printModeExitCode is unit-tested for both modes.
 			const headlessExitHint = session.extensionRunner?.getHeadlessExitHint();
+			const deferredCapAbort = session.extensionRunner?.isDeferredCapAbort?.() ?? false;
 			const decision = printModeExitCode({
 				mode,
 				lastMessage,
 				submitted,
 				headlessExitHint,
+				deferredCapAbort,
 			});
 			headlessHintApplied =
 				lastMessage?.role === "assistant" &&

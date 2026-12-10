@@ -194,6 +194,17 @@ describe("runPrintMode", () => {
 			});
 		}
 
+		it(`${mode}: deferred cap abort preserves verification-blocked hint 3`, async () => {
+			const runtime = createRuntimeHost(createAssistantMessage({ stopReason: "aborted" }));
+			runtime.session.extensionRunner.getHeadlessExitHint = () => 3;
+			(
+				runtime.session.extensionRunner as FakeExtensionRunner & { isDeferredCapAbort?: () => boolean }
+			).isDeferredCapAbort = () => true;
+			const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+			expect(await runPrintMode(runtime as unknown as Parameters<typeof runPrintMode>[0], { mode })).toBe(3);
+			expect(errors.mock.calls).toEqual([["Request aborted"]]);
+		});
+
 		it(`${mode}: normal final stop exits 0 without a warning`, async () => {
 			const runtime = createRuntimeHost(createAssistantMessage());
 			const errors = vi.spyOn(console, "error").mockImplementation(() => {});
