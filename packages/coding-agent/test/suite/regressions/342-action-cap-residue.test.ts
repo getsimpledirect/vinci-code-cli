@@ -3417,20 +3417,61 @@ describe("Issue #342: action-cap residue regressions", () => {
 			await f.result("bash", cdDotCmd, cdDotOut, false, cdDotRes.details);
 			expect(pendingVinciSourceOwnershipPaths()).toEqual(["src/app.mjs"]);
 
-			// R19 F2: `cat -- -` still treats `-` after `--` as stdin, never clearing a pending `src/-` checkpoint.
+			// R19 F2 / R20 F3: direct `cat -- - other.mjs` (no pipeline!) still treats `-` after `--` as stdin at EOF,
+			// crediting `src/other.mjs` while never clearing a pending `src/-` checkpoint.
 			writeFileSync(join(repo, "src", "-"), "export const dashFile = true;\n", "utf8");
 			writeFileSync(join(repo, "src", "other.mjs"), "export const otherFile = true;\n", "utf8");
 			resetVinciSourceOwnership();
 			addVinciSourceOwnershipCandidates(["src/-"], repo);
-			const catDashCmd = { command: "cd src && printf 'stdin-ignored\\n' | cat -- - other.mjs" };
+			const catDashCmd = { command: "cd src && cat -- - other.mjs" };
 			expect(isPendingVinciSourceOwnershipInspection("bash", catDashCmd, repo)).toBe(false);
+			addVinciSourceOwnershipCandidates(["src/other.mjs"], repo);
+			expect(isPendingVinciSourceOwnershipInspection("bash", catDashCmd, repo)).toBe(true);
 			const catDashRes = await bashTool.execute("bash-r19-cat-dash", catDashCmd);
 			const catDashOut = catDashRes.content
 				.filter((p): p is { type: "text"; text: string } => p.type === "text")
 				.map((p) => p.text)
 				.join("\n");
+			expect(catDashOut).toContain("otherFile = true");
+			expect(catDashOut).not.toContain("dashFile = true");
 			await f.result("bash", catDashCmd, catDashOut, false, catDashRes.details);
 			expect(pendingVinciSourceOwnershipPaths()).toEqual(["src/-"]);
+
+			// R20 F1: unquoted glob `cd src/-[ab]` followed by `cd -P .` must fail closed rather than resolving literal `src/-[ab]`.
+			mkdirSync(join(repo, "src", "-a"), { recursive: true });
+			mkdirSync(join(repo, "src", "-[ab]"), { recursive: true });
+			writeFileSync(join(repo, "src", "-a", "target.mjs"), "export const globMatchedA = true;\n", "utf8");
+			writeFileSync(join(repo, "src", "-[ab]", "target.mjs"), "export const literalBracket = true;\n", "utf8");
+			resetVinciSourceOwnership();
+			addVinciSourceOwnershipCandidates(["src/-[ab]/target.mjs"], repo);
+			const cdGlobCmd = { command: "cd src/-[ab] && cd -P . && cat target.mjs" };
+			expect(isPendingVinciSourceOwnershipInspection("bash", cdGlobCmd, repo)).toBe(false);
+			const cdGlobRes = await bashTool.execute("bash-r20-cd-glob", cdGlobCmd);
+			const cdGlobOut = cdGlobRes.content
+				.filter((p): p is { type: "text"; text: string } => p.type === "text")
+				.map((p) => p.text)
+				.join("\n");
+			expect(cdGlobOut).toContain("globMatchedA = true");
+			await f.result("bash", cdGlobCmd, cdGlobOut, false, cdGlobRes.details);
+			expect(pendingVinciSourceOwnershipPaths()).toEqual(["src/-[ab]/target.mjs"]);
+
+			// R20 F2: on POSIX, structured `read` on literal backslash filename `src\app.mjs` must NOT credit `src/app.mjs`.
+			if (process.platform !== "win32") {
+				const backslashRel = "src\\app.mjs";
+				writeFileSync(join(repo, backslashRel), "export const literalBackslash = true;\n", "utf8");
+				resetVinciSourceOwnership();
+				addVinciSourceOwnershipCandidates(["src/app.mjs"], repo);
+				const bsRead = { path: `@${backslashRel}` };
+				expect(isPendingVinciSourceOwnershipInspection("read", bsRead, repo)).toBe(false);
+				const bsReadRes = await readTool.execute("read-r20-backslash", bsRead);
+				const bsReadOut = bsReadRes.content
+					.filter((p): p is { type: "text"; text: string } => p.type === "text")
+					.map((p) => p.text)
+					.join("\n");
+				expect(bsReadOut).toContain("literalBackslash = true");
+				await f.result("read", bsRead, bsReadOut, false, bsReadRes.details);
+				expect(pendingVinciSourceOwnershipPaths()).toEqual(["src/app.mjs"]);
+			}
 
 			// R19 F3: U+200B zero-width space is preserved identically to `read` (`paths.ts:7`), not mapped to ASCII space.
 			const zwspRel = "src/a\u200Bb.ts";

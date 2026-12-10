@@ -101,15 +101,19 @@ export function isReadOnlySedScript(script: string, options?: { requireSourcePri
   return commands > 0 && (!options?.requireSourcePrint || printedSource);
 }
 
+function toPlatformSlashes(value: string): string {
+  return process.platform === "win32" ? value.replaceAll("\\", "/") : value;
+}
+
 function cleanPath(path: string): string {
-  const slashed = path.replaceAll("\\", "/");
+  const slashed = toPlatformSlashes(path);
   if (!slashed.trim()) return "";
   const normalized = posix.normalize(slashed);
   return normalized === "." ? "" : normalized.replace(/^\.\//, "");
 }
 
 function preserveParentRawPath(path: string): string {
-  const slashed = path.replaceAll("\\", "/");
+  const slashed = toPlatformSlashes(path);
   if (!slashed.trim()) return "";
   const leadingSlash = slashed.startsWith("/");
   const parts: string[] = [];
@@ -122,7 +126,7 @@ function preserveParentRawPath(path: string): string {
 }
 
 function formatCwdRelativePath(targetAbs: string, baseCwd: string): string {
-  const rel = relative(baseCwd, targetAbs).replaceAll("\\", "/");
+  const rel = toPlatformSlashes(relative(baseCwd, targetAbs));
   if (!rel || rel === ".") return "";
   if (rel === ".." || rel.startsWith("../") || isAbsolute(rel)) return cleanPath(targetAbs);
   return cleanPath(rel);
@@ -170,7 +174,7 @@ function normalizeOwnershipPath(rawPath: string, cwd?: string): string {
   } catch {
     // Use resolvedCwd when cwd does not exist on disk.
   }
-  const cwdPrefix = realCwd.replaceAll("\\", "/").replace(/\/+$/, "") || "/";
+  const cwdPrefix = toPlatformSlashes(realCwd).replace(/\/+$/, "") || "/";
   const rawAbs = preserved.startsWith("/") ? preserved : `${cwdPrefix}/${preserved}`;
   if (hasDotDot) {
     try {
@@ -195,10 +199,10 @@ function joinDirPrefix(dirPrefix: string, target: string): string {
 function resolveReadToolTarget(rawPath: string, cwd?: string): string {
   const normalizedSpaces = rawPath.replace(/[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g, " ");
   const stripped = normalizedSpaces.startsWith("@") ? normalizedSpaces.slice(1) : normalizedSpaces;
-  const slashed = stripped.replaceAll("\\", "/");
+  const slashed = toPlatformSlashes(stripped);
   if (!slashed) return "";
   if (slashed === "~" || slashed.startsWith("~/")) return slashed;
-  const baseSlashed = cwd ? cwd.replaceAll("\\", "/") : "";
+  const baseSlashed = cwd ? toPlatformSlashes(cwd) : "";
   const isAbs = slashed.startsWith("/") || /^[A-Za-z]:\//.test(slashed);
   if (!isAbs && !baseSlashed) {
     const collapsed = collapseLogicalRelativeSegments("", slashed);
@@ -482,10 +486,37 @@ function parseCdInvocation(words: readonly string[]): { physical: boolean; targe
   return { physical, target };
 }
 
+function hasUnquotedShellGlob(segment: string): boolean {
+  let quote: "'" | '"' | null = null;
+  for (let i = 0; i < segment.length; i++) {
+    const ch = segment[i];
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+      continue;
+    }
+    if (ch === "\\") {
+      i++;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === '"') quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (ch === "*" || ch === "?" || ch === "[") {
+      return true;
+    }
+  }
+  return false;
+}
+
 function nextDirPrefixAfterCd(dirPrefix: string | null, words: readonly string[], cwd?: string): string | null {
   const parsed = parseCdInvocation(words);
   if (!parsed) return null;
-  const slashed = parsed.target.replaceAll("\\", "/");
+  const slashed = toPlatformSlashes(parsed.target);
   if (parsed.physical) {
     if (!cwd) return null;
     const rawPhysical = slashed.startsWith("/")
@@ -499,7 +530,7 @@ function nextDirPrefixAfterCd(dirPrefix: string | null, words: readonly string[]
             : `${cwd.replace(/\/+$/, "") || "/"}/${slashed}`;
     if (!rawPhysical) return null;
     try {
-      return realpathSync.native(rawPhysical).replaceAll("\\", "/");
+      return toPlatformSlashes(realpathSync.native(rawPhysical));
     } catch {
       return null;
     }
@@ -1028,9 +1059,9 @@ function completeShellInspectionPaths(
         continue;
       }
       if (words[0] === "cd") {
-        if (!isGuaranteedIfOuterExitsZero) {
+        if (!isGuaranteedIfOuterExitsZero || hasUnquotedShellGlob(segment)) {
           dirPrefix = null;
-          conditionalCd = true;
+          conditionalCd = isConditionalStatement || !isGuaranteedIfOuterExitsZero;
         } else {
           dirPrefix = nextDirPrefixAfterCd(dirPrefix, words, cwd);
           conditionalCd = isConditionalStatement;
@@ -1066,7 +1097,7 @@ function shellReadInspectionPaths(
     const words = shellWords(segment);
     if (!words || words.length === 0) continue;
     if (words[0] === "cd") {
-      dirPrefix = nextDirPrefixAfterCd(dirPrefix, words, cwd);
+      dirPrefix = hasUnquotedShellGlob(segment) ? null : nextDirPrefixAfterCd(dirPrefix, words, cwd);
       continue;
     }
     addShellSegmentReadPaths(
