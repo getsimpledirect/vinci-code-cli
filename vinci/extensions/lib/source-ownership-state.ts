@@ -435,7 +435,20 @@ interface ParsedShellToken {
   hasUnquotedGlob: boolean;
 }
 
-const ansiCUnicodeSupportByShell = new Map<string, boolean>();
+const ANSI_C_PROBE_CACHE_KEY = Symbol.for("vinci.sourceOwnership.ansiCUnicodeSupportByShell");
+
+function getAnsiCProbeCache(): Map<string, boolean> {
+  const holder = globalThis as Record<PropertyKey, unknown>;
+  if (!(holder[ANSI_C_PROBE_CACHE_KEY] instanceof Map)) {
+    holder[ANSI_C_PROBE_CACHE_KEY] = new Map<string, boolean>();
+  }
+  return holder[ANSI_C_PROBE_CACHE_KEY] as Map<string, boolean>;
+}
+
+/** Reset the shared ANSI-C Unicode probe cache (for cold probe tests). */
+export function resetAnsiCUnicodeProbeCacheForTests(): void {
+  getAnsiCProbeCache().clear();
+}
 
 function sanitizedShellProbeEnv(environment: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   const env = { ...environment };
@@ -472,7 +485,8 @@ function resolveDefaultProbeShell(): string {
 
 function supportsAnsiCUnicodeEscapes(shellPath?: string): boolean {
   const shell = shellPath && existsSync(shellPath) ? shellPath : resolveDefaultProbeShell();
-  const cached = ansiCUnicodeSupportByShell.get(shell);
+  const cache = getAnsiCProbeCache();
+  const cached = cache.get(shell);
   if (cached !== undefined) return cached;
   const isBash = /(?:^|\/)bash(?:\.exe)?$/i.test(shell);
   const args = isBash
@@ -490,7 +504,7 @@ function supportsAnsiCUnicodeEscapes(shellPath?: string): boolean {
   } catch {
     supported = false;
   }
-  ansiCUnicodeSupportByShell.set(shell, supported);
+  cache.set(shell, supported);
   return supported;
 }
 
@@ -498,7 +512,7 @@ function readAnsiCEscapeBytes(
   text: string,
   slashIndex: number,
   allowUnicode = supportsAnsiCUnicodeEscapes(),
-): { bytes: number[]; isNul?: boolean; nextIndex: number } {
+): { bytes: number[]; isNul?: boolean; isUnicodeEscape?: boolean; nextIndex: number } {
   const next = text[slashIndex + 1];
   if (next === undefined) return { bytes: [0x5c], nextIndex: slashIndex + 1 };
   const simple: Record<string, number> = {
@@ -539,20 +553,34 @@ function readAnsiCEscapeBytes(
     }
     return { bytes: [0x5c, 0x78], nextIndex: slashIndex + 2 };
   }
-  if ((next === "u" || next === "U") && allowUnicode) {
-    const limit = next === "u" ? 4 : 8;
-    const match = new RegExp(`^[0-9a-fA-F]{1,${limit}}`).exec(text.slice(slashIndex + 2));
-    if (match) {
-      const codePoint = Number.parseInt(match[0], 16);
-      if (codePoint <= 0x10ffff) {
-        if (codePoint === 0) return { bytes: [], isNul: true, nextIndex: slashIndex + 2 + match[0].length };
-        return {
-          bytes: [...Buffer.from(String.fromCodePoint(codePoint), "utf8")],
-          nextIndex: slashIndex + 2 + match[0].length,
-        };
+  if (next === "u" || next === "U") {
+    if (allowUnicode) {
+      const limit = next === "u" ? 4 : 8;
+      const match = new RegExp(`^[0-9a-fA-F]{1,${limit}}`).exec(text.slice(slashIndex + 2));
+      if (match) {
+        const codePoint = Number.parseInt(match[0], 16);
+        if (codePoint <= 0x10ffff) {
+          if (codePoint === 0) {
+            return {
+              bytes: [],
+              isNul: true,
+              isUnicodeEscape: true,
+              nextIndex: slashIndex + 2 + match[0].length,
+            };
+          }
+          return {
+            bytes: [...Buffer.from(String.fromCodePoint(codePoint), "utf8")],
+            isUnicodeEscape: true,
+            nextIndex: slashIndex + 2 + match[0].length,
+          };
+        }
       }
     }
-    return { bytes: [...Buffer.from(`\\${next}`, "utf8")], nextIndex: slashIndex + 2 };
+    return {
+      bytes: [...Buffer.from(`\\${next}`, "utf8")],
+      isUnicodeEscape: true,
+      nextIndex: slashIndex + 2,
+    };
   }
   if (next === "c" && slashIndex + 2 < text.length) {
     const ctrl = text[slashIndex + 2];
@@ -874,7 +902,7 @@ function parseHeredocOperator(
   command: string,
   operatorStart: number,
   secondLtStart = operatorStart + 1,
-): { operatorText: string; nextIndex: number; spec: PendingHeredoc } | undefined {
+): { operatorText: string; nextIndex: number; spec: PendingHeredoc; hasAnsiCUnicodeEscape: boolean } | undefined {
   let cursor = nextUnescapedCharIndex(command, secondLtStart + 1);
   let operatorText = command.slice(operatorStart, cursor);
   let stripLeadingTabs = false;
@@ -900,6 +928,7 @@ function parseHeredocOperator(
   const delimiterBytesList: number[] = [];
   let hasDelimiterToken = false;
   let truncatedByNul = false;
+  let hasAnsiCUnicodeEscape = false;
   const pushDelimiterText = (value: string) => {
     if (!truncatedByNul && value.length > 0) {
       delimiterBytesList.push(...Buffer.from(value, "utf8"));
@@ -922,6 +951,7 @@ function parseHeredocOperator(
         if (command[cursor] === "\\") {
           if (cursor + 1 >= command.length) return undefined;
           const esc = readAnsiCEscapeBytes(command, cursor);
+          if (esc.isUnicodeEscape) hasAnsiCUnicodeEscape = true;
           operatorText += command.slice(cursor, esc.nextIndex);
           if (!truncatedByNul) {
             delimiterBytesList.push(...esc.bytes);
@@ -1000,6 +1030,7 @@ function parseHeredocOperator(
     operatorText,
     nextIndex: cursor,
     spec: { delimiterBytes: Buffer.from(delimiterBytesList), stripLeadingTabs, quoted },
+    hasAnsiCUnicodeEscape,
   };
 }
 
@@ -1542,8 +1573,76 @@ function applyDirStackBuiltin(
   return true;
 }
 
+function segmentContainsDirectoryBuiltin(
+  segment: string,
+  isDirBuiltinCmd: boolean,
+  rawWords?: readonly string[],
+): boolean {
+  if (isDirBuiltinCmd || DIRECTORY_BUILTIN_RE.test(segment)) return true;
+  if (rawWords?.some((word) => word === "cd" || word === "pushd" || word === "popd")) {
+    return true;
+  }
+  const splitTokens = parseShellTokens(segment.replace(/[|&;()<>]/g, " "));
+  return Boolean(
+    splitTokens?.some((entry) => entry.word === "cd" || entry.word === "pushd" || entry.word === "popd"),
+  );
+}
+
 function commandHasAnsiCUnicodeInHeredoc(command: string): boolean {
-  return /<<-?\s*(?:\\\n\s*)*\$'(?:[^'\\]|\\.)*\\[uU]/.test(command);
+  let quote: "'" | '"' | null = null;
+  for (let index = 0; index < command.length; index++) {
+    const ch = command[index];
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === "\\") {
+        if (index + 1 < command.length) index++;
+        continue;
+      }
+      if (ch === '"') quote = null;
+      continue;
+    }
+    if (ch === "$" && index + 1 < command.length && command[index + 1] === "'") {
+      index += 2;
+      while (index < command.length && command[index] !== "'") {
+        if (command[index] === "\\") index++;
+        index++;
+      }
+      continue;
+    }
+    if (ch === "\\") {
+      if (index + 1 < command.length) index++;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (ch === "#" && isShellCommentStart(command, index)) {
+      while (index + 1 < command.length && command[index + 1] !== "\n") {
+        index++;
+      }
+      continue;
+    }
+    if (ch === "<") {
+      const prevLt = prevUnescapedCharIndex(command, index - 1);
+      if (prevLt >= 0 && command[prevLt] === "<") continue;
+      const secondLt = nextUnescapedCharIndex(command, index + 1);
+      if (command[secondLt] === "<") {
+        const third = nextUnescapedCharIndex(command, secondLt + 1);
+        if (command[third] === "<") {
+          index = third;
+          continue;
+        }
+        const parsed = parseHeredocOperator(command, index, secondLt);
+        if (parsed?.hasAnsiCUnicodeEscape) return true;
+        if (parsed) index = parsed.nextIndex - 1;
+      }
+    }
+  }
+  return false;
 }
 
 function completeShellInspectionPaths(
@@ -1577,10 +1676,11 @@ function completeShellInspectionPaths(
       const dirWords = rawWords ? unwrapDirectoryBuiltin(rawWords) : undefined;
       const isDirBuiltinCmd =
         Boolean(dirWords?.length) && ["cd", "pushd", "popd"].includes(dirWords![0]);
+      const hasDirBuiltin = segmentContainsDirectoryBuiltin(segment, isDirBuiltinCmd, rawWords);
       const firstWord = rawWords?.[0] ?? "";
       if (COMPOUND_OPEN_KEYWORDS.has(firstWord)) {
         compoundDepth++;
-        if (DIRECTORY_BUILTIN_RE.test(segment)) {
+        if (hasDirBuiltin) {
           dirStack.splice(0, dirStack.length, null);
           compoundTouchedCd = true;
         }
@@ -1595,7 +1695,7 @@ function completeShellInspectionPaths(
         continue;
       }
       if (compoundDepth > 0 || COMPOUND_MID_KEYWORDS.has(firstWord) || firstWord === "!") {
-        if (DIRECTORY_BUILTIN_RE.test(segment)) {
+        if (hasDirBuiltin) {
           dirStack.splice(0, dirStack.length, null);
           compoundTouchedCd = true;
         }
@@ -1609,14 +1709,14 @@ function completeShellInspectionPaths(
         if (isDirBuiltinCmd && strippedDirSeg !== undefined && isGuaranteedIfOuterExitsZero) {
           applyDirStackBuiltin(dirStack, dirWords!, strippedDirSeg, cwd);
           conditionalCd = isConditionalStatement;
-        } else if (DIRECTORY_BUILTIN_RE.test(segment)) {
+        } else if (hasDirBuiltin) {
           dirStack.splice(0, dirStack.length, null);
           conditionalCd = isConditionalStatement;
         }
         continue;
       }
       if (!rawWords || rawWords.length === 0) {
-        if (DIRECTORY_BUILTIN_RE.test(segment)) {
+        if (hasDirBuiltin) {
           dirStack.splice(0, dirStack.length, null);
           conditionalCd = isConditionalStatement;
         }

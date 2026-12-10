@@ -243,7 +243,8 @@ function bashWordsLookMutating(words: string[], segment: string): boolean {
           if (
             !word.includes("=") &&
             (matchesUndoLongFlagPrefix(word, "--expression", 3) ||
-              matchesUndoLongFlagPrefix(word, "--file", 3))
+              matchesUndoLongFlagPrefix(word, "--file", 3) ||
+              matchesUndoLongFlagPrefix(word, "--line-length", 3))
           ) {
             index++;
           }
@@ -253,7 +254,7 @@ function bashWordsLookMutating(words: string[], segment: string): boolean {
           for (let charIdx = 1; charIdx < word.length; charIdx++) {
             const opt = word[charIdx];
             if (opt === "i") return true;
-            if (opt === "e" || opt === "f") {
+            if (opt === "e" || opt === "f" || opt === "l") {
               if (charIdx === word.length - 1) index++;
               break;
             }

@@ -1877,6 +1877,61 @@ function isPureFilterStage(stage: string): boolean {
     if (words.slice(1).some((word) => /[<>|]|\bsystem\s*\(|@(?:include|load)\b/i.test(word))) {
       return false;
     }
+  } else if (exe === "uniq") {
+    const uniqValueLongFlags: Array<[string, number]> = [
+      ["--skip-fields", 8],
+      ["--skip-chars", 8],
+      ["--check-chars", 4],
+    ];
+    const uniqSafeLongFlags: Array<[string, number]> = [
+      ["--count", 4],
+      ["--repeated", 4],
+      ["--ignore-case", 3],
+      ["--unique", 3],
+      ["--zero-terminated", 3],
+      ["--all-repeated", 3],
+      ["--group", 3],
+      ["--help", 3],
+      ["--version", 3],
+    ];
+    let endOfOptions = false;
+    let positionalCount = 0;
+    for (let index = 1; index < words.length; index++) {
+      const word = words[index];
+      if (endOfOptions) {
+        positionalCount += 1;
+        continue;
+      }
+      if (word === "--") {
+        endOfOptions = true;
+        continue;
+      }
+      if (word.startsWith("--")) {
+        if (uniqValueLongFlags.some(([flag, minLen]) => matchesGnuLongOptionPrefix(word, flag, minLen))) {
+          if (!word.includes("=") && ++index >= words.length) return false;
+          continue;
+        }
+        if (uniqSafeLongFlags.some(([flag, minLen]) => matchesGnuLongOptionPrefix(word, flag, minLen))) {
+          continue;
+        }
+        return false;
+      }
+      if (word.startsWith("-") && word !== "-") {
+        if (/^-\d+$/.test(word)) continue;
+        for (let charIdx = 1; charIdx < word.length; charIdx++) {
+          const opt = word[charIdx];
+          if (opt === "f" || opt === "s" || opt === "w") {
+            if (charIdx === word.length - 1 && ++index >= words.length) return false;
+            break;
+          }
+          if ("cdDiuz".includes(opt)) continue;
+          return false;
+        }
+        continue;
+      }
+      positionalCount += 1;
+    }
+    if (positionalCount > 1) return false;
   }
   return true;
 }

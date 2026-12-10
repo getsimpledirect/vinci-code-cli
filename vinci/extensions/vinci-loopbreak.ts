@@ -171,6 +171,32 @@ export type VerificationReservationDecision = {
  * increment, the refusal controls) at their usual sites; the compound check asks the same question
  * about the direct command it would name.
  */
+function hasDoubleQuotedShellExpansion(raw: string): boolean {
+  let quote: "'" | '"' | null = null;
+  for (let index = 0; index < raw.length; index++) {
+    const ch = raw[index];
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === "\\") {
+        if (index + 1 < raw.length) index++;
+        continue;
+      }
+      if (ch === "$" || ch === "`") return true;
+      if (ch === '"') quote = null;
+      continue;
+    }
+    if (ch === "\\") {
+      if (index + 1 < raw.length) index++;
+      continue;
+    }
+    if (ch === "'" || ch === '"') quote = ch;
+  }
+  return false;
+}
+
 function hasUnsafeDirectShellSyntax(command: string): boolean {
   if (/<<|\$\(|`|<\(|>\(|\r|\n/.test(command)) return true;
   if (hasUnquotedCharacter(command, "(){}")) return true;
@@ -179,7 +205,13 @@ function hasUnsafeDirectShellSyntax(command: string): boolean {
   for (const token of tokens) {
     if (token.kind !== "word" || !token.hasShellContext) continue;
     if (/^[12]?>&[12]$/.test(token.raw) && !token.quoted) continue;
-    if (hasUnquotedCharacter(token.raw, "<>$~`(){}") || /^\s/.test(token.raw)) return true;
+    if (
+      hasUnquotedCharacter(token.raw, "<>$~`(){}") ||
+      (token.quoted && hasDoubleQuotedShellExpansion(token.raw)) ||
+      /^\s/.test(token.raw)
+    ) {
+      return true;
+    }
   }
   return false;
 }

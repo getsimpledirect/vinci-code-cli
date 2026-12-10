@@ -17,6 +17,7 @@ import {
 	isPendingVinciSourceOwnershipInspection,
 	isReadOnlySedScript,
 	pendingVinciSourceOwnershipPaths,
+	resetAnsiCUnicodeProbeCacheForTests,
 	resetVinciSourceOwnership,
 	splitQuotedShellSegments,
 } from "../../../../../vinci/extensions/lib/source-ownership-state.ts";
@@ -4300,6 +4301,13 @@ describe("PR #346 R28 regressions", () => {
 			"npm test | sort -T -- -o /tmp/out.txt",
 			"npm test | sort -nT -- --out=/tmp/out.txt",
 			"npm test | sort --temporary-directory -- --out /tmp/out.txt",
+			'npm test | sort "$OUT_FLAG"',
+			'npm test | sort "$' + '{FLAG:-}"',
+			'npm test | sort "--output=/tmp/out.txt"',
+			"npm test | uniq /tmp/in.txt /tmp/out.txt",
+			"npm test | uniq - /tmp/out.txt",
+			"npm test | uniq -f 1 - /tmp/out.txt",
+			"npm test | uniq -- - /tmp/out.txt",
 			"npm test | awk '@include \"side.awk\"'",
 			"npm test | awk 'BEGIN { @load \"filefuncs\" }'",
 		]) {
@@ -4348,8 +4356,14 @@ describe("PR #346 R28 regressions", () => {
 			"pushd sub >/dev/null && cat owner.ts",
 			"pushd sub && cat owner.ts",
 			"builtin pushd sub && cat owner.ts",
+			"builtin pu'shd' sub </dev/null && cat owner.ts",
+			"</dev/null builtin pu'shd' sub && cat owner.ts",
+			"(builtin pu'shd' sub) && cat owner.ts",
 			"builtin cd sub && cat owner.ts",
 			"cat <<$\\\n'#END'\n$\\\n'#END'\ncat owner.ts\n#END\n",
+			bashSupportsUnicode
+				? "cat <<$\\\n'\\u0023END'\n\\u0023END\ncat owner.ts\n"
+				: "cat <<$\\\n'\\u0023END'\n#END\ncat owner.ts\n",
 			bashSupportsUnicode
 				? "cat <<$'\\u0023END'\n\\u0023END\ncat owner.ts\n"
 				: "cat <<$'\\u0023END'\n#END\ncat owner.ts\n",
@@ -4396,43 +4410,61 @@ describe("PR #346 R28 regressions", () => {
 			expect(pendingVinciSourceOwnershipPaths(), creditCmd).toEqual([]);
 		}
 
-		// r33-F3: BASH_ENV is stripped by the Unicode probe, and custom shellPath does not credit ambiguous ANSI-C heredoc delimiters.
+		// r33-F3/F4 & r34-F3/F4: BASH_ENV is stripped on a cold probe, and custom shellPath does not credit ambiguous ANSI-C heredoc delimiters (with matching positive control).
 		const bashEnvMarker = join(repo, "bash-env-ran.marker");
 		const bashEnvHook = join(repo, "evil-bash-env.sh");
 		writeFileSync(bashEnvHook, `touch "${bashEnvMarker}"\n`, "utf8");
 		const prevBashEnv = process.env.BASH_ENV;
 		process.env.BASH_ENV = bashEnvHook;
+		resetAnsiCUnicodeProbeCacheForTests();
 		try {
 			const fProbe = createLoopbreakFixture(repo, {
 				beforeExtensions: [scope as unknown as (pi: never) => void],
 				extraCtx: { hasUI: false },
 			});
 			await fProbe.start("Fix bug safely");
-			resetVinciSourceOwnership();
-			addVinciSourceOwnershipCandidates(["owner.ts"]);
-			const probeCmd = "cat <<$'\\U00000041END'\nhello\n\\U00000041END\ncat owner.ts";
-			await fProbe.result("bash", { command: probeCmd }, "hello\nexport const root = true;\n", false);
-			expect(existsSync(bashEnvMarker)).toBe(false);
+			const probeCases = [
+				bashSupportsUnicode
+					? "cat <<$'\\U00000041END'\nhello\nAEND\ncat owner.ts"
+					: "cat <<$'\\U00000041END'\nhello\n\\U00000041END\ncat owner.ts",
+				bashSupportsUnicode
+					? "cat <<$\\\n'\\u0041END'\nhello\nAEND\ncat owner.ts"
+					: "cat <<$\\\n'\\u0041END'\nhello\n\\u0041END\ncat owner.ts",
+			];
+			for (const probeCmd of probeCases) {
+				// Positive control without customShellUsed must credit owner.ts.
+				resetVinciSourceOwnership();
+				addVinciSourceOwnershipCandidates(["owner.ts"]);
+				await fProbe.result("bash", { command: probeCmd }, "hello\nexport const root = true;\n", false);
+				expect(existsSync(bashEnvMarker), probeCmd).toBe(false);
+				expect(pendingVinciSourceOwnershipPaths(), `${probeCmd} without customShellUsed`).toEqual([]);
 
-			// customShellUsed fails closed on ANSI-C unicode heredoc attribution.
-			resetVinciSourceOwnership();
-			addVinciSourceOwnershipCandidates(["owner.ts"]);
-			await fProbe.result("bash", { command: probeCmd }, "hello\nexport const root = true;\n", false, {
-				execution: { exitCode: 0, cwd: repo, originalCommand: false, nonOriginalReasons: ["shellPath"] },
-			});
-			expect(pendingVinciSourceOwnershipPaths()).toEqual(["owner.ts"]);
+				// Same command with customShellUsed fails closed on ANSI-C unicode heredoc attribution.
+				resetVinciSourceOwnership();
+				addVinciSourceOwnershipCandidates(["owner.ts"]);
+				await fProbe.result("bash", { command: probeCmd }, "hello\nexport const root = true;\n", false, {
+					execution: { exitCode: 0, cwd: repo, originalCommand: false, nonOriginalReasons: ["shellPath"] },
+				});
+				expect(pendingVinciSourceOwnershipPaths(), `${probeCmd} with customShellUsed`).toEqual(["owner.ts"]);
+			}
 		} finally {
+			resetAnsiCUnicodeProbeCacheForTests();
 			if (prevBashEnv === undefined) delete process.env.BASH_ENV;
 			else process.env.BASH_ENV = prevBashEnv;
 		}
 
-		// r32-F5 & r33-F5: sed empty-arg -e '' -i, clustered -nie, short --i/--in prefixes, and GNU awk --include are mutating; script 'i' under -e is not.
+		// r32-F5 & r33-F5 & r34-F5: sed empty-arg -e '' -i, clustered -nie, short --i/--in prefixes, -l/--line-length before -- -i, and GNU awk --include are mutating; script 'i' under -e is not.
 		expect(bashLooksMutating("sed -e '' -i owner.ts")).toBe(true);
 		expect(bashLooksMutating('sed -e "" -i owner.ts')).toBe(true);
 		expect(bashLooksMutating('sed --expression "" -i owner.ts')).toBe(true);
 		expect(bashLooksMutating("sed -nie 's/a/b/' owner.ts")).toBe(true);
 		expect(bashLooksMutating("sed --i 's/a/b/' owner.ts")).toBe(true);
 		expect(bashLooksMutating("sed --in 's/a/b/' owner.ts")).toBe(true);
+		expect(bashLooksMutating("sed -l -- -i 's/a/b/' owner.ts")).toBe(true);
+		expect(bashLooksMutating("sed -l80 -i 's/a/b/' owner.ts")).toBe(true);
+		expect(bashLooksMutating("sed --line-length -- -i 's/a/b/' owner.ts")).toBe(true);
+		expect(bashLooksMutating("sed -l 80 's/a/b/' owner.ts")).toBe(false);
+		expect(bashLooksMutating("sed -l 80 -- -i 's/a/b/' owner.ts")).toBe(false);
 		expect(bashLooksMutating("awk -i inplace '{print}' owner.ts")).toBe(true);
 		expect(bashLooksMutating("awk --include inplace '{print}' owner.ts")).toBe(true);
 		expect(bashLooksMutating("awk --inc inplace '{print}' owner.ts")).toBe(true);
