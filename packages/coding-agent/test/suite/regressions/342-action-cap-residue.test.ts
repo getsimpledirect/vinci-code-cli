@@ -4625,6 +4625,7 @@ describe("PR #346 R28 regressions", () => {
 			});
 			const hydratedBefore = getVinciVerificationState();
 			expect(hydratedBefore.variant, `${sourceCmd} hydrated variant before`).toBe("normal");
+			if (hydratedBefore.variant !== "normal") throw new Error("expected normal hydratedBefore state");
 			expect(hydratedBefore.status, `${sourceCmd} pre-hydrated`).toBe("failed");
 			expect(hydratedBefore.requiredCommand, `${sourceCmd} required before`).toBe("npm test");
 
@@ -4632,6 +4633,7 @@ describe("PR #346 R28 regressions", () => {
 			await fHydrated.result("bash", { command: sourceCmd }, "Tests: 1 passed, 1 total\n", false);
 			const hydratedAfter = getVinciVerificationState();
 			expect(hydratedAfter.variant, `${sourceCmd} hydrated variant after`).toBe("normal");
+			if (hydratedAfter.variant !== "normal") throw new Error("expected normal hydratedAfter state");
 			expect(hydratedAfter.status, `${sourceCmd} hydrated retry moves latch to stale`).toBe("stale");
 			expect(getVinciRequiredCheckStatus(hydratedAfter), `${sourceCmd} required check stays failed`).toBe("failed");
 			expect(hydratedAfter.requiredCommand, `${sourceCmd} requiredCommand preserved`).toBe("npm test");
@@ -4639,7 +4641,14 @@ describe("PR #346 R28 regressions", () => {
 			expect(hydratedAfter.verifiedRevision, `${sourceCmd} verifiedRevision still unverified`).toBe(-1);
 
 			// If a focused check runs alongside the hydrated failed required check, partial receipt label names it.
-			recordVinciVerification("npm test -- focused.test.ts", true, "1 passed", false, "behavioral", "npm test -- focused.test.ts");
+			recordVinciVerification(
+				"npm test -- focused.test.ts",
+				true,
+				"1 passed",
+				false,
+				"behavioral",
+				"npm test -- focused.test.ts",
+			);
 			const partialOutcome = buildVinciTaskOutcome({
 				taskId: "task-r38-hydrated",
 				messages: [],
