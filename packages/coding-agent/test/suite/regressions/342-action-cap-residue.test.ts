@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai/compat";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -3490,6 +3491,77 @@ describe("Issue #342: action-cap residue regressions", () => {
 			expect(zwspReadOut).toContain("zwsp = 1");
 			await f.result("read", zwspRead, zwspReadOut, false, zwspReadRes.details);
 			expect(pendingVinciSourceOwnershipPaths()).toEqual([spaceRel]);
+
+			// R21 F1: unquoted shell glob operands on `cat` and `sed` fail closed instead of crediting literal pattern paths.
+			resetVinciSourceOwnership();
+			addVinciSourceOwnershipCandidates(["src/-[ab]/target.mjs", "src/-a/target.mjs"], repo);
+			for (const globCmd of [
+				{ command: "cat src/-[ab]/target.mjs" },
+				{ command: "sed -n '1p' src/-[ab]/target.mjs" },
+			]) {
+				expect(isPendingVinciSourceOwnershipInspection("bash", globCmd, repo)).toBe(false);
+				const globRes = await bashTool.execute(`bash-r21-glob-${globCmd.command.slice(0, 3)}`, globCmd);
+				const globOut = globRes.content
+					.filter((p): p is { type: "text"; text: string } => p.type === "text")
+					.map((p) => p.text)
+					.join("\n");
+				expect(globOut).toContain("globMatchedA = true");
+				await f.result("bash", globCmd, globOut, false, globRes.details);
+			}
+			expect(pendingVinciSourceOwnershipPaths()).toEqual(["src/-[ab]/target.mjs", "src/-a/target.mjs"]);
+
+			// Positive control: quoted literal bracket paths still credit `src/-[ab]/target.mjs` while keeping `src/-a/target.mjs` pending.
+			const quotedCat = { command: "cat 'src/-[ab]/target.mjs'" };
+			expect(isPendingVinciSourceOwnershipInspection("bash", quotedCat, repo)).toBe(true);
+			const quotedRes = await bashTool.execute("bash-r21-quoted-bracket", quotedCat);
+			const quotedOut = quotedRes.content
+				.filter((p): p is { type: "text"; text: string } => p.type === "text")
+				.map((p) => p.text)
+				.join("\n");
+			expect(quotedOut).toContain("literalBracket = true");
+			await f.result("bash", quotedCat, quotedOut, false, quotedRes.details);
+			expect(pendingVinciSourceOwnershipPaths()).toEqual(["src/-a/target.mjs"]);
+
+			// R21 F2: `read` target normalization matches `paths.ts` for `file://` URLs and `~/` paths.
+			for (const fileUrl of [
+				pathToFileURL(join(repo, "src", "app.mjs")).href,
+				`@${pathToFileURL(join(repo, "src", "app.mjs")).href}`,
+			]) {
+				resetVinciSourceOwnership();
+				addVinciSourceOwnershipCandidates(["src/app.mjs"], repo);
+				const urlRead = { path: fileUrl };
+				expect(isPendingVinciSourceOwnershipInspection("read", urlRead, repo)).toBe(true);
+				const urlRes = await readTool.execute(
+					`read-r21-fileurl-${fileUrl.startsWith("@") ? "at" : "bare"}`,
+					urlRead,
+				);
+				const urlOut = urlRes.content
+					.filter((p): p is { type: "text"; text: string } => p.type === "text")
+					.map((p) => p.text)
+					.join("\n");
+				expect(urlOut).toContain("ownerTarget = true");
+				await f.result("read", urlRead, urlOut, false, urlRes.details);
+				expect(pendingVinciSourceOwnershipPaths()).toEqual([]);
+			}
+			const prevHome = process.env.HOME;
+			process.env.HOME = repo;
+			try {
+				resetVinciSourceOwnership();
+				addVinciSourceOwnershipCandidates(["src/app.mjs"], repo);
+				const tildeRead = { path: "~/src/app.mjs" };
+				expect(isPendingVinciSourceOwnershipInspection("read", tildeRead, repo)).toBe(true);
+				const tildeRes = await readTool.execute("read-r21-tilde", tildeRead);
+				const tildeOut = tildeRes.content
+					.filter((p): p is { type: "text"; text: string } => p.type === "text")
+					.map((p) => p.text)
+					.join("\n");
+				expect(tildeOut).toContain("ownerTarget = true");
+				await f.result("read", tildeRead, tildeOut, false, tildeRes.details);
+				expect(pendingVinciSourceOwnershipPaths()).toEqual([]);
+			} finally {
+				if (prevHome === undefined) delete process.env.HOME;
+				else process.env.HOME = prevHome;
+			}
 		} finally {
 			resetVinciSourceOwnership();
 			rmSync(repo, { recursive: true, force: true });
@@ -3568,5 +3640,45 @@ describe("Issue #342: action-cap residue regressions", () => {
 			if (prevVinci === undefined) delete process.env.VINCI_CODE;
 			else process.env.VINCI_CODE = prevVinci;
 		}
+	});
+
+	it("(r21-F4) promoted nested user followUp emits inputSource and clears prior stop in verification", async () => {
+		const observedMessageStarts: Array<{ inputSource?: string }> = [];
+		let harness!: Harness;
+		harness = await createHarness({
+			tools: [],
+			initialActiveToolNames: [],
+			extensionFactories: [
+				(pi) => {
+					pi.on("input", async (ev) => {
+						if (ev.text === "outer-handled") {
+							await harness.session.prompt("promoted-user-followup", {
+								source: "interactive",
+								streamingBehavior: "followUp",
+							});
+							return { action: "handled" as const };
+						}
+						return { action: "continue" as const };
+					});
+					pi.on("message_start", async (ev) => {
+						if (ev.message.role === "user") {
+							observedMessageStarts.push({ inputSource: (ev as { inputSource?: string }).inputSource });
+						}
+					});
+				},
+				verification,
+			],
+		});
+		harnesses.push(harness);
+		harness.setResponses([fauxAssistantMessage("Handled promoted nested follow-up.")]);
+
+		requestVinciAutomationStop("prior-stop");
+		expect(getVinciAutomationStop().stopped).toBe(true);
+
+		await harness.session.prompt("outer-handled", { source: "interactive" });
+		await harness.session.agent.waitForIdle();
+
+		expect(observedMessageStarts).toEqual([{ inputSource: "interactive" }]);
+		expect(getVinciAutomationStop().stopped).toBe(false);
 	});
 });

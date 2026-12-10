@@ -311,7 +311,8 @@ interface VinciActionLimitStop {
 interface VinciFreshFollowUp {
 	text: string;
 	options: PromptOptions;
-	signal: AbortSignal;
+	signal?: AbortSignal;
+	signals?: Set<AbortSignal>;
 	stop: VinciActionLimitStop;
 }
 
@@ -347,10 +348,14 @@ export class AgentSession {
 	private _followUpSources: InputSource[] = [];
 	/** Exact message object references matching _followUpMessages/_followUpSources to avoid identical-text collisions. */
 	private _followUpObjects: AgentMessage[] = [];
-	/** Exact input origin for non-queued direct prompt messages dispatched by _runAgentPrompt. */
-	private _directPromptSources = new WeakMap<AgentMessage, InputSource>();
-	/** A capped prompt owns its pending fresh continue and cap stop until the prompt settles. */
-	private _vinciPrompt?: { followUp?: VinciFreshFollowUp; actionLimitStop?: VinciActionLimitStop };
+	/** Exact input origin (and whether message_start must emit it) for direct _runAgentPrompt messages. */
+	private _directPromptSources = new WeakMap<AgentMessage, { source: InputSource; emitOnMessageStart: boolean }>();
+	/** A capped prompt owns its pending fresh continue, active signals, and cap stop until the prompt settles. */
+	private _vinciPrompt?: {
+		followUp?: VinciFreshFollowUp;
+		actionLimitStop?: VinciActionLimitStop;
+		signals?: Set<AbortSignal>;
+	};
 	private _vinciActionLimitStop?: VinciActionLimitStop;
 	private _nextAgentStartFreshUserFollowUp = false;
 	/** Messages queued to be included with the next user prompt as context ("asides"). */
@@ -899,6 +904,10 @@ export class AgentSession {
 			this._nextAgentStartNewRequest = false;
 			const freshUserFollowUp = this._nextAgentStartFreshUserFollowUp;
 			this._nextAgentStartFreshUserFollowUp = false;
+			if (this._vinciPrompt && !freshUserFollowUp && this.agent.signal) {
+				this._vinciPrompt.signals ??= new Set();
+				this._vinciPrompt.signals.add(this.agent.signal);
+			}
 			await this._extensionRunner.emit({
 				type: "agent_start",
 				continuesRetry: this._retryAttempt > 0,
@@ -956,9 +965,9 @@ export class AgentSession {
 		} else if (event.type === "message_start") {
 			let effectiveInputSource = queuedInputSource;
 			if (effectiveInputSource === undefined && event.message.role === "user") {
-				const directSource = this._directPromptSources.get(event.message);
-				if (directSource === "extension") {
-					effectiveInputSource = "extension";
+				const directEntry = this._directPromptSources.get(event.message);
+				if (directEntry?.emitOnMessageStart) {
+					effectiveInputSource = directEntry.source;
 				}
 			}
 			const extensionEvent: MessageStartEvent = {
@@ -1428,14 +1437,25 @@ export class AgentSession {
 		return false;
 	}
 
-	private async _runAgentPrompt(messages: AgentMessage | AgentMessage[], source?: InputSource): Promise<void> {
-		const prompt: { followUp?: VinciFreshFollowUp } = {};
+	private async _runAgentPrompt(
+		messages: AgentMessage | AgentMessage[],
+		source?: InputSource,
+		emitNonExtensionSource = false,
+	): Promise<void> {
+		const prompt: {
+			followUp?: VinciFreshFollowUp;
+			actionLimitStop?: VinciActionLimitStop;
+			signals: Set<AbortSignal>;
+		} = {
+			signals: new Set(),
+		};
 		const replacedFollowUp = this._vinciPrompt?.followUp;
 		this._vinciPrompt = prompt;
 		const resolvedDirectSource: InputSource = source ?? "interactive";
+		const emitOnMessageStart = resolvedDirectSource === "extension" || emitNonExtensionSource;
 		for (const msg of Array.isArray(messages) ? messages : [messages]) {
 			if (msg.role === "user") {
-				this._directPromptSources.set(msg, resolvedDirectSource);
+				this._directPromptSources.set(msg, { source: resolvedDirectSource, emitOnMessageStart });
 			}
 		}
 		let followUp: VinciFreshFollowUp | undefined;
@@ -1582,7 +1602,8 @@ export class AgentSession {
 			}
 			this._flushPendingBashMessages();
 		}
-		if (followUp && (!followUp.signal.aborted || followUp.stop.turnstopSignal === followUp.signal)) {
+		const activeSignals = prompt.signals ?? followUp?.signals ?? (followUp?.signal ? [followUp.signal] : []);
+		if (followUp && [...activeSignals].every((s) => !s.aborted || s === followUp.stop.turnstopSignal)) {
 			await this.prompt(followUp.text, followUp.options);
 		}
 	}
@@ -1683,10 +1704,13 @@ export class AgentSession {
 					"warning",
 				);
 			} else if (signal && !signal.aborted) {
+				cappedPrompt.signals ??= new Set();
+				cappedPrompt.signals.add(signal);
 				cappedPrompt.followUp = {
 					text,
 					options: { expandPromptTemplates, images: options.images },
 					signal,
+					signals: cappedPrompt.signals,
 					stop: actionLimitStop,
 				};
 				this._emitQueueUpdate();
@@ -2018,6 +2042,7 @@ export class AgentSession {
 		restoreActive: PromptPreflightState | undefined,
 		nestedStartIndex: number,
 		source?: InputSource,
+		promoted = false,
 	): Promise<void> {
 		// Clear _activePromptPreflight before starting the agent loop so synchronous/microtask
 		// agent_end handlers never observe this completed preflight as active, and queue all
@@ -2025,7 +2050,7 @@ export class AgentSession {
 		if (preflightState && this._activePromptPreflight === preflightState) {
 			this._activePromptPreflight = restoreActive;
 		}
-		const runPromise = this._runAgentPrompt(messages, source);
+		const runPromise = this._runAgentPrompt(messages, source, promoted);
 		runPromise.catch(() => {});
 		this._queueNestedSync(preflightState, nestedStartIndex);
 		return runPromise;
@@ -2125,6 +2150,7 @@ export class AgentSession {
 							restoreActive,
 							fallbackPromoted.firstIdx + 1,
 							fallbackPromoted.source,
+							true,
 						);
 						return { runPromise, caughtError: { error } };
 					}
@@ -2150,6 +2176,7 @@ export class AgentSession {
 					restoreActive,
 					promoted.firstIdx + 1,
 					promoted.source,
+					true,
 				),
 			};
 		}
@@ -3410,11 +3437,19 @@ export class AgentSession {
 				abort: () => {
 					if (this._extensionAbortHandler) {
 						const signal = this.agent.signal;
-						const followUp = this._vinciPrompt?.followUp;
+						const vinciPrompt = this._vinciPrompt;
+						const followUp = vinciPrompt?.followUp;
+						const turnstopSignal = followUp?.stop.turnstopSignal;
+						const promptSignals =
+							vinciPrompt?.signals ?? followUp?.signals ?? new Set(followUp?.signal ? [followUp.signal] : []);
 						const keepFollowUp =
+							!!vinciPrompt &&
 							!!followUp &&
-							followUp.stop.turnstopSignal === followUp.signal &&
-							(!signal || signal === followUp.signal);
+							turnstopSignal !== undefined &&
+							(!signal
+								? promptSignals.has(turnstopSignal)
+								: signal === turnstopSignal && promptSignals.has(signal)) &&
+							[...promptSignals].every((s) => !s.aborted || s === turnstopSignal);
 						this._extensionAbortHandler(keepFollowUp);
 						return;
 					}

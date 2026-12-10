@@ -664,6 +664,54 @@ try {
     }
   });
 
+  await check("R21 F3 queued continue during Run 1 survives deferred turnstop in length auto-continuation", async () => {
+    const { session, faux, executed } = await fixture();
+    await bindInteractive(session, []);
+    const result = await withDeferredTurnstop(async (fireTurnstop) => {
+      faux.setResponses([
+        exhaust({ writes: 26 }),
+        fauxAssistantMessage("Partial closing answer.", { stopReason: "length" }),
+        fauxAssistantMessage(
+          [call("write", "blocked-b1"), call("write", "blocked-b2"), call("write", "blocked-b3")],
+          { stopReason: "toolUse" },
+        ),
+        fauxAssistantMessage("Continued length answer hitting turnstop."),
+        fauxAssistantMessage([call("write", "fresh-after-length-turnstop")], { stopReason: "toolUse" }),
+        fauxAssistantMessage("Continue turn completed after length turnstop."),
+      ]);
+      let queuedInRun1 = false;
+      let firedInRun2 = false;
+      let abortedSignal;
+      let continuePromise;
+      const unsubscribe = session.agent.subscribe((event) => {
+        if (event.type !== "message_update" || event.assistantMessageEvent.type !== "text_delta") return;
+        const delta = String(event.assistantMessageEvent.delta);
+        if (!queuedInRun1 && delta.includes("Partial")) {
+          queuedInRun1 = true;
+          continuePromise = session.prompt("continue", { source: "interactive", streamingBehavior: "followUp" });
+        } else if (!firedInRun2 && delta.includes("Continued")) {
+          firedInRun2 = true;
+          abortedSignal = session.agent.signal;
+          fireTurnstop();
+        }
+      });
+      try {
+        await session.prompt("Write 26 files first.");
+        await continuePromise;
+        await session.agent.waitForIdle();
+        return { queuedInRun1, firedInRun2, abortedSignal };
+      } finally {
+        unsubscribe();
+        session.dispose();
+      }
+    });
+    assert.equal(result.queuedInRun1, true, "queued continue during original capped run");
+    assert.equal(result.firedInRun2, true, "deferred turnstop fired inside length auto-continuation");
+    assert.equal(result.abortedSignal?.aborted, true, "deferred turnstop aborted auto-continuation run");
+    assert.equal(executed.includes("fresh-after-length-turnstop"), true,
+      "queued continue from Run 1 still executes with a fresh 25-action budget");
+  });
+
 } finally {
   rmSync(scratch, { recursive: true, force: true });
 }

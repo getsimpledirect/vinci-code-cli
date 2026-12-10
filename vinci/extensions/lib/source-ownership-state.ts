@@ -1,6 +1,8 @@
 /** Shared dependency-ownership state across isolated Vinci extension loaders. */
 import { realpathSync } from "node:fs";
-import { isAbsolute, posix, relative, resolve } from "node:path";
+import { homedir } from "node:os";
+import { isAbsolute, join, posix, relative, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 
 type SourceOwnershipStore = {
   candidates: Set<string>;
@@ -199,9 +201,21 @@ function joinDirPrefix(dirPrefix: string, target: string): string {
 function resolveReadToolTarget(rawPath: string, cwd?: string): string {
   const normalizedSpaces = rawPath.replace(/[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g, " ");
   const stripped = normalizedSpaces.startsWith("@") ? normalizedSpaces.slice(1) : normalizedSpaces;
-  const slashed = toPlatformSlashes(stripped);
+  let expanded = stripped;
+  const home = homedir();
+  if (expanded === "~") {
+    expanded = home;
+  } else if (expanded.startsWith("~/") || (process.platform === "win32" && expanded.startsWith("~\\"))) {
+    expanded = join(home, expanded.slice(2));
+  } else if (/^file:\/\//.test(expanded)) {
+    try {
+      expanded = fileURLToPath(expanded);
+    } catch {
+      return "";
+    }
+  }
+  const slashed = toPlatformSlashes(expanded);
   if (!slashed) return "";
-  if (slashed === "~" || slashed.startsWith("~/")) return slashed;
   const baseSlashed = cwd ? toPlatformSlashes(cwd) : "";
   const isAbs = slashed.startsWith("/") || /^[A-Za-z]:\//.test(slashed);
   if (!isAbs && !baseSlashed) {
@@ -372,9 +386,15 @@ function safeAndChainSegments(command: string): string[] | undefined {
   return segments;
 }
 
-export function shellWords(segment: string): string[] | undefined {
-  const words: string[] = [];
+interface ParsedShellToken {
+  word: string;
+  hasUnquotedGlob: boolean;
+}
+
+function parseShellTokens(segment: string): ParsedShellToken[] | undefined {
+  const tokens: ParsedShellToken[] = [];
   let token = "";
+  let hasUnquotedGlob = false;
   let quote: "'" | '"' | null = null;
   for (let index = 0; index < segment.length; index++) {
     const character = segment[index];
@@ -394,15 +414,23 @@ export function shellWords(segment: string): string[] | undefined {
       continue;
     }
     if (/\s/.test(character)) {
-      if (token) words.push(token);
+      if (token) tokens.push({ word: token, hasUnquotedGlob });
       token = "";
+      hasUnquotedGlob = false;
       continue;
+    }
+    if (character === "*" || character === "?" || character === "[") {
+      hasUnquotedGlob = true;
     }
     token += character;
   }
   if (quote) return undefined;
-  if (token) words.push(token);
-  return words;
+  if (token) tokens.push({ word: token, hasUnquotedGlob });
+  return tokens;
+}
+
+export function shellWords(segment: string): string[] | undefined {
+  return parseShellTokens(segment)?.map((entry) => entry.word);
 }
 
 function hasSedQuitCommand(script: string): boolean {
@@ -410,21 +438,29 @@ function hasSedQuitCommand(script: string): boolean {
   return withoutRegexAddresses.includes("q");
 }
 
-function readOnlySedOperands(words: readonly string[]): string[] | undefined {
+function readOnlySedOperands(
+  words: readonly string[],
+  tokens?: readonly ParsedShellToken[],
+): string[] | undefined {
+  if (tokens?.[0]?.hasUnquotedGlob) return undefined;
   let quiet = false;
   let endOfOptions = false;
   const scripts: string[] = [];
   const operands: string[] = [];
+  const operandHasGlob: boolean[] = [];
   for (let index = 1; index < words.length; index++) {
     const word = words[index];
+    const hasGlob = tokens?.[index]?.hasUnquotedGlob ?? false;
     if (endOfOptions) {
       operands.push(word);
+      operandHasGlob.push(hasGlob);
       continue;
     }
     if (word === "--") {
       endOfOptions = true;
       continue;
     }
+    if (hasGlob && word.startsWith("-")) return undefined;
     if (word === "-n" || word === "--quiet" || word === "--silent") {
       quiet = true;
       continue;
@@ -450,14 +486,17 @@ function readOnlySedOperands(words: readonly string[]): string[] | undefined {
     }
     if (word.startsWith("-")) return undefined;
     operands.push(word);
+    operandHasGlob.push(hasGlob);
   }
   if (!quiet) return undefined;
   if (scripts.length === 0) {
     const first = operands.shift();
+    operandHasGlob.shift();
     if (!first) return undefined;
     scripts.push(first);
   }
   if (operands.length === 0) return undefined;
+  if (operandHasGlob.some(Boolean)) return undefined;
   if (!scripts.every((script) => isReadOnlySedScript(script, { requireSourcePrint: true }))) return undefined;
   // A quitting sed script (e.g. `1p;1q`) exits after the matching file and leaves later operands unread.
   if (operands.length > 1 && scripts.some(hasSedQuitCommand)) return undefined;
@@ -556,21 +595,24 @@ const KNOWN_CAT_LONG_FLAGS = new Set([
   "--show-nonprinting",
 ]);
 
-function catOperands(words: readonly string[]): string[] {
+function catOperands(words: readonly string[], tokens?: readonly ParsedShellToken[]): string[] {
+  if (tokens?.[0]?.hasUnquotedGlob) return [];
   const operands: string[] = [];
   let endOfOptions = false;
   for (let index = 1; index < words.length; index++) {
     const word = words[index];
+    const hasGlob = tokens?.[index]?.hasUnquotedGlob ?? false;
     if (!endOfOptions && word === "--") {
       endOfOptions = true;
       continue;
     }
     if (!endOfOptions && word.startsWith("-")) {
+      if (hasGlob) return [];
       if (word === "-") continue;
       if (KNOWN_CAT_SHORT_FLAGS.test(word) || KNOWN_CAT_LONG_FLAGS.has(word)) continue;
       return [];
     }
-    if (!word || word === "-") continue;
+    if (!word || word === "-" || hasGlob) continue;
     operands.push(word);
   }
   return operands;
@@ -967,16 +1009,17 @@ function addShellSegmentReadPaths(
   cwd: string | undefined,
   addPath: (resolved: string) => void,
   allowSedReads = true,
+  tokens?: readonly ParsedShellToken[],
 ): void {
   const executable = words[0];
   if (executable === "cat") {
-    for (const operand of catOperands(words)) {
+    for (const operand of catOperands(words, tokens)) {
       const resolved = resolveShellOperand(dirPrefix, operand, cwd);
       if (resolved) addPath(resolved);
     }
   } else if (executable === "sed") {
     if (!allowSedReads) return;
-    const operands = readOnlySedOperands(words);
+    const operands = readOnlySedOperands(words, tokens);
     if (!operands) return;
     for (const operand of operands) {
       if (!operand || operand === "-") continue;
@@ -1015,7 +1058,8 @@ function completeShellInspectionPaths(
       const isConditionalStatement = isOrConditional || isAndConditional;
       const hasLaterOrInStatement = items.slice(itemIndex + 1).some((later) => later.prevOp === "||");
 
-      const words = shellWords(segment);
+      const tokens = parseShellTokens(segment);
+      const words = tokens?.map((entry) => entry.word);
       const firstWord = words?.[0] ?? "";
       if (COMPOUND_OPEN_KEYWORDS.has(firstWord)) {
         compoundDepth++;
@@ -1075,6 +1119,7 @@ function completeShellInspectionPaths(
         cwd,
         (resolved) => paths.push(resolved),
         options?.allowSedReads ?? true,
+        tokens,
       );
     }
     if (inOrBranch || conditionalCd) {
@@ -1094,7 +1139,8 @@ function shellReadInspectionPaths(
   const paths = new Set<string>();
   let dirPrefix: string | null = "";
   for (const segment of segments) {
-    const words = shellWords(segment);
+    const tokens = parseShellTokens(segment);
+    const words = tokens?.map((entry) => entry.word);
     if (!words || words.length === 0) continue;
     if (words[0] === "cd") {
       dirPrefix = hasUnquotedShellGlob(segment) ? null : nextDirPrefixAfterCd(dirPrefix, words, cwd);
@@ -1106,6 +1152,7 @@ function shellReadInspectionPaths(
       cwd,
       (resolved) => paths.add(resolved),
       options?.allowSedReads ?? true,
+      tokens,
     );
   }
   return Array.from(paths);
@@ -1229,7 +1276,8 @@ function commandHasSingleOutputSed(command: string): boolean {
       if (prevOp === "||") return false;
       if (isGuaranteedSilentSegment(segment)) continue;
       if (hasUnquotedShellMetaOrExpansion(segment)) return false;
-      const words = shellWords(segment);
+      const tokens = parseShellTokens(segment);
+      const words = tokens?.map((entry) => entry.word);
       if (!words || words.length === 0) return false;
       // Only allow silent `cd` in a single-statement `&&` chain gating the subsequent command
       // (so cd failure fails the whole tool call rather than emitting stderr before `; true`).
@@ -1243,7 +1291,7 @@ function commandHasSingleOutputSed(command: string): boolean {
       }
       outputProducerCount += 1;
       if (outputProducerCount > 1) return false;
-      const operands = words[0] === "sed" ? readOnlySedOperands(words) : undefined;
+      const operands = words[0] === "sed" ? readOnlySedOperands(words, tokens) : undefined;
       sawReadOnlySed = operands !== undefined && operands.length === 1;
     }
   }
