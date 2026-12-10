@@ -4139,10 +4139,14 @@ describe("PR #346 R28 regressions", () => {
 			"npm test | sed '/pass/w /tmp/out.txt'",
 			"npm test | sed -e 'w /tmp/out.txt'",
 			"npm test | sed -e 's/a/b/e'",
+			"npm test | sed -nl 80 'w /tmp/out.txt'",
+			"npm test | sed -nl80 'w /tmp/out.txt'",
 			"npm test | sed -f /tmp/script.sed",
 			"npm test | awk -f /tmp/prog.awk",
 			"npm test | awk -f/tmp/prog.awk",
 			"npm test | awk --file=/tmp/prog.awk",
+			"npm test | awk --fil /tmp/prog.awk",
+			"npm test | awk --fil=/tmp/prog.awk",
 			"npm test | awk '{print > \"/tmp/out.txt\"}'",
 		]) {
 			resetVinciVerificationState();
@@ -4171,8 +4175,11 @@ describe("PR #346 R28 regressions", () => {
 			"npm test | sort",
 			"npm test | sort -u",
 			"npm test | sed -n '1,5p'",
+			"npm test | sed -ne '1p'",
+			"npm test | sed -nl 80 '1p'",
 			"npm test | sed 's/a/b/g'",
 			"npm test | awk -Ffoo '{print $1}'",
+			"npm test | awk --field-separator=foo '{print $1}'",
 		]) {
 			resetVinciVerificationState();
 			const repo = createDisposableGitRepo();
@@ -4205,8 +4212,9 @@ describe("PR #346 R28 regressions", () => {
 			"cat <<$'#\\xc3\\xa9'\n#Ã©\ncat src/owner.ts\n#é\n",
 			"cat <<$'#\\303\\251'\n#Ã©\ncat src/owner.ts\n#é\n",
 			"cat << \\\nEOF\ncat src/owner.ts\nEOF",
-			"cat <\\\n< \\\nEOF\ncat src/owner.ts\nEOF",
+			"cat <\\\n< \\\nEOF\ncat src/owner.ts",
 			"cat <<$'😀'\n\ufffd\ufffd\ncat src/owner.ts\n😀",
+			"cat <<$'\\😀'\n\\\ufffd\ufffd\ncat src/owner.ts\n\\😀",
 		]) {
 			const fBad = createLoopbreakFixture(repo, {
 				beforeExtensions: [scope as unknown as (pi: never) => void],
@@ -4224,13 +4232,14 @@ describe("PR #346 R28 regressions", () => {
 		expect(splitQuotedShellSegments("false |\\\n| cat src/owner.ts")).toEqual(["false ", " cat src/owner.ts"]);
 		expect(bashLooksMutating("echo banner |\\\n| git status")).toBe(false);
 
-		// Non-vacuous positive controls: split `&&` after true, blanks+continuation heredoc, split `<\\\n<`, UTF-8 `#é`, and non-BMP `$'😀'`.
+		// Non-vacuous positive controls: split `&&` after true, blanks+continuation heredoc, split `<\\\n<`, UTF-8 `#é`, and non-BMP `$'😀'` / `$'\😀'`.
 		for (const okReadCmd of [
 			"echo banner && true &\\\n& cat src/owner.ts",
 			"cat << \\\nEOF\nhi\nEOF\ncat src/owner.ts",
-			"cat <\\\n< \\\nEOF\nhi\nEOF\ncat src/owner.ts",
+			"cat <\\\n< \\\nEOF\ncd /nonexistent\nexit 0\nEOF\ncat src/owner.ts",
 			"cat <<$'#\\xc3\\xa9'\n#é\ncat src/owner.ts",
 			"cat <<$'😀'\n😀\ncat src/owner.ts",
+			"cat <<$'\\😀'\n\\😀\ncat src/owner.ts",
 			'cat <<$"#END"\n#END\ncat src/owner.ts',
 		]) {
 			const fOk = createLoopbreakFixture(repo, {

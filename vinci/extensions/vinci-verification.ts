@@ -1724,38 +1724,53 @@ function isPureSedFilterWords(words: readonly string[]): boolean {
       continue;
     }
     if (word.startsWith("-") && word !== "-") {
-      if (word === "-e" || word === "--expression") {
-        const expr = words[++index];
-        if (expr === undefined) return false;
-        expressions.push(expr);
-        continue;
+      if (word.startsWith("--")) {
+        if (word === "--expression") {
+          const expr = words[++index];
+          if (expr === undefined) return false;
+          expressions.push(expr);
+          continue;
+        }
+        if (word.startsWith("--expression=")) {
+          expressions.push(word.slice("--expression=".length));
+          continue;
+        }
+        if (word === "--line-length") {
+          if (++index >= words.length) return false;
+          continue;
+        }
+        if (word.startsWith("--line-length=")) continue;
+        if (
+          word === "--quiet" ||
+          word === "--silent" ||
+          word === "--regexp-extended" ||
+          word === "--unbuffered" ||
+          word === "--null-data" ||
+          word === "--posix" ||
+          word === "--sandbox"
+        ) {
+          continue;
+        }
+        return false;
       }
-      if (word.startsWith("--expression=")) {
-        expressions.push(word.slice("--expression=".length));
-        continue;
+      for (let ci = 1; ci < word.length; ci++) {
+        const flag = word[ci];
+        if (flag === "e") {
+          const expr = ci + 1 < word.length ? word.slice(ci + 1) : words[++index];
+          if (expr === undefined) return false;
+          expressions.push(expr);
+          break;
+        }
+        if (flag === "l") {
+          if (ci + 1 === word.length && ++index >= words.length) return false;
+          break;
+        }
+        if (flag === "n" || flag === "E" || flag === "r" || flag === "u" || flag === "z") {
+          continue;
+        }
+        return false;
       }
-      if (word.startsWith("-e") && word.length > 2) {
-        expressions.push(word.slice(2));
-        continue;
-      }
-      if (word === "-l" || word === "--line-length") {
-        if (++index >= words.length) return false;
-        continue;
-      }
-      if (word.startsWith("--line-length=")) continue;
-      if (
-        word === "--quiet" ||
-        word === "--silent" ||
-        word === "--regexp-extended" ||
-        word === "--unbuffered" ||
-        word === "--null-data" ||
-        word === "--posix" ||
-        word === "--sandbox" ||
-        /^-[nEruzl]+$/.test(word)
-      ) {
-        continue;
-      }
-      return false;
+      continue;
     }
     positionals.push(word);
   }
@@ -1789,22 +1804,23 @@ function isPureFilterStage(stage: string): boolean {
     for (let index = 1; index < words.length; index++) {
       const word = words[index];
       if (word === "--") break;
-      if (word === "-F" || word === "-v") {
-        index++;
+      if (word === "-F" || word === "-v" || word === "--field-separator" || word === "--assign") {
+        if (++index >= words.length) return false;
         continue;
       }
-      if (word.startsWith("-F") || word.startsWith("-v")) continue;
       if (
-        word === "-f" ||
-        word.startsWith("-f") ||
-        /^--file(?:=|$)/.test(word) ||
-        word === "-E" ||
-        word.startsWith("-E") ||
-        /^--exec(?:=|$)/.test(word) ||
-        word === "-i" ||
-        word.startsWith("-i") ||
-        /^--include(?:=|$)/.test(word)
+        word.startsWith("-F") ||
+        word.startsWith("-v") ||
+        word.startsWith("--field-separator=") ||
+        word.startsWith("--assign=") ||
+        word === "--posix" ||
+        word === "--traditional" ||
+        word === "--re-interval" ||
+        word === "--sandbox"
       ) {
+        continue;
+      }
+      if (word.startsWith("-") && word !== "-") {
         return false;
       }
     }

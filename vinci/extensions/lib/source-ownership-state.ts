@@ -502,7 +502,8 @@ function readAnsiCEscapeBytes(
       nextIndex: slashIndex + 3,
     };
   }
-  return { bytes: [...Buffer.from(`\\${next}`, "utf8")], nextIndex: slashIndex + 2 };
+  const nextUnit = nextCodePointSlice(text, slashIndex + 1);
+  return { bytes: [...Buffer.from(`\\${nextUnit}`, "utf8")], nextIndex: slashIndex + 1 + nextUnit.length };
 }
 
 function nextCodePointSlice(text: string, index: number): string {
