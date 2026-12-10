@@ -1677,7 +1677,7 @@ export default function (pi: ExtensionAPI) {
     };
     if (compoundStop && compoundBlocksThisTurn < MAX_UNCOUNTED_COMPOUND_BLOCKS) return stopCompound();
 
-    const upgradeAllowance = actionLimitStop === undefined && !compoundStop && reservation.upgradeAllowance;
+    const upgradeAllowance = !compoundStop && reservation.upgradeAllowance;
     if (upgradeAllowance) incompleteUpgradeAttempts++;
 
     if (verificationState.variant === "terminal-unverifiable" && verificationCall) {
