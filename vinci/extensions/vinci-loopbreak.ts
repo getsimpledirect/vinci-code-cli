@@ -1045,6 +1045,7 @@ interface ActionLimitStop {
   limit?: number;
   continuePattern: RegExp;
   turnstopSignal?: AbortSignal;
+  turnstopSignals?: Set<AbortSignal>;
 }
 
 export default function (pi: ExtensionAPI) {
@@ -1216,6 +1217,8 @@ export default function (pi: ExtensionAPI) {
         if (cappedStop && signal) {
           if (signal.aborted) return;
           cappedStop.turnstopSignal = signal;
+          cappedStop.turnstopSignals ??= new Set();
+          cappedStop.turnstopSignals.add(signal);
         }
         ctx.abort();
       } catch {

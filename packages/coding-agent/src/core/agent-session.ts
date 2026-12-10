@@ -306,6 +306,15 @@ interface VinciActionLimitStop {
 	limit?: number;
 	continuePattern: RegExp;
 	turnstopSignal?: AbortSignal;
+	turnstopSignals?: Set<AbortSignal>;
+}
+
+function isTurnstopSignal(stop: VinciActionLimitStop | undefined, signal: AbortSignal | undefined): boolean {
+	return Boolean(signal && stop && (stop.turnstopSignals?.has(signal) || stop.turnstopSignal === signal));
+}
+
+function hasAnyTurnstopSignal(stop: VinciActionLimitStop | undefined): boolean {
+	return Boolean(stop && ((stop.turnstopSignals && stop.turnstopSignals.size > 0) || stop.turnstopSignal !== undefined));
 }
 
 interface VinciFreshFollowUp {
@@ -1603,7 +1612,7 @@ export class AgentSession {
 			this._flushPendingBashMessages();
 		}
 		const activeSignals = prompt.signals ?? followUp?.signals ?? (followUp?.signal ? [followUp.signal] : []);
-		if (followUp && [...activeSignals].every((s) => !s.aborted || s === followUp.stop.turnstopSignal)) {
+		if (followUp && [...activeSignals].every((s) => !s.aborted || isTurnstopSignal(followUp.stop, s))) {
 			await this.prompt(followUp.text, followUp.options);
 		}
 	}
@@ -3439,17 +3448,17 @@ export class AgentSession {
 						const signal = this.agent.signal;
 						const vinciPrompt = this._vinciPrompt;
 						const followUp = vinciPrompt?.followUp;
-						const turnstopSignal = followUp?.stop.turnstopSignal;
+						const stop = followUp?.stop;
 						const promptSignals =
 							vinciPrompt?.signals ?? followUp?.signals ?? new Set(followUp?.signal ? [followUp.signal] : []);
 						const keepFollowUp =
 							!!vinciPrompt &&
 							!!followUp &&
-							turnstopSignal !== undefined &&
+							hasAnyTurnstopSignal(stop) &&
 							(!signal
-								? promptSignals.has(turnstopSignal)
-								: signal === turnstopSignal && promptSignals.has(signal)) &&
-							[...promptSignals].every((s) => !s.aborted || s === turnstopSignal);
+								? [...promptSignals].some((s) => isTurnstopSignal(stop, s))
+								: isTurnstopSignal(stop, signal) && promptSignals.has(signal)) &&
+							[...promptSignals].every((s) => !s.aborted || isTurnstopSignal(stop, s));
 						this._extensionAbortHandler(keepFollowUp);
 						return;
 					}

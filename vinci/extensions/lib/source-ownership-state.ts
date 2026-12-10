@@ -1,5 +1,5 @@
 /** Shared dependency-ownership state across isolated Vinci extension loaders. */
-import { realpathSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, posix, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -223,7 +223,27 @@ function resolveReadToolTarget(rawPath: string, cwd?: string): string {
     return collapsed === null ? "" : collapsed;
   }
   const combined = isAbs ? slashed : `${baseSlashed.replace(/\/+$/, "") || "/"}/${slashed}`;
-  return collapseLexicalAbsolutePath(combined);
+  const resolved = collapseLexicalAbsolutePath(combined);
+  if (!resolved || existsSync(resolved)) {
+    return resolved;
+  }
+  const amPmVariant = resolved.replace(/ (AM|PM)\./gi, "\u202F$1.");
+  if (amPmVariant !== resolved && existsSync(amPmVariant)) {
+    return amPmVariant;
+  }
+  const nfdVariant = resolved.normalize("NFD");
+  if (nfdVariant !== resolved && existsSync(nfdVariant)) {
+    return nfdVariant;
+  }
+  const curlyVariant = resolved.replace(/'/g, "\u2019");
+  if (curlyVariant !== resolved && existsSync(curlyVariant)) {
+    return curlyVariant;
+  }
+  const nfdCurlyVariant = nfdVariant.replace(/'/g, "\u2019");
+  if (nfdCurlyVariant !== resolved && existsSync(nfdCurlyVariant)) {
+    return nfdCurlyVariant;
+  }
+  return resolved;
 }
 
 function collapseLexicalAbsolutePath(absoluteSlashed: string): string {
@@ -291,14 +311,14 @@ function isShellCommentStart(text: string, index: number): boolean {
   }
   if (prev < 0) return true;
   const ch = text[prev];
-  if (!/[\s;|&(){}]/.test(ch)) return false;
+  if (!/[ \t\n\r;|&(){}]/.test(ch)) return false;
   return countPrecedingBackslashes(text, prev) % 2 === 0;
 }
 
 function hasOnlyTrailingComments(text: string, fromIndex: number): boolean {
   for (let tail = fromIndex; tail < text.length; tail++) {
     const ch = text[tail];
-    if (/\s/.test(ch)) continue;
+    if (ch === " " || ch === "\t" || ch === "\n" || ch === "\r") continue;
     if (ch === "#" && isShellCommentStart(text, tail)) {
       while (tail + 1 < text.length && text[tail + 1] !== "\n") tail++;
       continue;
@@ -413,7 +433,7 @@ function parseShellTokens(segment: string): ParsedShellToken[] | undefined {
       token += segment[++index];
       continue;
     }
-    if (/\s/.test(character)) {
+    if (character === " " || character === "\t" || character === "\n" || character === "\r") {
       if (token) tokens.push({ word: token, hasUnquotedGlob });
       token = "";
       hasUnquotedGlob = false;
@@ -689,7 +709,7 @@ function parseHeredocOperator(
       cursor += 2;
       continue;
     }
-    if (/[\s;|&<>()]/.test(ch)) break;
+    if (/[ \t\n\r;|&<>()]/.test(ch)) break;
     operatorText += ch;
     delimiter += ch;
     cursor++;
@@ -1063,7 +1083,7 @@ function completeShellInspectionPaths(
       const firstWord = words?.[0] ?? "";
       if (COMPOUND_OPEN_KEYWORDS.has(firstWord)) {
         compoundDepth++;
-        if (/\bcd(?:\s|$)/.test(segment)) {
+        if (/\bcd(?:[ \t\n\r]|$)/.test(segment)) {
           dirPrefix = null;
           compoundTouchedCd = true;
         }
@@ -1078,7 +1098,7 @@ function completeShellInspectionPaths(
         continue;
       }
       if (compoundDepth > 0 || COMPOUND_MID_KEYWORDS.has(firstWord) || firstWord === "!") {
-        if (/\bcd(?:\s|$)/.test(segment)) {
+        if (/\bcd(?:[ \t\n\r]|$)/.test(segment)) {
           dirPrefix = null;
           compoundTouchedCd = true;
         }
@@ -1089,14 +1109,14 @@ function completeShellInspectionPaths(
         isLastStatement && !statement.background && !isOrConditional && !hasLaterOrInStatement;
 
       if (/[|<>`$(){}&]/.test(segment)) {
-        if (/\bcd(?:\s|$)/.test(segment)) {
+        if (/\bcd(?:[ \t\n\r]|$)/.test(segment)) {
           dirPrefix = null;
           conditionalCd = isConditionalStatement;
         }
         continue;
       }
       if (!words || words.length === 0) {
-        if (/\bcd(?:\s|$)/.test(segment)) {
+        if (/\bcd(?:[ \t\n\r]|$)/.test(segment)) {
           dirPrefix = null;
           conditionalCd = isConditionalStatement;
         }

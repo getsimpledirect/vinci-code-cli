@@ -1950,6 +1950,38 @@ describe("Issue #342: action-cap residue regressions", () => {
 		expect(harness.session.agent.signal).toBeUndefined();
 		extAbort?.();
 		expect(harness.session.getFollowUpMessages()).toEqual(["continue"]);
+
+		// R22 F3: keeping both Run 1 and Run 2 turnstop signals prevents second abort from dropping queued continue.
+		const run1Controller = new AbortController();
+		const run2Controller = new AbortController();
+		const signalsSet = new Set<AbortSignal>([run1Controller.signal, run2Controller.signal]);
+		const stopWithBoth = {
+			continuePattern: /\bcontinue\b/i,
+			turnstopSignal: run2Controller.signal,
+			turnstopSignals: signalsSet,
+		};
+		(sessionInternal as any)._vinciPrompt = {
+			followUp: {
+				text: "continue",
+				signal: run1Controller.signal,
+				signals: signalsSet,
+				stop: stopWithBoth,
+			},
+			signals: signalsSet,
+		};
+		run1Controller.abort();
+		run2Controller.abort();
+		sessionInternal._followUpMessages = ["continue"];
+		Object.defineProperty(harness.session.agent, "signal", {
+			configurable: true,
+			get: () => run2Controller.signal,
+		});
+		try {
+			extAbort?.();
+		} finally {
+			delete (harness.session.agent as unknown as Record<string, unknown>).signal;
+		}
+		expect(harness.session.getFollowUpMessages()).toEqual(["continue"]);
 	});
 
 	it("(3e) resets persisted exhausted recoveryAttempts when user sends continue after a cold restart", async () => {
@@ -3522,6 +3554,21 @@ describe("Issue #342: action-cap residue regressions", () => {
 			await f.result("bash", quotedCat, quotedOut, false, quotedRes.details);
 			expect(pendingVinciSourceOwnershipPaths()).toEqual(["src/-a/target.mjs"]);
 
+			// R22 F1: Unicode NBSP (U+00A0) is NOT treated as POSIX shell whitespace around globs.
+			writeFileSync(join(repo, "src", "owner\u00A0real.mjs"), "export const nbspTarget = true;\n", "utf8");
+			resetVinciSourceOwnership();
+			addVinciSourceOwnershipCandidates(["src/owner", "src/owner\u00A0real.mjs"], repo);
+			const nbspGlobCmd = { command: "cat src/owner\u00A0*.mjs" };
+			expect(isPendingVinciSourceOwnershipInspection("bash", nbspGlobCmd, repo)).toBe(false);
+			const nbspRes = await bashTool.execute("bash-r22-nbsp-glob", nbspGlobCmd);
+			const nbspOut = nbspRes.content
+				.filter((p): p is { type: "text"; text: string } => p.type === "text")
+				.map((p) => p.text)
+				.join("\n");
+			expect(nbspOut).toContain("nbspTarget = true");
+			await f.result("bash", nbspGlobCmd, nbspOut, false, nbspRes.details);
+			expect(pendingVinciSourceOwnershipPaths()).toEqual(["src/owner", "src/owner\u00A0real.mjs"]);
+
 			// R21 F2: `read` target normalization matches `paths.ts` for `file://` URLs and `~/` paths.
 			for (const fileUrl of [
 				pathToFileURL(join(repo, "src", "app.mjs")).href,
@@ -3562,6 +3609,23 @@ describe("Issue #342: action-cap residue regressions", () => {
 				if (prevHome === undefined) delete process.env.HOME;
 				else process.env.HOME = prevHome;
 			}
+
+			// R22 F2: file:// URL with ASCII %20 before AM/PM resolves to macOS screenshot U+202F variant on disk.
+			const screenshotRel = "src/shot 10.00\u202FAM.mjs";
+			writeFileSync(join(repo, screenshotRel), "export const screenshotTarget = true;\n", "utf8");
+			resetVinciSourceOwnership();
+			addVinciSourceOwnershipCandidates([screenshotRel], repo);
+			const asciiFileUrl = pathToFileURL(join(repo, "src", "shot 10.00 AM.mjs")).href;
+			const screenshotRead = { path: asciiFileUrl };
+			expect(isPendingVinciSourceOwnershipInspection("read", screenshotRead, repo)).toBe(true);
+			const screenshotRes = await readTool.execute("read-r22-macos-ampm", screenshotRead);
+			const screenshotOut = screenshotRes.content
+				.filter((p): p is { type: "text"; text: string } => p.type === "text")
+				.map((p) => p.text)
+				.join("\n");
+			expect(screenshotOut).toContain("screenshotTarget = true");
+			await f.result("read", screenshotRead, screenshotOut, false, screenshotRes.details);
+			expect(pendingVinciSourceOwnershipPaths()).toEqual([]);
 		} finally {
 			resetVinciSourceOwnership();
 			rmSync(repo, { recursive: true, force: true });
