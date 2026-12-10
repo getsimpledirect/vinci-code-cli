@@ -1588,10 +1588,14 @@ function isPureFilterStage(stage: string): boolean {
   const wordTokens = tokens.filter((token): token is ShellWordToken => token.kind === "word");
   const words = wordTokens.map((token) => token.value);
   const exe = executableName(words[0] ?? "");
+  const purityOperands = wordTokens.map((token) => ({
+    value: token.value,
+    hasShellGlobOrContext: token.hasShellContext,
+  }));
   if (exe === "sed") {
     return isPureSedInvocation(words, { strictFlags: true });
   } else if (exe === "sort") {
-    return isPureSortInvocation(words);
+    return isPureSortInvocation(purityOperands);
   } else if (exe === "awk") {
     for (let index = 1; index < words.length; index++) {
       const word = words[index];
@@ -1620,12 +1624,7 @@ function isPureFilterStage(stage: string): boolean {
       return false;
     }
   } else if (exe === "uniq") {
-    return isPureUniqOperands(
-      wordTokens.map((token) => ({
-        value: token.value,
-        hasShellGlobOrContext: token.hasShellContext,
-      })),
-    );
+    return isPureUniqOperands(purityOperands);
   }
   return true;
 }

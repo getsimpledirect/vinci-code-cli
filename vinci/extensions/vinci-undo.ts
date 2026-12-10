@@ -237,16 +237,15 @@ function bashTokensLookMutating(tokens: readonly ParsedShellToken[]): boolean {
   if (cmd === "sed") {
     return !isPureSedInvocation(words, { strictFlags: false });
   }
+  const operandTokens = tokens.map((token) => ({
+    value: token.word,
+    hasShellGlobOrContext: token.hasShellContext || token.hasUnquotedGlob,
+  }));
   if (cmd === "sort") {
-    return !isPureSortInvocation(words);
+    return !isPureSortInvocation(operandTokens);
   }
   if (cmd === "uniq") {
-    return !isPureUniqOperands(
-      tokens.map((token) => ({
-        value: token.word,
-        hasShellGlobOrContext: token.hasShellContext || token.hasUnquotedGlob,
-      })),
-    );
+    return !isPureUniqOperands(operandTokens);
   }
   if (cmd === "awk") {
     for (let index = 1; index < words.length; index++) {

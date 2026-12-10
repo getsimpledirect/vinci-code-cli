@@ -385,10 +385,25 @@ const SORT_VALUE_LONG_FLAGS: ReadonlyArray<readonly [string, number]> = [
   ["--sort", 3],
 ];
 
-export function isPureSortInvocation(words: readonly string[]): boolean {
-  for (let index = 1; index < words.length; index++) {
-    const word = words[index];
-    if (word === "--") break;
+export function isPureSortInvocation(
+  tokensOrWords: ReadonlyArray<string | { value: string; hasShellGlobOrContext?: boolean }>,
+): boolean {
+  for (let index = 1; index < tokensOrWords.length; index++) {
+    const entry = tokensOrWords[index]!;
+    if (typeof entry !== "string" && entry.hasShellGlobOrContext) {
+      return false;
+    }
+    const word = typeof entry === "string" ? entry : entry.value;
+    if (word === "--") {
+      // Operands after `--` must still remain free of shell globs/expansions that could inject flags or extra args.
+      for (let rest = index + 1; rest < tokensOrWords.length; rest++) {
+        const tail = tokensOrWords[rest]!;
+        if (typeof tail !== "string" && tail.hasShellGlobOrContext) {
+          return false;
+        }
+      }
+      break;
+    }
     if (
       matchesGnuLongOptionPrefix(word, "--output", 3) ||
       matchesGnuLongOptionPrefix(word, "--compress-program", 4)
@@ -400,7 +415,10 @@ export function isPureSortInvocation(words: readonly string[]): boolean {
         !word.includes("=") &&
         SORT_VALUE_LONG_FLAGS.some(([flag, minLen]) => matchesGnuLongOptionPrefix(word, flag, minLen))
       ) {
-        index++;
+        const val = tokensOrWords[++index];
+        if (val && typeof val !== "string" && val.hasShellGlobOrContext) {
+          return false;
+        }
       }
       continue;
     }
@@ -409,7 +427,12 @@ export function isPureSortInvocation(words: readonly string[]): boolean {
         const opt = word[charIdx];
         if (opt === "o") return false;
         if (opt === "T" || opt === "t" || opt === "k" || opt === "S") {
-          if (charIdx === word.length - 1) index++;
+          if (charIdx === word.length - 1) {
+            const val = tokensOrWords[++index];
+            if (val && typeof val !== "string" && val.hasShellGlobOrContext) {
+              return false;
+            }
+          }
           break;
         }
       }
@@ -841,7 +864,17 @@ export function sanitizedShellProbeEnv(environment: NodeJS.ProcessEnv = process.
         key,
       ) ||
       /^(?:VINCI_SECURITY_|VINCI_SANDBOX_|BASH_FUNC_|LD_|DYLD_)/.test(key) ||
-      ["BASH_ENV", "ENV", "SHELLOPTS", "BASHOPTS"].includes(key)
+      [
+        "BASH_ENV",
+        "ENV",
+        "SHELLOPTS",
+        "BASHOPTS",
+        "BASH_XTRACEFD",
+        "CDPATH",
+        "GLOBIGNORE",
+        "PROMPT_COMMAND",
+        "IFS",
+      ].includes(key)
     ) {
       delete env[key];
     }
@@ -873,7 +906,7 @@ function supportsAnsiCUnicodeEscapes(shellPath?: string): boolean {
   if (cached !== undefined) return cached;
   const isBash = /(?:^|\/)bash(?:\.exe)?$/i.test(shell);
   const args = isBash
-    ? ["--noprofile", "--norc", "-p", "-c", "printf '%s' $'\\u0041'"]
+    ? ["--noprofile", "--norc", "-c", "printf '%s' $'\\u0041'"]
     : ["-c", "printf '%s' $'\\u0041'"];
   let supported = false;
   try {
@@ -983,6 +1016,46 @@ function nextCodePointSlice(text: string, index: number): string {
   return cp !== undefined && cp > 0xffff ? text.slice(index, index + 2) : text.slice(index, index + 1);
 }
 
+function doubleQuotedDollarHasMultiWordOrSubshell(segment: string, dollarIndex: number): boolean {
+  const next = segment[dollarIndex + 1];
+  if (next === "(" || next === "@") return true;
+  if (next !== "{") return false;
+  let depth = 1;
+  let cursor = dollarIndex + 2;
+  let innerQuote: "'" | '"' | null = null;
+  while (cursor < segment.length && depth > 0) {
+    const ch = segment[cursor];
+    if (innerQuote) {
+      if (ch === "\\" && innerQuote === '"' && cursor + 1 < segment.length) {
+        cursor += 2;
+        continue;
+      }
+      if (ch === innerQuote) innerQuote = null;
+      cursor++;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      innerQuote = ch;
+    } else if (ch === "\\") {
+      cursor += 2;
+      continue;
+    } else if (ch === "{") {
+      depth++;
+    } else if (ch === "}") {
+      depth--;
+      if (depth === 0) break;
+    }
+    cursor++;
+  }
+  if (depth !== 0) return true;
+  const inner = segment.slice(dollarIndex + 2, cursor);
+  return (
+    /^@(?=$|[:#%/])/.test(inner) ||
+    /^(?:!)?[A-Za-z_][A-Za-z0-9_]*\[@\](?=$|[:#%/])/.test(inner) ||
+    /^![A-Za-z_][A-Za-z0-9_]*@$/.test(inner)
+  );
+}
+
 export function parseShellTokens(segment: string): ParsedShellToken[] | undefined {
   const tokens: ParsedShellToken[] = [];
   let token = "";
@@ -1018,7 +1091,8 @@ export function parseShellTokens(segment: string): ParsedShellToken[] | undefine
       } else {
         if (
           quote === '"' &&
-          (character === "`" || (character === "$" && segment[index + 1] === "("))
+          (character === "`" ||
+            (character === "$" && doubleQuotedDollarHasMultiWordOrSubshell(segment, index)))
         ) {
           hasShellContext = true;
         }
@@ -1796,6 +1870,22 @@ function hasNonEmptyShellReadOutput(output: string | undefined): boolean {
   return output.split(/\r?\n/).some((line) => line.trim().length > 0);
 }
 
+const ENV_TAINT_NAME_RE = /^(?:IFS|PATH|LD_[^=]*|DYLD_[^=]*|ENV|BASH_ENV)(?:=|$)/;
+const ENV_MUTATION_BUILTINS = new Set(["export", "declare", "typeset", "local", "readonly", "unset"]);
+
+function segmentMutatesCommandLookupEnv(tokens: readonly ParsedShellToken[]): boolean {
+  const effective = stripLeadingAssignments(tokens);
+  if (effective.length === 0) {
+    return tokens.some((t) => ENV_TAINT_NAME_RE.test(t.word));
+  }
+  const unwrapped = unwrapBuiltinTokens(tokens, ENV_MUTATION_BUILTINS, { allowBang: true });
+  const cmd = unwrapped[0]?.word;
+  if (cmd && ENV_MUTATION_BUILTINS.has(cmd)) {
+    return unwrapped.slice(1).some((t) => !t.word.startsWith("-") && ENV_TAINT_NAME_RE.test(t.word));
+  }
+  return false;
+}
+
 function addShellSegmentReadPaths(
   words: readonly string[],
   dirPrefix: string | null,
@@ -1810,7 +1900,7 @@ function addShellSegmentReadPaths(
     effectiveTokens &&
     tokens
       .slice(0, tokens.length - effectiveTokens.length)
-      .some((t) => /^(?:IFS|PATH|LD_[^=]*|DYLD_[^=]*|ENV|BASH_ENV)=/.test(t.word))
+      .some((t) => ENV_TAINT_NAME_RE.test(t.word))
   ) {
     return;
   }
@@ -2179,6 +2269,9 @@ function completeShellInspectionPaths(
         continue;
       }
       if (compoundDepth > 0 || COMPOUND_MID_KEYWORDS.has(firstWord) || firstWord === "!") {
+        if (rawTokens && segmentMutatesCommandLookupEnv(rawTokens)) {
+          return paths;
+        }
         if (hasDirBuiltin) {
           dirStack.splice(0, dirStack.length, null);
           compoundTouchedCd = true;
@@ -2220,6 +2313,9 @@ function completeShellInspectionPaths(
         if (!statement.background) return paths;
         continue;
       }
+      if (rawTokens && segmentMutatesCommandLookupEnv(rawTokens)) {
+        return paths;
+      }
       if (!isGuaranteedIfOuterExitsZero) continue;
       addShellSegmentReadPaths(
         rawWords,
@@ -2251,6 +2347,7 @@ function shellReadInspectionPaths(
     const words = tokens?.map((entry) => entry.word);
     if (!tokens || !words || words.length === 0) continue;
     if (isShellExitOrReturn(tokens)) break;
+    if (segmentMutatesCommandLookupEnv(tokens)) break;
     const dirWords = unwrapDirectoryBuiltin(tokens);
     if (DIR_BUILTINS.has(dirWords[0])) {
       applyDirStackBuiltin(dirStack, dirWords, segment, cwd);

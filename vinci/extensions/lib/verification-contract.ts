@@ -837,11 +837,18 @@ export function chainHasSourcedSegment(command: string): boolean {
 	segments.push(cur);
 	for (const words of segments) {
 		let idx = 0;
-		while (idx < words.length && (/^[A-Za-z_][A-Za-z0-9_]*=/.test(words[idx]!) || words[idx] === "!")) {
-			idx++;
-		}
 		while (idx < words.length) {
-			const w = words[idx];
+			const w = words[idx]!;
+			if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(w) || w === "!") {
+				idx++;
+				continue;
+			}
+			if (w === "time") {
+				idx++;
+				while (idx < words.length && words[idx] === "-p") idx++;
+				if (words[idx] === "--") idx++;
+				continue;
+			}
 			if (w === "builtin") {
 				idx += words[idx + 1] === "--" ? 2 : 1;
 				continue;
