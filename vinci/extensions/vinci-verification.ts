@@ -1810,14 +1810,44 @@ function isPureFilterStage(stage: string): boolean {
   if (exe === "sed") {
     return isPureSedFilterWords(words);
   } else if (exe === "sort") {
-    for (const word of words.slice(1)) {
+    const sortValueLongFlags: Array<[string, number]> = [
+      ["--temporary-directory", 3],
+      ["--field-separator", 4],
+      ["--files0-from", 5],
+      ["--key", 3],
+      ["--buffer-size", 3],
+      ["--batch-size", 3],
+      ["--parallel", 3],
+      ["--random-source", 9],
+      ["--sort", 3],
+    ];
+    for (let index = 1; index < words.length; index++) {
+      const word = words[index];
       if (word === "--") break;
       if (
-        /^-[A-Za-z]*o/.test(word) ||
         matchesGnuLongOptionPrefix(word, "--output", 3) ||
         matchesGnuLongOptionPrefix(word, "--compress-program", 4)
       ) {
         return false;
+      }
+      if (word.startsWith("--")) {
+        if (
+          !word.includes("=") &&
+          sortValueLongFlags.some(([flag, minLen]) => matchesGnuLongOptionPrefix(word, flag, minLen))
+        ) {
+          index++;
+        }
+        continue;
+      }
+      if (word.startsWith("-") && word.length > 1) {
+        for (let charIdx = 1; charIdx < word.length; charIdx++) {
+          const opt = word[charIdx];
+          if (opt === "o") return false;
+          if (opt === "T" || opt === "t" || opt === "k" || opt === "S") {
+            if (charIdx === word.length - 1) index++;
+            break;
+          }
+        }
       }
     }
   } else if (exe === "awk") {

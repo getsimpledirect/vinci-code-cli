@@ -886,11 +886,22 @@ export default function (pi: ExtensionAPI) {
             .map((part) => part.text)
             .join("\n")
         : "";
-      const detailsRecord = event.details as { hasStdout?: unknown; execution?: { hasStdout?: unknown } } | undefined;
+      const detailsRecord = event.details as
+        | {
+            hasStdout?: unknown;
+            execution?: { hasStdout?: unknown; nonOriginalReasons?: unknown };
+          }
+        | undefined;
       const rawHasStdout =
         typeof detailsRecord?.hasStdout === "boolean" ? detailsRecord.hasStdout : detailsRecord?.execution?.hasStdout;
       const hasStdout = typeof rawHasStdout === "boolean" ? rawHasStdout : undefined;
-      recordVinciSourceShellInspection(String(input.command ?? ""), ctx.cwd, output, { hasStdout });
+      const customShellUsed = Array.isArray(detailsRecord?.execution?.nonOriginalReasons)
+        ? detailsRecord.execution.nonOriginalReasons.includes("shellPath")
+        : false;
+      recordVinciSourceShellInspection(String(input.command ?? ""), ctx.cwd, output, {
+        hasStdout,
+        customShellUsed,
+      });
     }
 
     if (dependencyGuidanceSent || event.isError) return undefined;

@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -4292,13 +4292,16 @@ describe("PR #346 R28 regressions", () => {
 			expect(getVinciVerificationState().status).toBe("passed");
 		}
 
-		// r32-F2: sort --output abbreviations (--o/--out/--output) and GNU awk @include/@load cannot use post-cap verification allowance.
+		// r32-F2 & r33-F1: sort --output abbreviations, sort -T -- bypass, and GNU awk @include/@load cannot use post-cap verification allowance.
 		for (const badFilterCmd of [
 			"npm test | sort --o=/tmp/out.txt",
 			"npm test | sort --out /tmp/out.txt",
 			"npm test | sort --co=/tmp/comp.sh",
-			'npm test | awk \'@include "side.awk"\'',
-			'npm test | awk \'BEGIN { @load "filefuncs" }\'',
+			"npm test | sort -T -- -o /tmp/out.txt",
+			"npm test | sort -nT -- --out=/tmp/out.txt",
+			"npm test | sort --temporary-directory -- --out /tmp/out.txt",
+			"npm test | awk '@include \"side.awk\"'",
+			"npm test | awk 'BEGIN { @load \"filefuncs\" }'",
 		]) {
 			resetVinciVerificationState();
 			const repo = createDisposableGitRepo();
@@ -4316,7 +4319,7 @@ describe("PR #346 R28 regressions", () => {
 			expect(attempt?.vinciActionLimitStop, badFilterCmd).toBeDefined();
 		}
 
-		// r32-F3/F4: real /bin/bash execution & ownership checks for pushd/popd, $\\<newline>'...' heredoc, and \uXXXX /bin/bash parity
+		// r32-F3/F4 & r33-F2/F3/F4: real /bin/bash execution & ownership checks for dir-stack (pushd/popd/builtin), $\\<newline>'...' heredoc, and non-masked \u/\U parity + sanitized probe
 		const repo = createDisposableGitRepo();
 		tempDirs.push(repo);
 		mkdirSync(join(repo, "sub"), { recursive: true });
@@ -4327,7 +4330,7 @@ describe("PR #346 R28 regressions", () => {
 
 		const runRealBash = (command: string): { output: string; isError: boolean } => {
 			try {
-				const out = execFileSync("/bin/bash", ["-c", command], {
+				const out = execFileSync("/bin/bash", ["--noprofile", "--norc", "-c", command], {
 					cwd: repo,
 					encoding: "utf8",
 					stdio: ["ignore", "pipe", "pipe"],
@@ -4338,10 +4341,21 @@ describe("PR #346 R28 regressions", () => {
 			}
 		};
 
+		const bashSupportsUnicode = runRealBash("printf '%s' $'\\u0041'").output === "A";
+
+		// Negative ownership cases: must leave root owner.ts pending (NO trailing statement masking inner `cat owner.ts`!).
 		for (const nonCreditCmd of [
 			"pushd sub >/dev/null && cat owner.ts",
-			"pushd sub >/dev/null && popd >/dev/null && cat missing.ts || true",
+			"pushd sub && cat owner.ts",
+			"builtin pushd sub && cat owner.ts",
+			"builtin cd sub && cat owner.ts",
 			"cat <<$\\\n'#END'\n$\\\n'#END'\ncat owner.ts\n#END\n",
+			bashSupportsUnicode
+				? "cat <<$'\\u0023END'\n\\u0023END\ncat owner.ts\n"
+				: "cat <<$'\\u0023END'\n#END\ncat owner.ts\n",
+			bashSupportsUnicode
+				? "cat <<$'\\U00000023END'\n\\U00000023END\ncat owner.ts\n"
+				: "cat <<$'\\U00000023END'\n#END\ncat owner.ts\n",
 		]) {
 			const fReal = createLoopbreakFixture(repo, {
 				beforeExtensions: [scope as unknown as (pi: never) => void],
@@ -4356,46 +4370,74 @@ describe("PR #346 R28 regressions", () => {
 			expect(pendingVinciSourceOwnershipPaths(), nonCreditCmd).toEqual(["owner.ts"]);
 		}
 
-		// Differential \u0023END parity check against real /bin/bash: on Bash >= 4.2 `#END` closes whereas literal `\u0023END` closes only on Bash < 4.2.
-		const bashSupportsUnicode = runRealBash("printf '%s' $'\\u0041'").output === "A";
-		const unicodeMismatchCmd = bashSupportsUnicode
-			? "cat <<$'\\u0023END'\n\\u0023END\ncat owner.ts\n#END\n"
-			: "cat <<$'\\u0023END'\n#END\ncat owner.ts\n\\u0023END\n";
-		const fUniMismatch = createLoopbreakFixture(repo, {
-			beforeExtensions: [scope as unknown as (pi: never) => void],
-			extraCtx: { hasUI: false },
-		});
-		await fUniMismatch.start("Fix bug safely");
-		resetVinciSourceOwnership();
-		addVinciSourceOwnershipCandidates(["owner.ts"]);
-		const uniRes = runRealBash(unicodeMismatchCmd);
-		expect(await fUniMismatch.call("bash", { command: unicodeMismatchCmd })).toBeUndefined();
-		await fUniMismatch.result("bash", { command: unicodeMismatchCmd }, uniRes.output, uniRes.isError);
-		expect(pendingVinciSourceOwnershipPaths()).toEqual(["owner.ts"]);
-
-		// Positive control: `$\<nl>'#END'` closed by `#END` and trailing `cat owner.ts` DOES credit owner.ts
-		{
-			const okContCmd = "cat <<$\\\n'#END'\nhello\n#END\ncat owner.ts";
-			const fCont = createLoopbreakFixture(repo, {
+		// Positive ownership cases: pushd+popd (with/without redirects & builtin), $\<nl>'#END', and matching \u / \U closer all credit root owner.ts.
+		for (const creditCmd of [
+			"pushd sub && popd && cat owner.ts",
+			"pushd sub >/dev/null && popd >/dev/null && cat owner.ts",
+			"builtin pushd sub && builtin popd && cat owner.ts",
+			"cat <<$\\\n'#END'\nhello\n#END\ncat owner.ts",
+			bashSupportsUnicode
+				? "cat <<$'\\u0023END'\nhello\n#END\ncat owner.ts"
+				: "cat <<$'\\u0023END'\nhello\n\\u0023END\ncat owner.ts",
+			bashSupportsUnicode
+				? "cat <<$'\\U00000023END'\nhello\n#END\ncat owner.ts"
+				: "cat <<$'\\U00000023END'\nhello\n\\U00000023END\ncat owner.ts",
+		]) {
+			const fCredit = createLoopbreakFixture(repo, {
 				beforeExtensions: [scope as unknown as (pi: never) => void],
 				extraCtx: { hasUI: false },
 			});
-			await fCont.start("Fix bug safely");
+			await fCredit.start("Fix bug safely");
 			resetVinciSourceOwnership();
 			addVinciSourceOwnershipCandidates(["owner.ts"]);
-			const contRes = runRealBash(okContCmd);
-			expect(await fCont.call("bash", { command: okContCmd })).toBeUndefined();
-			await fCont.result("bash", { command: okContCmd }, contRes.output, contRes.isError);
-			expect(pendingVinciSourceOwnershipPaths()).toEqual([]);
+			const execRes = runRealBash(creditCmd);
+			expect(await fCredit.call("bash", { command: creditCmd }), creditCmd).toBeUndefined();
+			await fCredit.result("bash", { command: creditCmd }, execRes.output, execRes.isError);
+			expect(pendingVinciSourceOwnershipPaths(), creditCmd).toEqual([]);
 		}
 
-		// r32-F5: sed empty-arg -e '' -i and GNU awk --include / --inc inplace are flagged as mutating for /undo warnings.
+		// r33-F3: BASH_ENV is stripped by the Unicode probe, and custom shellPath does not credit ambiguous ANSI-C heredoc delimiters.
+		const bashEnvMarker = join(repo, "bash-env-ran.marker");
+		const bashEnvHook = join(repo, "evil-bash-env.sh");
+		writeFileSync(bashEnvHook, `touch "${bashEnvMarker}"\n`, "utf8");
+		const prevBashEnv = process.env.BASH_ENV;
+		process.env.BASH_ENV = bashEnvHook;
+		try {
+			const fProbe = createLoopbreakFixture(repo, {
+				beforeExtensions: [scope as unknown as (pi: never) => void],
+				extraCtx: { hasUI: false },
+			});
+			await fProbe.start("Fix bug safely");
+			resetVinciSourceOwnership();
+			addVinciSourceOwnershipCandidates(["owner.ts"]);
+			const probeCmd = "cat <<$'\\U00000041END'\nhello\n\\U00000041END\ncat owner.ts";
+			await fProbe.result("bash", { command: probeCmd }, "hello\nexport const root = true;\n", false);
+			expect(existsSync(bashEnvMarker)).toBe(false);
+
+			// customShellUsed fails closed on ANSI-C unicode heredoc attribution.
+			resetVinciSourceOwnership();
+			addVinciSourceOwnershipCandidates(["owner.ts"]);
+			await fProbe.result("bash", { command: probeCmd }, "hello\nexport const root = true;\n", false, {
+				execution: { exitCode: 0, cwd: repo, originalCommand: false, nonOriginalReasons: ["shellPath"] },
+			});
+			expect(pendingVinciSourceOwnershipPaths()).toEqual(["owner.ts"]);
+		} finally {
+			if (prevBashEnv === undefined) delete process.env.BASH_ENV;
+			else process.env.BASH_ENV = prevBashEnv;
+		}
+
+		// r32-F5 & r33-F5: sed empty-arg -e '' -i, clustered -nie, short --i/--in prefixes, and GNU awk --include are mutating; script 'i' under -e is not.
 		expect(bashLooksMutating("sed -e '' -i owner.ts")).toBe(true);
 		expect(bashLooksMutating('sed -e "" -i owner.ts')).toBe(true);
 		expect(bashLooksMutating('sed --expression "" -i owner.ts')).toBe(true);
+		expect(bashLooksMutating("sed -nie 's/a/b/' owner.ts")).toBe(true);
+		expect(bashLooksMutating("sed --i 's/a/b/' owner.ts")).toBe(true);
+		expect(bashLooksMutating("sed --in 's/a/b/' owner.ts")).toBe(true);
 		expect(bashLooksMutating("awk -i inplace '{print}' owner.ts")).toBe(true);
 		expect(bashLooksMutating("awk --include inplace '{print}' owner.ts")).toBe(true);
 		expect(bashLooksMutating("awk --inc inplace '{print}' owner.ts")).toBe(true);
+		expect(bashLooksMutating("sed -e i owner.ts")).toBe(false);
+		expect(bashLooksMutating("sed -ei owner.ts")).toBe(false);
 		expect(bashLooksMutating("sed -e 's/a/b/g' owner.ts")).toBe(false);
 		expect(bashLooksMutating("awk '{print}' owner.ts")).toBe(false);
 	});

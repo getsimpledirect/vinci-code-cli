@@ -237,36 +237,52 @@ function bashWordsLookMutating(words: string[], segment: string): boolean {
     for (let index = 1; index < words.length; index++) {
       const word = words[index];
       if (word === "--") break;
-      if (
-        cmd === "sed" &&
-        (/^-[^-]*[ef]$/.test(word) ||
-          (!word.includes("=") &&
+      if (cmd === "sed") {
+        if (matchesUndoLongFlagPrefix(word, "--in-place", 3)) return true;
+        if (word.startsWith("--")) {
+          if (
+            !word.includes("=") &&
             (matchesUndoLongFlagPrefix(word, "--expression", 3) ||
-              matchesUndoLongFlagPrefix(word, "--file", 3))))
-      ) {
-        index++;
+              matchesUndoLongFlagPrefix(word, "--file", 3))
+          ) {
+            index++;
+          }
+          continue;
+        }
+        if (word.startsWith("-") && word.length > 1) {
+          for (let charIdx = 1; charIdx < word.length; charIdx++) {
+            const opt = word[charIdx];
+            if (opt === "i") return true;
+            if (opt === "e" || opt === "f") {
+              if (charIdx === word.length - 1) index++;
+              break;
+            }
+          }
+        }
         continue;
       }
-      if (
-        cmd === "awk" &&
-        (/^-[^-]*[fvFe]$/.test(word) ||
-          (!word.includes("=") &&
-            (matchesUndoLongFlagPrefix(word, "--file", 3) ||
-              matchesUndoLongFlagPrefix(word, "--assign", 3) ||
-              matchesUndoLongFlagPrefix(word, "--field-separator", 3) ||
-              matchesUndoLongFlagPrefix(word, "--source", 3))))
-      ) {
-        index++;
+      if (matchesUndoLongFlagPrefix(word, "--include", 5)) return true;
+      if (word.startsWith("--")) {
+        if (
+          !word.includes("=") &&
+          (matchesUndoLongFlagPrefix(word, "--file", 3) ||
+            matchesUndoLongFlagPrefix(word, "--assign", 3) ||
+            matchesUndoLongFlagPrefix(word, "--field-separator", 3) ||
+            matchesUndoLongFlagPrefix(word, "--source", 3))
+        ) {
+          index++;
+        }
         continue;
       }
-      if (
-        word === "-i" ||
-        word.startsWith("-i") ||
-        matchesUndoLongFlagPrefix(word, "--in-place", 5) ||
-        (cmd === "awk" && matchesUndoLongFlagPrefix(word, "--include", 5)) ||
-        (cmd === "sed" && /^-[^-]*i/.test(word))
-      ) {
-        return true;
+      if (word.startsWith("-") && word.length > 1) {
+        for (let charIdx = 1; charIdx < word.length; charIdx++) {
+          const opt = word[charIdx];
+          if (opt === "i") return true;
+          if (opt === "f" || opt === "v" || opt === "F" || opt === "e") {
+            if (charIdx === word.length - 1) index++;
+            break;
+          }
+        }
       }
     }
     return false;
