@@ -1677,7 +1677,16 @@ export default function (pi: ExtensionAPI) {
     };
     if (compoundStop && compoundBlocksThisTurn < MAX_UNCOUNTED_COMPOUND_BLOCKS) return stopCompound();
 
-    const upgradeAllowance = !compoundStop && reservation.upgradeAllowance;
+    let isCompoundCheck = Boolean(compoundStop);
+    if (!isCompoundCheck && tool === "bash" && verificationState.variant !== "terminal-unverifiable") {
+      try {
+        if (vinciCompoundCheckTestSeam.fault === "evaluate") throw new Error("injected compound-check evaluate fault");
+        isCompoundCheck = compoundCheckShape(command) !== undefined;
+      } catch {
+        // Fail open on injected/unexpected compound-check evaluation faults, matching the preblock hook above.
+      }
+    }
+    const upgradeAllowance = !isCompoundCheck && reservation.upgradeAllowance;
     if (upgradeAllowance) incompleteUpgradeAttempts++;
 
     if (verificationState.variant === "terminal-unverifiable" && verificationCall) {

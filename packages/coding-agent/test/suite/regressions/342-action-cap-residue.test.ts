@@ -3751,7 +3751,11 @@ describe("Issue #342: action-cap residue regressions", () => {
 		tempDirs.push(repo);
 		try {
 			mkdirSync(join(repo, "src"), { recursive: true });
-			writeFileSync(join(repo, "src/owner.ts"), "export const owner = 1;\nexport const two = 2;\nexport const three = 3;\n", "utf-8");
+			writeFileSync(
+				join(repo, "src/owner.ts"),
+				"export const owner = 1;\nexport const two = 2;\nexport const three = 3;\n",
+				"utf-8",
+			);
 			writeFileSync(join(repo, "src/owner.ts\u00A0"), "export const shadow = true;\n", "utf-8");
 			const realBash = createBashTool(repo);
 			const realRead = createReadTool(repo);
@@ -3763,7 +3767,10 @@ describe("Issue #342: action-cap residue regressions", () => {
 			addVinciSourceOwnershipCandidates(["src/owner.ts"], repo);
 			const nbspCatCmd = "cat src/owner.ts\u00A0";
 			const nbspRes = await realBash.execute("b1", { command: nbspCatCmd });
-			const nbspOut = nbspRes.content.filter((c) => c.type === "text").map((c) => c.text).join("\n");
+			const nbspOut = nbspRes.content
+				.filter((c) => c.type === "text")
+				.map((c) => c.text)
+				.join("\n");
 			await f.result("bash", { command: nbspCatCmd }, nbspOut, false, nbspRes.details);
 			expect(pendingVinciSourceOwnershipPaths()).toEqual(["src/owner.ts"]);
 
@@ -3782,21 +3789,30 @@ describe("Issue #342: action-cap residue regressions", () => {
 			addVinciSourceOwnershipCandidates(["src/owner.ts"], repo);
 			const earlyExitCmd = "echo banner && exit 0 && cat src/owner.ts";
 			const exitRes = await realBash.execute("b2", { command: earlyExitCmd });
-			const exitOut = exitRes.content.filter((c) => c.type === "text").map((c) => c.text).join("\n");
+			const exitOut = exitRes.content
+				.filter((c) => c.type === "text")
+				.map((c) => c.text)
+				.join("\n");
 			await f.result("bash", { command: earlyExitCmd }, exitOut, false, exitRes.details);
 			expect(pendingVinciSourceOwnershipPaths()).toEqual(["src/owner.ts"]);
 
 			// r23-F3: structured read with limit: 0 must NOT clear ownership checkpoint
 			const zeroRead = { path: "src/owner.ts", limit: 0 };
 			const zeroRes = await realRead.execute("r1", zeroRead);
-			const zeroOut = zeroRes.content.filter((c) => c.type === "text").map((c) => c.text).join("\n");
+			const zeroOut = zeroRes.content
+				.filter((c) => c.type === "text")
+				.map((c) => c.text)
+				.join("\n");
 			await f.result("read", zeroRead, zeroOut, false, zeroRes.details);
 			expect(pendingVinciSourceOwnershipPaths()).toEqual(["src/owner.ts"]);
 
 			// Positive control: full read clears ownership checkpoint
 			const fullRead = { path: "src/owner.ts" };
 			const fullRes = await realRead.execute("r2", fullRead);
-			const fullOut = fullRes.content.filter((c) => c.type === "text").map((c) => c.text).join("\n");
+			const fullOut = fullRes.content
+				.filter((c) => c.type === "text")
+				.map((c) => c.text)
+				.join("\n");
 			await f.result("read", fullRead, fullOut, false, fullRes.details);
 			expect(pendingVinciSourceOwnershipPaths()).toEqual([]);
 		} finally {
@@ -3809,7 +3825,11 @@ describe("Issue #342: action-cap residue regressions", () => {
 		tempDirs.push(repo);
 		try {
 			mkdirSync(join(repo, "src"), { recursive: true });
-			writeFileSync(join(repo, "src/owner.ts"), "export const owner = 1;\nexport const two = 2;\nexport const three = 3;\n", "utf-8");
+			writeFileSync(
+				join(repo, "src/owner.ts"),
+				"export const owner = 1;\nexport const two = 2;\nexport const three = 3;\n",
+				"utf-8",
+			);
 			writeFileSync(join(repo, "src/owner.ts\r"), "export const crShadow = true;\n", "utf-8");
 			const realBash = createBashTool(repo);
 			const realRead = createReadTool(repo);
@@ -3821,7 +3841,10 @@ describe("Issue #342: action-cap residue regressions", () => {
 			addVinciSourceOwnershipCandidates(["src/owner.ts"], repo);
 			const crCatCmd = "cat src/owner.ts\r";
 			const crRes = await realBash.execute("b-cr", { command: crCatCmd });
-			const crOut = crRes.content.filter((c) => c.type === "text").map((c) => c.text).join("\n");
+			const crOut = crRes.content
+				.filter((c) => c.type === "text")
+				.map((c) => c.text)
+				.join("\n");
 			await f.result("bash", { command: crCatCmd }, crOut, false, crRes.details);
 			expect(pendingVinciSourceOwnershipPaths()).toEqual(["src/owner.ts"]);
 
@@ -3839,21 +3862,30 @@ describe("Issue #342: action-cap residue regressions", () => {
 			addVinciSourceOwnershipCandidates(["src/owner.ts"], repo);
 			const semiExitCmd = "echo banner; exit 0; cat src/owner.ts";
 			const semiRes = await realBash.execute("b-semi", { command: semiExitCmd });
-			const semiOut = semiRes.content.filter((c) => c.type === "text").map((c) => c.text).join("\n");
+			const semiOut = semiRes.content
+				.filter((c) => c.type === "text")
+				.map((c) => c.text)
+				.join("\n");
 			await f.result("bash", { command: semiExitCmd }, semiOut, false, semiRes.details);
 			expect(pendingVinciSourceOwnershipPaths()).toEqual(["src/owner.ts"]);
 
 			// r24-F3: fractional 0 < limit < 1 read (Math.floor(limit) < 1) must NOT clear ownership checkpoint
 			const fracRead = { path: "src/owner.ts", limit: 0.5 };
 			const fracRes = await realRead.execute("r-frac", fracRead);
-			const fracOut = fracRes.content.filter((c) => c.type === "text").map((c) => c.text).join("\n");
+			const fracOut = fracRes.content
+				.filter((c) => c.type === "text")
+				.map((c) => c.text)
+				.join("\n");
 			await f.result("read", fracRead, fracOut, false, fracRes.details);
 			expect(pendingVinciSourceOwnershipPaths()).toEqual(["src/owner.ts"]);
 
 			// Positive control: limit >= 1 clears checkpoint
 			const fullRead = { path: "src/owner.ts", limit: 1 };
 			const fullRes = await realRead.execute("r-one", fullRead);
-			const fullOut = fullRes.content.filter((c) => c.type === "text").map((c) => c.text).join("\n");
+			const fullOut = fullRes.content
+				.filter((c) => c.type === "text")
+				.map((c) => c.text)
+				.join("\n");
 			await f.result("read", fullRead, fullOut, false, fullRes.details);
 			expect(pendingVinciSourceOwnershipPaths()).toEqual([]);
 		} finally {
@@ -3886,5 +3918,86 @@ describe("Issue #342: action-cap residue regressions", () => {
 		expect(compoundWhileCapped?.block).toBe(true);
 		expect(compoundWhileCapped?.vinciActionLimitStop).toBeDefined();
 		expect(compoundWhileCapped?.reason).not.toMatch(/Run the check as one direct command/i);
+	});
+});
+
+describe("PR #346 R27 regressions", () => {
+	const tempDirs: string[] = [];
+
+	afterEach(() => {
+		vi.restoreAllMocks();
+		vi.unstubAllEnvs();
+		clearVinciAutomationStop();
+		clearVinciHardStop("session-342");
+		resetVinciSourceOwnership();
+		resetVinciVerificationState();
+		setVinciTaskOutcome(undefined);
+		while (tempDirs.length > 0) {
+			const dir = tempDirs.pop();
+			if (dir) rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("(r27-F1) compound check cannot bypass latched action cap via unused static upgrade", async () => {
+		vi.stubEnv("VINCI_CODE", "1");
+		vi.stubEnv("VINCI_NO_TURNSTOP", "1");
+		const repo = createDisposableGitRepo();
+		tempDirs.push(repo);
+		const f = createLoopbreakFixture(repo);
+		await f.start("Fix bug safely");
+		recordVinciVerification("tsc", true, "passed", false, "static", "tsc", false, repo);
+
+		for (let i = 1; i <= TURN_CALL_CEILING + 1; i++) {
+			await f.call("edit", { path: `r27-cap-${i}.ts`, edits: [{ oldText: "a", newText: "b" }] });
+		}
+
+		const compoundAttempt = (await f.call("bash", { command: "npm test; echo done" })) as
+			| { block?: boolean; reason?: string; vinciActionLimitStop?: unknown }
+			| undefined;
+		expect(compoundAttempt?.block).toBe(true);
+		expect(compoundAttempt?.vinciActionLimitStop).toBeDefined();
+		expect(compoundAttempt?.reason).toMatch(/limit of 25 actions/i);
+
+		// Control: a genuine pipe-filtered higher-class verifier retains its upgrade allowance.
+		expect(await f.call("bash", { command: "npm test | tail -20" })).toBeUndefined();
+	});
+
+	it("(r27-F2/F3) conditional exit and CRLF heredoc closer do not credit trailing reads", async () => {
+		vi.stubEnv("VINCI_CODE", "1");
+		const repo = createDisposableGitRepo();
+		tempDirs.push(repo);
+		mkdirSync(join(repo, "src"), { recursive: true });
+		writeFileSync(join(repo, "src", "owner.ts"), "export const owner = true;\n", "utf8");
+		execFileSync("git", ["add", "src/owner.ts"], { cwd: repo, stdio: "ignore" });
+		execFileSync("git", ["commit", "-m", "add src/owner.ts"], { cwd: repo, stdio: "ignore" });
+
+		const f = createLoopbreakFixture(repo, {
+			beforeExtensions: [scope as unknown as (pi: never) => void],
+			extraCtx: { hasUI: false },
+		});
+		await f.start("Fix bug safely");
+		addVinciSourceOwnershipCandidates(["src/owner.ts"]);
+
+		// r27-F2: conditional `true && exit 0` / `false || exit 0` may exit before `cat src/owner.ts`.
+		for (const command of [
+			"echo banner; true && exit 0; cat src/owner.ts",
+			"echo banner; false || exit 0; cat src/owner.ts",
+		]) {
+			expect(await f.call("bash", { command })).toBeUndefined();
+			await f.result("bash", { command }, "banner\n", false);
+			expect(pendingVinciSourceOwnershipPaths()).toEqual(["src/owner.ts"]);
+		}
+
+		// r27-F3: `#END\r\n` leaves `<<'#END'` open in Bash, so trailing `cat` is still heredoc text.
+		const crlfHeredoc = { command: "cat <<'#END'\n#END\r\ncat src/owner.ts\n#END\n" };
+		expect(await f.call("bash", crlfHeredoc)).toBeUndefined();
+		await f.result("bash", crlfHeredoc, "#END\r\ncat src/owner.ts\n", false);
+		expect(pendingVinciSourceOwnershipPaths()).toEqual(["src/owner.ts"]);
+
+		// Control: LF-terminated `#END` closes the heredoc cleanly and credits the following `cat`.
+		const lfHeredoc = { command: "cat <<'#END'\n#END\ncat src/owner.ts" };
+		expect(await f.call("bash", lfHeredoc)).toBeUndefined();
+		await f.result("bash", lfHeredoc, "export const owner = true;\n", false);
+		expect(pendingVinciSourceOwnershipPaths()).toEqual([]);
 	});
 });

@@ -314,7 +314,9 @@ function isTurnstopSignal(stop: VinciActionLimitStop | undefined, signal: AbortS
 }
 
 function hasAnyTurnstopSignal(stop: VinciActionLimitStop | undefined): boolean {
-	return Boolean(stop && ((stop.turnstopSignals && stop.turnstopSignals.size > 0) || stop.turnstopSignal !== undefined));
+	return Boolean(
+		stop && ((stop.turnstopSignals && stop.turnstopSignals.size > 0) || stop.turnstopSignal !== undefined),
+	);
 }
 
 interface VinciFreshFollowUp {

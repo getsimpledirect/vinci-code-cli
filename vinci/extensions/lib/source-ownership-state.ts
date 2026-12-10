@@ -887,7 +887,7 @@ function splitFallbackShellStatements(command: string): FallbackShellStatement[]
       while (true) {
         const lineEnd = command.indexOf("\n", cursor);
         const rawLine = lineEnd === -1 ? command.slice(cursor) : command.slice(cursor, lineEnd);
-        const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+        const line = rawLine;
         const hasNewline = lineEnd !== -1;
         cursor = hasNewline ? lineEnd + 1 : command.length;
         if (hasNewline && !spec.quoted && countPrecedingBackslashes(line, line.length) % 2 === 1) {
@@ -1137,7 +1137,7 @@ function completeShellInspectionPaths(
         continue;
       }
       if (words[0] === "exit" || words[0] === "return") {
-        if (!statement.background && !isConditionalStatement) return paths;
+        if (!statement.background) return paths;
         continue;
       }
       if (!isGuaranteedIfOuterExitsZero) continue;

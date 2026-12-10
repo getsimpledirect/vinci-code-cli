@@ -548,10 +548,11 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntime, options: Pr
 			});
 			headlessHintApplied =
 				lastMessage?.role === "assistant" &&
-				(lastMessage.stopReason === "stop" || (deferredCapAbort && lastMessage.stopReason === "aborted")) &&
 				typeof headlessExitHint === "number" &&
 				headlessExitHint > 0 &&
-				decision.exitCode === headlessExitHint;
+				decision.exitCode === headlessExitHint &&
+				(lastMessage.stopReason === "stop" ||
+					(deferredCapAbort && lastMessage.stopReason === "aborted" && headlessExitHint === 3));
 			finalAssistantTimestamp = lastMessage?.role === "assistant" ? lastMessage.timestamp : undefined;
 			if (decision.message) console.error(decision.message);
 			exitCode = decision.exitCode;
@@ -591,7 +592,8 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntime, options: Pr
 		const sameAssistant =
 			lastEntry?.type === "message" &&
 			lastEntry.message.role === "assistant" &&
-			(lastEntry.message.stopReason === "stop" || (deferredCapAbort && lastEntry.message.stopReason === "aborted")) &&
+			(lastEntry.message.stopReason === "stop" ||
+				(deferredCapAbort && lastEntry.message.stopReason === "aborted")) &&
 			lastEntry.message.timestamp === finalAssistantTimestamp;
 		const stopEntry = reversedEntries.find(
 			(entry) =>

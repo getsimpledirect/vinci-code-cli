@@ -381,6 +381,50 @@ describe("runPrintMode", () => {
 		expect(session.extensionRunner.emit).toHaveBeenCalledTimes(1);
 		expect(session.extensionRunner.emit).toHaveBeenCalledWith({ type: "session_shutdown", reason: "quit" });
 	});
+
+	for (const mode of ["text", "json"] as const) {
+		it(`${mode}: deferred cap abort with non-3 exit hint records cause other, not headless_hint`, async () => {
+			vi.stubEnv("VINCI_CODE", "1");
+			const abortedMsg = createAssistantMessage({ stopReason: "aborted", errorMessage: "Turn stopped at cap" });
+			const runtimeHost = createRuntimeHost(abortedMsg);
+			const customEntries: Array<{ customType: string; data: unknown }> = [];
+			const branch = [
+				{ id: "start-r27", type: "custom", customType: "vinci-print-start", data: { schemaVersion: 1 } },
+				{
+					id: "stop-r27",
+					type: "message",
+					message: { role: "toolResult", isError: true, details: { vinciBlocked: true } },
+				},
+				{ id: "msg-r27", type: "message", message: abortedMsg },
+			];
+			Object.assign(runtimeHost.session.extensionRunner, {
+				getHeadlessExitHint: () => 1,
+				isDeferredCapAbort: () => true,
+			});
+			Object.assign(runtimeHost.session.sessionManager, {
+				appendCustomEntry: (customType: string, data: unknown) => {
+					customEntries.push({ customType, data });
+					return customType === "vinci-print-start" ? "start-r27" : "exit-r27";
+				},
+				getBranch: () => branch,
+			});
+			vi.spyOn(console, "error").mockImplementation(() => {});
+
+			const exitCode = await runPrintMode(runtimeHost as unknown as Parameters<typeof runPrintMode>[0], { mode });
+			expect(exitCode).toBe(1);
+			expect(customEntries.find((entry) => entry.customType === "vinci-print-exit")).toEqual({
+				customType: "vinci-print-exit",
+				data: {
+					schemaVersion: 1,
+					printRunId: "start-r27",
+					exitCode: 1,
+					cause: "other",
+					assistantEntryId: "msg-r27",
+					harnessStopEntryId: "stop-r27",
+				},
+			});
+		});
+	}
 });
 
 // [vinci #180] The startup watchdog used to print one opaque sentence for every wedge, which is why
