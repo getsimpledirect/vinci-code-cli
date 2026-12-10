@@ -194,8 +194,28 @@ describe("runPrintMode", () => {
 			});
 		}
 
-		it(`${mode}: deferred cap abort preserves verification-blocked hint 3`, async () => {
-			const runtime = createRuntimeHost(createAssistantMessage({ stopReason: "aborted" }));
+		it(`${mode}: deferred cap abort preserves verification-blocked hint 3 and records headless_hint exit entry`, async () => {
+			vi.stubEnv("VINCI_CODE", "1");
+			const abortedMsg = createAssistantMessage({ stopReason: "aborted" });
+			const runtime = createRuntimeHost(abortedMsg);
+			const customEntries: Array<{ customType: string; data: unknown }> = [];
+			(
+				runtime.session.sessionManager as FakeSession["sessionManager"] & {
+					appendCustomEntry?: (customType: string, data: unknown) => string;
+					getBranch?: () => Array<Record<string, unknown>>;
+				}
+			).appendCustomEntry = (customType, data) => {
+				customEntries.push({ customType, data });
+				return customType === "vinci-print-start" ? "print-run-1" : "print-exit-1";
+			};
+			(
+				runtime.session.sessionManager as FakeSession["sessionManager"] & {
+					getBranch?: () => Array<Record<string, unknown>>;
+				}
+			).getBranch = () => [
+				{ type: "custom", id: "print-run-1", customType: "vinci-print-run", data: {} },
+				{ type: "message", id: "msg-asst-1", message: abortedMsg },
+			];
 			runtime.session.extensionRunner.getHeadlessExitHint = () => 3;
 			(
 				runtime.session.extensionRunner as FakeExtensionRunner & { isDeferredCapAbort?: () => boolean }
@@ -203,6 +223,17 @@ describe("runPrintMode", () => {
 			const errors = vi.spyOn(console, "error").mockImplementation(() => {});
 			expect(await runPrintMode(runtime as unknown as Parameters<typeof runPrintMode>[0], { mode })).toBe(3);
 			expect(errors.mock.calls).toEqual([["Request aborted"]]);
+			expect(customEntries.find((entry) => entry.customType === "vinci-print-exit")).toEqual({
+				customType: "vinci-print-exit",
+				data: {
+					schemaVersion: 1,
+					printRunId: "print-run-1",
+					exitCode: 3,
+					cause: "headless_hint",
+					assistantEntryId: "msg-asst-1",
+					harnessStopEntryId: null,
+				},
+			});
 		});
 
 		it(`${mode}: normal final stop exits 0 without a warning`, async () => {

@@ -852,7 +852,7 @@ export default function (pi: ExtensionAPI) {
     input: { limit?: unknown },
     content: unknown,
   ): boolean {
-    if (typeof input.limit === "number" && (!Number.isFinite(input.limit) || input.limit <= 0)) {
+    if (typeof input.limit === "number" && (!Number.isFinite(input.limit) || Math.floor(input.limit) < 1)) {
       return true;
     }
     if (!Array.isArray(content) || content.length === 0) return false;
@@ -862,7 +862,7 @@ export default function (pi: ExtensionAPI) {
         part !== null &&
         (part as { type?: unknown }).type === "text" &&
         typeof (part as { text?: unknown }).text === "string" &&
-        /^\s*\[\d+ more lines in file\. Use offset=\d+ to continue\.\]\s*$/.test((part as { text: string }).text),
+        /^\s*\[\d+(?:\.\d+)? more lines in file\. Use offset=\d+(?:\.\d+)? to continue\.\]\s*$/.test((part as { text: string }).text),
     );
   }
 

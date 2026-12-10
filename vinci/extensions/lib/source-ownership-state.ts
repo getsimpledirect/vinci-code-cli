@@ -104,7 +104,7 @@ export function isReadOnlySedScript(script: string, options?: { requireSourcePri
 }
 
 function trimAsciiShellWhitespace(text: string): string {
-  return text.replace(/^[ \t\n\r]+|[ \t\n\r]+$/g, "");
+  return text.replace(/^[ \t\n]+|[ \t\n]+$/g, "");
 }
 
 function toPlatformSlashes(value: string): string {
@@ -315,14 +315,14 @@ function isShellCommentStart(text: string, index: number): boolean {
   }
   if (prev < 0) return true;
   const ch = text[prev];
-  if (!/[ \t\n\r;|&(){}]/.test(ch)) return false;
+  if (!/[ \t\n;|&(){}]/.test(ch)) return false;
   return countPrecedingBackslashes(text, prev) % 2 === 0;
 }
 
 function hasOnlyTrailingComments(text: string, fromIndex: number): boolean {
   for (let tail = fromIndex; tail < text.length; tail++) {
     const ch = text[tail];
-    if (ch === " " || ch === "\t" || ch === "\n" || ch === "\r") continue;
+    if (ch === " " || ch === "\t" || ch === "\n") continue;
     if (ch === "#" && isShellCommentStart(text, tail)) {
       while (tail + 1 < text.length && text[tail + 1] !== "\n") tail++;
       continue;
@@ -437,7 +437,7 @@ function parseShellTokens(segment: string): ParsedShellToken[] | undefined {
       token += segment[++index];
       continue;
     }
-    if (character === " " || character === "\t" || character === "\n" || character === "\r") {
+    if (character === " " || character === "\t" || character === "\n") {
       if (token) tokens.push({ word: token, hasUnquotedGlob });
       token = "";
       hasUnquotedGlob = false;
@@ -713,7 +713,7 @@ function parseHeredocOperator(
       cursor += 2;
       continue;
     }
-    if (/[ \t\n\r;|&<>()]/.test(ch)) break;
+    if (/[ \t\n;|&<>()]/.test(ch)) break;
     operatorText += ch;
     delimiter += ch;
     cursor++;
@@ -1136,8 +1136,11 @@ function completeShellInspectionPaths(
         }
         continue;
       }
+      if (words[0] === "exit" || words[0] === "return") {
+        if (!statement.background && !isConditionalStatement) return paths;
+        continue;
+      }
       if (!isGuaranteedIfOuterExitsZero) continue;
-      if (words[0] === "exit" || words[0] === "return") return paths;
       addShellSegmentReadPaths(
         words,
         dirPrefix,

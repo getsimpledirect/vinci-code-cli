@@ -3803,4 +3803,88 @@ describe("Issue #342: action-cap residue regressions", () => {
 			resetVinciSourceOwnership();
 		}
 	});
+
+	it("(r24-F1/F2/F3/F4) preserves CR filenames/keys, stops on semicolon exit 0, and rejects fractional 0<limit<1 reads", async () => {
+		const repo = mkdtempSync(join(tmpdir(), "vinci-r24-"));
+		tempDirs.push(repo);
+		try {
+			mkdirSync(join(repo, "src"), { recursive: true });
+			writeFileSync(join(repo, "src/owner.ts"), "export const owner = 1;\nexport const two = 2;\nexport const three = 3;\n", "utf-8");
+			writeFileSync(join(repo, "src/owner.ts\r"), "export const crShadow = true;\n", "utf-8");
+			const realBash = createBashTool(repo);
+			const realRead = createReadTool(repo);
+			const f = createLoopbreakFixture(repo, { extraExtensions: [scope] });
+			await f.start("Fix src/owner.ts");
+
+			// r24-F1/F2: trailing CR filename must not collapse onto src/owner.ts
+			resetVinciSourceOwnership();
+			addVinciSourceOwnershipCandidates(["src/owner.ts"], repo);
+			const crCatCmd = "cat src/owner.ts\r";
+			const crRes = await realBash.execute("b-cr", { command: crCatCmd });
+			const crOut = crRes.content.filter((c) => c.type === "text").map((c) => c.text).join("\n");
+			await f.result("bash", { command: crCatCmd }, crOut, false, crRes.details);
+			expect(pendingVinciSourceOwnershipPaths()).toEqual(["src/owner.ts"]);
+
+			// Trailing CR in loopbreak repeat keys must not collapse onto prior command key
+			const plainCall = { command: "git status" };
+			const crStatusCall = { command: "git status\r" };
+			const r1 = await f.call("bash", plainCall);
+			expect(r1?.block).not.toBe(true);
+			await f.result("bash", plainCall, "fatal: not a git repository", true);
+			const r2 = await f.call("bash", crStatusCall);
+			expect(r2?.block).not.toBe(true);
+
+			// r24-F4: `echo banner; exit 0; cat src/owner.ts` must NOT credit trailing cat
+			resetVinciSourceOwnership();
+			addVinciSourceOwnershipCandidates(["src/owner.ts"], repo);
+			const semiExitCmd = "echo banner; exit 0; cat src/owner.ts";
+			const semiRes = await realBash.execute("b-semi", { command: semiExitCmd });
+			const semiOut = semiRes.content.filter((c) => c.type === "text").map((c) => c.text).join("\n");
+			await f.result("bash", { command: semiExitCmd }, semiOut, false, semiRes.details);
+			expect(pendingVinciSourceOwnershipPaths()).toEqual(["src/owner.ts"]);
+
+			// r24-F3: fractional 0 < limit < 1 read (Math.floor(limit) < 1) must NOT clear ownership checkpoint
+			const fracRead = { path: "src/owner.ts", limit: 0.5 };
+			const fracRes = await realRead.execute("r-frac", fracRead);
+			const fracOut = fracRes.content.filter((c) => c.type === "text").map((c) => c.text).join("\n");
+			await f.result("read", fracRead, fracOut, false, fracRes.details);
+			expect(pendingVinciSourceOwnershipPaths()).toEqual(["src/owner.ts"]);
+
+			// Positive control: limit >= 1 clears checkpoint
+			const fullRead = { path: "src/owner.ts", limit: 1 };
+			const fullRes = await realRead.execute("r-one", fullRead);
+			const fullOut = fullRes.content.filter((c) => c.type === "text").map((c) => c.text).join("\n");
+			await f.result("read", fullRead, fullOut, false, fullRes.details);
+			expect(pendingVinciSourceOwnershipPaths()).toEqual([]);
+		} finally {
+			resetVinciSourceOwnership();
+		}
+	});
+
+	it("(r24) latched action cap is not preempted by compound check preblock", async () => {
+		vi.stubEnv("VINCI_CODE", "1");
+		vi.stubEnv("VINCI_NO_TURNSTOP", "1");
+		clearVinciAutomationStop();
+		const repo = createDisposableGitRepo();
+		tempDirs.push(repo);
+		const f = createLoopbreakFixture(repo);
+		await f.start("Finish repo task");
+		for (let i = 1; i <= TURN_CALL_CEILING; i++) {
+			expect(
+				await f.call("edit", { path: `r24-cap-${i}.ts`, edits: [{ oldText: "a", newText: "b" }] }),
+			).toBeUndefined();
+		}
+		const firstCapStop = (await f.call("bash", { command: "node -e 'process.exit(0)'" })) as
+			| { block?: boolean; vinciActionLimitStop?: unknown }
+			| undefined;
+		expect(firstCapStop?.block).toBe(true);
+		expect(firstCapStop?.vinciActionLimitStop).toBeDefined();
+
+		const compoundWhileCapped = (await f.call("bash", { command: "npm test; echo done" })) as
+			| { block?: boolean; reason?: string; vinciActionLimitStop?: unknown }
+			| undefined;
+		expect(compoundWhileCapped?.block).toBe(true);
+		expect(compoundWhileCapped?.vinciActionLimitStop).toBeDefined();
+		expect(compoundWhileCapped?.reason).not.toMatch(/Run the check as one direct command/i);
+	});
 });

@@ -468,7 +468,7 @@ function isLoopbreakShellCommentStart(text: string, index: number): boolean {
   }
   if (prev < 0) return true;
   const ch = text[prev];
-  if (!/[ \t\n\r;|&(){}]/.test(ch)) return false;
+  if (!/[ \t\n;|&(){}]/.test(ch)) return false;
   return countLoopbreakBackslashes(text, prev) % 2 === 0;
 }
 
@@ -550,7 +550,7 @@ function normalizeShellWhitespace(command: string): string {
       afterNewline = true;
       continue;
     }
-    if (ch === " " || ch === "\t" || ch === "\r") {
+    if (ch === " " || ch === "\t") {
       pendingSpace = true;
       continue;
     }
@@ -623,7 +623,7 @@ function readOnlyShellSegments(command: string): string[] | undefined {
     if (character === "|" || (character === "&" && command[index + 1] !== "&")) return undefined;
     if (character === ";") return undefined;
     if (character === "&" && command[index + 1] === "&") {
-      const segment = command.slice(start, index).replace(/^[ \t\n\r]+|[ \t\n\r]+$/g, "");
+      const segment = command.slice(start, index).replace(/^[ \t\n]+|[ \t\n]+$/g, "");
       if (!segment) return undefined;
       segments.push(segment);
       index++;
@@ -631,7 +631,7 @@ function readOnlyShellSegments(command: string): string[] | undefined {
     }
   }
   if (quote) return undefined;
-  const segment = command.slice(start).replace(/^[ \t\n\r]+|[ \t\n\r]+$/g, "");
+  const segment = command.slice(start).replace(/^[ \t\n]+|[ \t\n]+$/g, "");
   if (!segment) return undefined;
   segments.push(segment);
   return segments;
@@ -658,7 +658,7 @@ function shellWords(command: string): string[] | undefined {
       token += command[++index];
       continue;
     }
-    if (character === " " || character === "\t" || character === "\n" || character === "\r") {
+    if (character === " " || character === "\t" || character === "\n") {
       if (token) words.push(token);
       token = "";
       continue;
@@ -1517,7 +1517,7 @@ export default function (pi: ExtensionAPI) {
     // command (read-only ones included) starts a new streak; other tools leave it alone.
     if (tool === "bash") {
       const streakKey = String((event.input as { command?: unknown } | undefined)?.command ?? "").replace(
-        /^[ \t\n\r]+|[ \t\n\r]+$/g,
+        /^[ \t\n]+|[ \t\n]+$/g,
         "",
       );
       if (streakKey !== compoundStreakKey) {
@@ -1635,7 +1635,7 @@ export default function (pi: ExtensionAPI) {
     // to the reservation that would refuse the direct command, and to the per-command bound. Any
     // internal error means no stop: the call takes the ordinary path below.
     let compoundStop: { block: true; reason: string } | undefined;
-    if (tool === "bash" && verificationState.variant !== "terminal-unverifiable") {
+    if (tool === "bash" && verificationState.variant !== "terminal-unverifiable" && actionLimitStop === undefined) {
       try {
         if (vinciCompoundCheckTestSeam.fault === "evaluate") throw new Error("injected compound-check evaluate fault");
         const shape = compoundCheckShape(command);
@@ -1677,7 +1677,7 @@ export default function (pi: ExtensionAPI) {
     };
     if (compoundStop && compoundBlocksThisTurn < MAX_UNCOUNTED_COMPOUND_BLOCKS) return stopCompound();
 
-    const upgradeAllowance = !compoundStop && reservation.upgradeAllowance;
+    const upgradeAllowance = actionLimitStop === undefined && !compoundStop && reservation.upgradeAllowance;
     if (upgradeAllowance) incompleteUpgradeAttempts++;
 
     if (verificationState.variant === "terminal-unverifiable" && verificationCall) {

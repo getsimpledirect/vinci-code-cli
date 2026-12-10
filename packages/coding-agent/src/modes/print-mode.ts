@@ -289,6 +289,7 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntime, options: Pr
 	let signalExitCode: number | undefined;
 	let printRunId: string | undefined;
 	let headlessHintApplied = false;
+	let deferredCapAbort = false;
 	let finalAssistantTimestamp: number | undefined;
 	const signalCleanupHandlers: Array<() => void> = [];
 	const timeoutMs = printModePrestreamTimeoutMs();
@@ -537,7 +538,7 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntime, options: Pr
 			// ONE decision, shared by both modes. Keeping this inline is how `--mode json` drifted to
 			// always-0 while text mode was fixed; printModeExitCode is unit-tested for both modes.
 			const headlessExitHint = session.extensionRunner?.getHeadlessExitHint();
-			const deferredCapAbort = session.extensionRunner?.isDeferredCapAbort?.() ?? false;
+			deferredCapAbort = session.extensionRunner?.isDeferredCapAbort?.() ?? false;
 			const decision = printModeExitCode({
 				mode,
 				lastMessage,
@@ -547,7 +548,7 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntime, options: Pr
 			});
 			headlessHintApplied =
 				lastMessage?.role === "assistant" &&
-				lastMessage.stopReason === "stop" &&
+				(lastMessage.stopReason === "stop" || (deferredCapAbort && lastMessage.stopReason === "aborted")) &&
 				typeof headlessExitHint === "number" &&
 				headlessExitHint > 0 &&
 				decision.exitCode === headlessExitHint;
@@ -567,6 +568,7 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntime, options: Pr
 	} catch (error: unknown) {
 		console.error(error instanceof Error ? error.message : String(error));
 		headlessHintApplied = false;
+		deferredCapAbort = false;
 		exitCode = 1;
 	} finally {
 		cancelPrestreamWatchdog();
@@ -589,7 +591,7 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntime, options: Pr
 		const sameAssistant =
 			lastEntry?.type === "message" &&
 			lastEntry.message.role === "assistant" &&
-			lastEntry.message.stopReason === "stop" &&
+			(lastEntry.message.stopReason === "stop" || (deferredCapAbort && lastEntry.message.stopReason === "aborted")) &&
 			lastEntry.message.timestamp === finalAssistantTimestamp;
 		const stopEntry = reversedEntries.find(
 			(entry) =>
