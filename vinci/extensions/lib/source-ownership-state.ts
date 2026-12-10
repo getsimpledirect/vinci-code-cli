@@ -1,4 +1,5 @@
 /** Shared dependency-ownership state across isolated Vinci extension loaders. */
+import { Buffer } from "node:buffer";
 import { existsSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, posix, relative, resolve } from "node:path";
@@ -308,6 +309,22 @@ function countPrecedingBackslashes(text: string, pos: number): number {
   return count;
 }
 
+function nextUnescapedCharIndex(text: string, startIndex: number): number {
+  let cursor = startIndex;
+  while (cursor + 1 < text.length && text[cursor] === "\\" && text[cursor + 1] === "\n") {
+    cursor += 2;
+  }
+  return cursor;
+}
+
+function prevUnescapedCharIndex(text: string, startIndex: number): number {
+  let cursor = startIndex;
+  while (cursor >= 1 && text[cursor] === "\n" && countPrecedingBackslashes(text, cursor) % 2 === 1) {
+    cursor -= 2;
+  }
+  return cursor;
+}
+
 function isShellCommentStart(text: string, index: number): boolean {
   let prev = index - 1;
   while (prev >= 0 && text[prev] === "\n" && countPrecedingBackslashes(text, prev) % 2 === 1) {
@@ -393,15 +410,17 @@ function safeAndChainSegments(command: string): string[] | undefined {
       segments.push(pendingSegment);
       return segments;
     }
-    if (character === "|" || (character === "&" && command[index + 1] !== "&")) return undefined;
-    if (character === ";") return undefined;
-    if (character === "&" && command[index + 1] === "&") {
+    if (character === "|") return undefined;
+    if (character === "&") {
+      const nextAmp = nextUnescapedCharIndex(command, index + 1);
+      if (command[nextAmp] !== "&") return undefined;
       const segment = trimAsciiShellWhitespace(command.slice(start, index));
       if (!segment) return undefined;
       segments.push(segment);
-      index++;
-      start = index + 1;
+      index = nextAmp;
+      start = nextAmp + 1;
     }
+    if (character === ";") return undefined;
   }
   if (quote) return undefined;
   const segment = trimAsciiShellWhitespace(command.slice(start));
@@ -415,42 +434,49 @@ interface ParsedShellToken {
   hasUnquotedGlob: boolean;
 }
 
-function readAnsiCEscape(text: string, slashIndex: number): { char: string; nextIndex: number } {
+function readAnsiCEscapeBytes(
+  text: string,
+  slashIndex: number,
+): { bytes: number[]; isNul?: boolean; nextIndex: number } {
   const next = text[slashIndex + 1];
-  if (next === undefined) return { char: "\\", nextIndex: slashIndex + 1 };
-  const simple: Record<string, string> = {
-    a: "\x07",
-    b: "\b",
-    e: "\x1b",
-    E: "\x1b",
-    f: "\f",
-    n: "\n",
-    r: "\r",
-    t: "\t",
-    v: "\v",
-    "\\": "\\",
-    "'": "'",
-    '"': '"',
-    "?": "?",
+  if (next === undefined) return { bytes: [0x5c], nextIndex: slashIndex + 1 };
+  const simple: Record<string, number> = {
+    a: 0x07,
+    b: 0x08,
+    e: 0x1b,
+    E: 0x1b,
+    f: 0x0c,
+    n: 0x0a,
+    r: 0x0d,
+    t: 0x09,
+    v: 0x0b,
+    "\\": 0x5c,
+    "'": 0x27,
+    '"': 0x22,
+    "?": 0x3f,
   };
-  if (next in simple) return { char: simple[next], nextIndex: slashIndex + 2 };
+  if (next in simple) return { bytes: [simple[next]], nextIndex: slashIndex + 2 };
   if (next >= "0" && next <= "7") {
     const match = /^[0-7]{1,3}/.exec(text.slice(slashIndex + 1));
     const oct = match?.[0] ?? next;
+    const byte = Number.parseInt(oct, 8) & 0xff;
     return {
-      char: String.fromCharCode(Number.parseInt(oct, 8) & 0xff),
+      bytes: byte === 0 ? [] : [byte],
+      isNul: byte === 0,
       nextIndex: slashIndex + 1 + oct.length,
     };
   }
   if (next === "x") {
     const match = /^[0-9a-fA-F]{1,2}/.exec(text.slice(slashIndex + 2));
     if (match) {
+      const byte = Number.parseInt(match[0], 16) & 0xff;
       return {
-        char: String.fromCodePoint(Number.parseInt(match[0], 16)),
+        bytes: byte === 0 ? [] : [byte],
+        isNul: byte === 0,
         nextIndex: slashIndex + 2 + match[0].length,
       };
     }
-    return { char: "\\x", nextIndex: slashIndex + 2 };
+    return { bytes: [0x5c, 0x78], nextIndex: slashIndex + 2 };
   }
   if (next === "u" || next === "U") {
     const limit = next === "u" ? 4 : 8;
@@ -458,20 +484,25 @@ function readAnsiCEscape(text: string, slashIndex: number): { char: string; next
     if (match) {
       const codePoint = Number.parseInt(match[0], 16);
       if (codePoint <= 0x10ffff) {
+        if (codePoint === 0) return { bytes: [], isNul: true, nextIndex: slashIndex + 2 + match[0].length };
         return {
-          char: String.fromCodePoint(codePoint),
+          bytes: [...Buffer.from(String.fromCodePoint(codePoint), "utf8")],
           nextIndex: slashIndex + 2 + match[0].length,
         };
       }
     }
-    return { char: `\\${next}`, nextIndex: slashIndex + 2 };
+    return { bytes: [...Buffer.from(`\\${next}`, "utf8")], nextIndex: slashIndex + 2 };
   }
   if (next === "c" && slashIndex + 2 < text.length) {
     const ctrl = text[slashIndex + 2];
     const code = ctrl === "?" ? 0x7f : ctrl.charCodeAt(0) & 0x1f;
-    return { char: String.fromCharCode(code), nextIndex: slashIndex + 3 };
+    return {
+      bytes: code === 0 ? [] : [code],
+      isNul: code === 0,
+      nextIndex: slashIndex + 3,
+    };
   }
-  return { char: `\\${next}`, nextIndex: slashIndex + 2 };
+  return { bytes: [...Buffer.from(`\\${next}`, "utf8")], nextIndex: slashIndex + 2 };
 }
 
 function parseShellTokens(segment: string): ParsedShellToken[] | undefined {
@@ -499,17 +530,24 @@ function parseShellTokens(segment: string): ParsedShellToken[] | undefined {
     }
     if (character === "$" && index + 1 < segment.length && segment[index + 1] === "'") {
       index += 2;
+      const ansiBytes: number[] = [];
+      let truncatedByNul = false;
       while (index < segment.length && segment[index] !== "'") {
         if (segment[index] === "\\") {
           if (index + 1 >= segment.length) return undefined;
-          const esc = readAnsiCEscape(segment, index);
-          token += esc.char;
+          const esc = readAnsiCEscapeBytes(segment, index);
+          if (!truncatedByNul) {
+            ansiBytes.push(...esc.bytes);
+            if (esc.isNul) truncatedByNul = true;
+          }
           index = esc.nextIndex;
           continue;
         }
-        token += segment[index++];
+        if (!truncatedByNul) ansiBytes.push(...Buffer.from(segment[index], "utf8"));
+        index++;
       }
       if (index >= segment.length) return undefined;
+      token += Buffer.from(ansiBytes).toString("utf8");
       continue;
     }
     if (character === "$" && index + 1 < segment.length && segment[index + 1] === '"') {
@@ -750,7 +788,7 @@ interface FallbackShellStatement {
 }
 
 interface PendingHeredoc {
-  delimiter: string;
+  delimiterBytes: Buffer;
   stripLeadingTabs: boolean;
   quoted: boolean;
 }
@@ -758,23 +796,35 @@ interface PendingHeredoc {
 function parseHeredocOperator(
   command: string,
   operatorStart: number,
+  secondLtStart = operatorStart + 1,
 ): { operatorText: string; nextIndex: number; spec: PendingHeredoc } | undefined {
-  let cursor = operatorStart + 2;
-  let operatorText = "<<";
+  let cursor = nextUnescapedCharIndex(command, secondLtStart + 1);
+  let operatorText = command.slice(operatorStart, cursor);
   let stripLeadingTabs = false;
   let quoted = false;
   if (command[cursor] === "-") {
     stripLeadingTabs = true;
     operatorText += "-";
-    cursor++;
+    cursor = nextUnescapedCharIndex(command, cursor + 1);
   }
   while (cursor < command.length && (command[cursor] === " " || command[cursor] === "\t")) {
     operatorText += command[cursor];
     cursor++;
   }
-  let delimiter = "";
+  const delimiterBytesList: number[] = [];
   let hasDelimiterToken = false;
+  let truncatedByNul = false;
+  const pushDelimiterText = (value: string) => {
+    if (!truncatedByNul && value.length > 0) {
+      delimiterBytesList.push(...Buffer.from(value, "utf8"));
+    }
+  };
   while (cursor < command.length) {
+    if (command[cursor] === "\\" && command[cursor + 1] === "\n") {
+      operatorText += "\\\n";
+      cursor += 2;
+      continue;
+    }
     const ch = command[cursor];
     if (ch === "$" && cursor + 1 < command.length && command[cursor + 1] === "'") {
       quoted = true;
@@ -784,14 +834,17 @@ function parseHeredocOperator(
       while (cursor < command.length && command[cursor] !== "'") {
         if (command[cursor] === "\\") {
           if (cursor + 1 >= command.length) return undefined;
-          const esc = readAnsiCEscape(command, cursor);
+          const esc = readAnsiCEscapeBytes(command, cursor);
           operatorText += command.slice(cursor, esc.nextIndex);
-          delimiter += esc.char;
+          if (!truncatedByNul) {
+            delimiterBytesList.push(...esc.bytes);
+            if (esc.isNul) truncatedByNul = true;
+          }
           cursor = esc.nextIndex;
           continue;
         }
         operatorText += command[cursor];
-        delimiter += command[cursor];
+        pushDelimiterText(command[cursor]);
         cursor++;
       }
       if (cursor >= command.length) return undefined;
@@ -823,7 +876,7 @@ function parseHeredocOperator(
           }
         }
         operatorText += command[cursor];
-        delimiter += command[cursor];
+        pushDelimiterText(command[cursor]);
         cursor++;
       }
       if (cursor >= command.length) return undefined;
@@ -841,18 +894,22 @@ function parseHeredocOperator(
       quoted = true;
       hasDelimiterToken = true;
       operatorText += command[cursor] + command[cursor + 1];
-      delimiter += command[cursor + 1];
+      pushDelimiterText(command[cursor + 1]);
       cursor += 2;
       continue;
     }
     if (/[ \t\n;|&<>()]/.test(active)) break;
     hasDelimiterToken = true;
     operatorText += active;
-    delimiter += active;
+    pushDelimiterText(active);
     cursor++;
   }
   if (!hasDelimiterToken) return undefined;
-  return { operatorText, nextIndex: cursor, spec: { delimiter, stripLeadingTabs, quoted } };
+  return {
+    operatorText,
+    nextIndex: cursor,
+    spec: { delimiterBytes: Buffer.from(delimiterBytesList), stripLeadingTabs, quoted },
+  };
 }
 
 const GIT_SAFE_NO_ARG_FLAGS = new Set([
@@ -936,6 +993,10 @@ export function splitQuotedShellSegments(command: string): string[] | undefined 
       continue;
     }
     if (ch === "\\" && index + 1 < command.length) {
+      if (command[index + 1] === "\n") {
+        index++;
+        continue;
+      }
       index++;
       continue;
     }
@@ -949,13 +1010,15 @@ export function splitQuotedShellSegments(command: string): string[] | undefined 
       continue;
     }
     if (ch === "&") {
-      if (command[index + 1] === "&") {
+      const nextAmp = nextUnescapedCharIndex(command, index + 1);
+      if (command[nextAmp] === "&") {
         segments.push(command.slice(start, index));
-        index++;
-        start = index + 1;
+        index = nextAmp;
+        start = nextAmp + 1;
         continue;
       }
-      if (command[index - 1] !== ">" && command[index - 1] !== "<" && command[index + 1] !== ">") {
+      const prevIdx = prevUnescapedCharIndex(command, index - 1);
+      if ((prevIdx < 0 || (command[prevIdx] !== ">" && command[prevIdx] !== "<")) && command[nextAmp] !== ">") {
         segments.push(command.slice(start, index));
         start = index + 1;
         continue;
@@ -963,7 +1026,8 @@ export function splitQuotedShellSegments(command: string): string[] | undefined 
     }
     if (ch === "|") {
       segments.push(command.slice(start, index));
-      if (command[index + 1] === "|") index++;
+      const nextPipe = nextUnescapedCharIndex(command, index + 1);
+      if (command[nextPipe] === "|") index = nextPipe;
       start = index + 1;
       continue;
     }
@@ -1032,7 +1096,7 @@ function splitFallbackShellStatements(command: string): FallbackShellStatement[]
         break;
       }
       const normalized = spec.stripLeadingTabs ? logicalLine.replace(/^\t+/, "") : logicalLine;
-      if (normalized === spec.delimiter) pendingHeredocs.shift();
+      if (Buffer.from(normalized, "utf8").equals(spec.delimiterBytes)) pendingHeredocs.shift();
       if (finishedAtEof) {
         return pendingHeredocs.length === 0 ? command.length : undefined;
       }
@@ -1096,13 +1160,18 @@ function splitFallbackShellStatements(command: string): FallbackShellStatement[]
       }
       continue;
     }
-    if (ch === "<" && command[index + 1] === "<" && command[index + 2] !== "<" && command[index - 1] !== "<") {
-      const parsed = parseHeredocOperator(command, index);
-      if (!parsed) return [];
-      cleaned += parsed.operatorText;
-      pendingHeredocs.push(parsed.spec);
-      index = parsed.nextIndex - 1;
-      continue;
+    if (ch === "<") {
+      const nextLt = nextUnescapedCharIndex(command, index + 1);
+      const nextNextLt = nextUnescapedCharIndex(command, nextLt + 1);
+      const prevLt = prevUnescapedCharIndex(command, index - 1);
+      if (command[nextLt] === "<" && command[nextNextLt] !== "<" && (prevLt < 0 || command[prevLt] !== "<")) {
+        const parsed = parseHeredocOperator(command, index, nextLt);
+        if (!parsed) return [];
+        cleaned += parsed.operatorText;
+        pendingHeredocs.push(parsed.spec);
+        index = parsed.nextIndex - 1;
+        continue;
+      }
     }
     if (ch === "(") {
       parenDepth++;
@@ -1150,27 +1219,28 @@ function splitFallbackShellStatements(command: string): FallbackShellStatement[]
       endStatement();
       continue;
     }
-    if (ch === "&" && command[index + 1] === "&") {
-      pushItem("&&");
-      index++;
-      prevOp = "&&";
-      continue;
+    if (ch === "&") {
+      const nextAmp = nextUnescapedCharIndex(command, index + 1);
+      if (command[nextAmp] === "&") {
+        pushItem("&&");
+        index = nextAmp;
+        prevOp = "&&";
+        continue;
+      }
+      const prevIdx = prevUnescapedCharIndex(command, index - 1);
+      if ((prevIdx < 0 || (command[prevIdx] !== ">" && command[prevIdx] !== "<")) && command[nextAmp] !== ">") {
+        endStatement(true);
+        continue;
+      }
     }
-    if (
-      ch === "&" &&
-      command[index + 1] !== "&" &&
-      command[index - 1] !== ">" &&
-      command[index - 1] !== "<" &&
-      command[index + 1] !== ">"
-    ) {
-      endStatement(true);
-      continue;
-    }
-    if (ch === "|" && command[index + 1] === "|") {
-      pushItem("||");
-      index++;
-      prevOp = "||";
-      continue;
+    if (ch === "|") {
+      const nextPipe = nextUnescapedCharIndex(command, index + 1);
+      if (command[nextPipe] === "|") {
+        pushItem("||");
+        index = nextPipe;
+        prevOp = "||";
+        continue;
+      }
     }
     cleaned += ch;
   }

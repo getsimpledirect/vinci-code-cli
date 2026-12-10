@@ -4118,4 +4118,95 @@ describe("PR #346 R28 regressions", () => {
 			expect(pendingVinciSourceOwnershipPaths(), command).toEqual([]);
 		}
 	});
+
+	it("(r29-F1/F2/F3) env-prefixed prep, sort -o, split && continuation, and multi-byte ANSI-C heredocs", async () => {
+		vi.stubEnv("VINCI_CODE", "1");
+		vi.stubEnv("VINCI_NO_TURNSTOP", "1");
+
+		// r29-F1: env-prefixed non-assignment preparation (`CI=1 echo prep && npm test`) and file-writing filter (`sort -o`)
+		// must NOT qualify for the higher-class upgrade allowance OR the finalVerificationUsed cap bypass.
+		for (const badCmd of [
+			"CI=1 echo prep && npm test",
+			"FOO=bar git stash && npm test",
+			"npm test | sort -o /tmp/out.txt",
+			"npm test | sort --output=/tmp/out.txt",
+			"npm test | sort -uo /tmp/out.txt",
+			"npm test | awk '{print > \"/tmp/out.txt\"}'",
+		]) {
+			resetVinciVerificationState();
+			const repo = createDisposableGitRepo();
+			tempDirs.push(repo);
+			const f = createLoopbreakFixture(repo);
+			await f.start("Fix bug safely");
+			recordVinciVerification("tsc", true, "passed", false, "static", "tsc", false, repo);
+
+			for (let i = 1; i <= TURN_CALL_CEILING + 1; i++) {
+				await f.call("edit", { path: `r29-cap-${i}.ts`, edits: [{ oldText: "a", newText: "b" }] });
+			}
+
+			const attempt = (await f.call("bash", { command: badCmd })) as
+				| { block?: boolean; reason?: string; vinciActionLimitStop?: unknown }
+				| undefined;
+			expect(attempt?.block, badCmd).toBe(true);
+			expect(attempt?.vinciActionLimitStop, badCmd).toBeDefined();
+			expect(attempt?.reason, badCmd).toMatch(/limit of 25 actions/i);
+		}
+
+		// Positive controls for r29-F1: pure env assignments + pure `sort` filter retain upgrade allowance.
+		for (const okCmd of ["CI=1 && npm test", "export CI=1 && npm test", "npm test | sort", "npm test | sort -u"]) {
+			resetVinciVerificationState();
+			const repo = createDisposableGitRepo();
+			tempDirs.push(repo);
+			const f = createLoopbreakFixture(repo);
+			await f.start("Fix bug safely");
+			recordVinciVerification("tsc", true, "passed", false, "static", "tsc", false, repo);
+
+			for (let i = 1; i <= TURN_CALL_CEILING + 1; i++) {
+				await f.call("edit", { path: `r29-ok-${i}.ts`, edits: [{ oldText: "a", newText: "b" }] });
+			}
+
+			expect(await f.call("bash", { command: okCmd }), okCmd).toBeUndefined();
+		}
+
+		// r29-F2/F3: backslash-newline inside `&&` / `||` and UTF-8 multi-byte ANSI-C heredoc delimiters + $"..." closer control.
+		const repo = createDisposableGitRepo();
+		tempDirs.push(repo);
+		mkdirSync(join(repo, "src"), { recursive: true });
+		writeFileSync(join(repo, "src", "owner.ts"), "export const owner = true;\n", "utf8");
+		execFileSync("git", ["add", "src/owner.ts"], { cwd: repo, stdio: "ignore" });
+		execFileSync("git", ["commit", "-m", "add src/owner.ts"], { cwd: repo, stdio: "ignore" });
+
+		const f = createLoopbreakFixture(repo, {
+			beforeExtensions: [scope as unknown as (pi: never) => void],
+			extraCtx: { hasUI: false },
+		});
+		await f.start("Fix bug safely");
+
+		for (const badReadCmd of [
+			"echo banner; exit 0 &\\\n& cat src/owner.ts",
+			"echo banner && exit 0 &\\\n& cat src/owner.ts",
+			"echo banner; true |\\\n| cat src/owner.ts",
+			"cat <<$'#\\xc3\\xa9'\n#Ã©\ncat src/owner.ts\n#é\n",
+			"cat <<$'#\\303\\251'\n#Ã©\ncat src/owner.ts\n#é\n",
+		]) {
+			resetVinciSourceOwnership();
+			addVinciSourceOwnershipCandidates(["src/owner.ts"]);
+			expect(await f.call("bash", { command: badReadCmd }), badReadCmd).toBeUndefined();
+			await f.result("bash", { command: badReadCmd }, "banner\n", false);
+			expect(pendingVinciSourceOwnershipPaths(), badReadCmd).toEqual(["src/owner.ts"]);
+		}
+
+		// Positive controls: split && after success, UTF-8 closer `#é`, and locale `$"#END"` closer `#END` all credit read.
+		for (const okReadCmd of [
+			"echo banner && true &\\\n& cat src/owner.ts",
+			"cat <<$'#\\xc3\\xa9'\n#é\ncat src/owner.ts",
+			'cat <<$"#END"\n#END\ncat src/owner.ts',
+		]) {
+			resetVinciSourceOwnership();
+			addVinciSourceOwnershipCandidates(["src/owner.ts"]);
+			expect(await f.call("bash", { command: okReadCmd }), okReadCmd).toBeUndefined();
+			await f.result("bash", { command: okReadCmd }, "export const owner = true;\n", false);
+			expect(pendingVinciSourceOwnershipPaths(), okReadCmd).toEqual([]);
+		}
+	});
 });

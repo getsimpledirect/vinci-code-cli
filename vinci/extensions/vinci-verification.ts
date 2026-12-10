@@ -1484,7 +1484,37 @@ export function hasNonCdContext(command: string): boolean {
 // must be genuinely inert — move around, set a variable, drop a test cache. An allowlist, not a
 // blocklist, because the cost of admitting one state-changing command here is a false "verified".
 export const BENIGN_PREPARATION =
-  /^\s*(?:cd(?=\s|$)|pushd(?=\s|$)|popd(?=\s|$)|export\s|unset\s|source\s|\.\s|[A-Za-z_][A-Za-z0-9_]*=|go\s+clean(?=\s|$)|(?:npm|pnpm|yarn|bun)\s+run\s+clean(?=\s|$)|cargo\s+clean(?=\s|$)|make\s+clean(?=\s|$))/;
+  /^\s*(?:cd(?=\s|$)|pushd(?=\s|$)|popd(?=\s|$)|export\s|unset\s|source\s|\.\s|(?:[A-Za-z_][A-Za-z0-9_]*=\S*)(?:\s+[A-Za-z_][A-Za-z0-9_]*=\S*)*\s*$|go\s+clean(?=\s|$)|(?:npm|pnpm|yarn|bun)\s+run\s+clean(?=\s|$)|cargo\s+clean(?=\s|$)|make\s+clean(?=\s|$))/;
+
+export function isBenignPreparationSegment(segment: string): boolean {
+  if (/\$\(|`|<\(|>\(/.test(segment)) return false;
+  const clean = unquoted(segment);
+  if (/[<>]/.test(clean)) return false;
+  const tokens = shellTokens(segment);
+  if (!tokens || tokens.length === 0 || tokens.some((token) => token.kind === "operator")) return false;
+  const words = tokens
+    .filter((token): token is ShellWordToken => token.kind === "word")
+    .map((token) => token.value);
+  if (words.length === 0) return false;
+  if (words.every((word) => /^[A-Za-z_][A-Za-z0-9_]*=/.test(word))) {
+    return !tokens.some((token) => token.kind === "word" && token.hasShellContext);
+  }
+  if (words[0] === "export") {
+    return (
+      words.length >= 2 &&
+      !tokens.some((token) => token.kind === "word" && token.hasShellContext) &&
+      words.slice(1).every((word) => /^[A-Za-z_][A-Za-z0-9_]*(?:=|$)/.test(word))
+    );
+  }
+  if (words[0] === "unset") {
+    return (
+      words.length >= 2 &&
+      !tokens.some((token) => token.kind === "word" && token.hasShellContext) &&
+      words.slice(1).every((word) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(word))
+    );
+  }
+  return BENIGN_PREPARATION.test(clean);
+}
 
 export function isExitCodeFaithfulChain(command: string): boolean {
   const { body } = workingDirectoryCommand(command);
@@ -1493,7 +1523,7 @@ export function isExitCodeFaithfulChain(command: string): boolean {
   const segments = shellSegments(body);
   const last = segments[segments.length - 1];
   if (!last || !isVerificationCommand(last)) return false;
-  return segments.slice(0, -1).every((segment) => BENIGN_PREPARATION.test(unquoted(segment)));
+  return segments.slice(0, -1).every(isBenignPreparationSegment);
 }
 
 export function isDirectVerificationCommand(command: string): boolean {
@@ -1530,7 +1560,27 @@ function isPureFilterStage(stage: string): boolean {
   const clean = unquoted(stage);
   if (!OUTPUT_FILTER_STAGE.test(clean)) return false;
   if (/[<>]/.test(clean)) return false; // no input/output redirection to a file
-  if (/^\s*sed\b/.test(clean) && /\s-i\b|--in-place\b/.test(clean)) return false; // no sed in-place edit
+  const tokens = shellTokens(stage);
+  if (!tokens || tokens.some((token) => token.kind === "operator")) return false;
+  const words = tokens
+    .filter((token): token is ShellWordToken => token.kind === "word")
+    .map((token) => token.value);
+  const exe = executableName(words[0] ?? "");
+  if (exe === "sed") {
+    for (const word of words.slice(1)) {
+      if (word === "--") break;
+      if (/^-[A-Za-z]*i/.test(word) || /^--in-place(?:=|$)/.test(word)) return false;
+    }
+  } else if (exe === "sort") {
+    for (const word of words.slice(1)) {
+      if (word === "--") break;
+      if (/^-[A-Za-z]*o/.test(word) || /^--output(?:=|$)/.test(word) || /^--compress-program(?:=|$)/.test(word)) {
+        return false;
+      }
+    }
+  } else if (exe === "awk") {
+    if (words.slice(1).some((word) => /[<>|]|\bsystem\s*\(/.test(word))) return false;
+  }
   return true;
 }
 export function isPipeFilteredDirectVerifier(command: string): boolean {

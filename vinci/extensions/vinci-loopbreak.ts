@@ -67,15 +67,14 @@ import {
   vinciVerificationMutationRevision,
 } from "./lib/verification-state.ts";
 import {
-  BENIGN_PREPARATION,
   classifyVerificationCommand,
   contextualVerificationKey,
+  isBenignPreparationSegment,
   isDirectVerificationCommand,
   isPipeFilteredDirectVerifier,
   isVerificationCommand,
   shellTokens,
   undoVinciVerificationToolCall,
-  unquoted,
 } from "./vinci-verification.ts";
 import {
   assertSuccessfulVinciCompletion,
@@ -380,7 +379,7 @@ export function compoundCheckShape(command: string): CompoundShape | undefined {
   if (checks.length !== 1) return undefined;
   const checkIndex = checks[0];
   if (joiners.slice(0, checkIndex).some((joiner) => joiner.value !== "&&")) return undefined;
-  if (!segmentTexts.slice(0, checkIndex).every((segment) => BENIGN_PREPARATION.test(unquoted(segment)))) return undefined;
+  if (!segmentTexts.slice(0, checkIndex).every(isBenignPreparationSegment)) return undefined;
   if (vinciCompoundCheckTestSeam.fault === "derive") throw new Error("injected compound-check derive fault");
   const after = joiners[checkIndex];
   const direct = text.slice(0, after?.start ?? text.length).trim();
