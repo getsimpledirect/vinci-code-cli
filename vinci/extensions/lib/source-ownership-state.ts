@@ -105,6 +105,386 @@ export function isReadOnlySedScript(script: string, options?: { requireSourcePri
   return commands > 0 && (!options?.requireSourcePrint || printedSource);
 }
 
+export function matchesGnuLongOptionPrefix(
+  word: string,
+  fullFlag: string,
+  minPrefixLen: number,
+): boolean {
+  if (!word.startsWith("--")) return false;
+  const eq = word.indexOf("=");
+  const flag = eq === -1 ? word : word.slice(0, eq);
+  return flag.length >= minPrefixLen && fullFlag.startsWith(flag);
+}
+
+function scanSedFilterAddress(script: string, start: number): number {
+  const len = script.length;
+  let pos = start;
+  if (pos >= len) return -1;
+  const ch = script[pos];
+  if (ch === "$") return pos + 1;
+  if (ch >= "0" && ch <= "9") {
+    while (pos < len && script[pos] >= "0" && script[pos] <= "9") pos++;
+    if (pos < len && script[pos] === "~") {
+      pos++;
+      if (pos >= len || script[pos] < "0" || script[pos] > "9") return -1;
+      while (pos < len && script[pos] >= "0" && script[pos] <= "9") pos++;
+    }
+    return pos;
+  }
+  if (ch === "+" || ch === "~") {
+    pos++;
+    if (pos >= len || script[pos] < "0" || script[pos] > "9") return -1;
+    while (pos < len && script[pos] >= "0" && script[pos] <= "9") pos++;
+    return pos;
+  }
+  if (ch === "/" || (ch === "\\" && pos + 1 < len)) {
+    const delim = ch === "/" ? "/" : script[++pos];
+    pos++;
+    while (pos < len) {
+      if (script[pos] === "\\") {
+        if (pos + 1 >= len) return -1;
+        pos += 2;
+        continue;
+      }
+      if (script[pos] === delim) {
+        pos++;
+        while (pos < len && (script[pos] === "I" || script[pos] === "M")) pos++;
+        return pos;
+      }
+      pos++;
+    }
+    return -1;
+  }
+  return -1;
+}
+
+const PURE_SED_COMMANDS = new Set([
+  "p",
+  "P",
+  "d",
+  "D",
+  "g",
+  "G",
+  "h",
+  "H",
+  "n",
+  "N",
+  "x",
+  "z",
+  "=",
+  "l",
+  "q",
+  "Q",
+  "F",
+  "v",
+]);
+
+export function sedExpressionMayWriteOrExec(
+  script: string,
+  options?: { rejectUnknownCommands?: boolean },
+): boolean {
+  const rejectUnknown = options?.rejectUnknownCommands ?? true;
+  const len = script.length;
+  let pos = 0;
+  const skipWs = () => {
+    while (pos < len && (script[pos] === " " || script[pos] === "\t")) pos++;
+  };
+  while (pos < len) {
+    skipWs();
+    while (pos < len && (script[pos] === ";" || script[pos] === "\n" || script[pos] === "}" || script[pos] === "{")) {
+      pos++;
+      skipWs();
+    }
+    if (pos >= len) break;
+    if (script[pos] === "#") {
+      while (pos < len && script[pos] !== "\n") pos++;
+      continue;
+    }
+    const addr1End = scanSedFilterAddress(script, pos);
+    if (addr1End !== -1) {
+      pos = addr1End;
+      skipWs();
+      if (pos < len && script[pos] === ",") {
+        pos++;
+        skipWs();
+        const addr2End = scanSedFilterAddress(script, pos);
+        if (addr2End === -1) return rejectUnknown;
+        pos = addr2End;
+      }
+    }
+    skipWs();
+    while (pos < len && script[pos] === "!") {
+      pos++;
+      skipWs();
+    }
+    if (pos >= len) break;
+    const cmd = script[pos++];
+    if (cmd === "w" || cmd === "W" || cmd === "e") return true;
+    if (cmd === "s" || cmd === "y") {
+      if (pos >= len) return rejectUnknown;
+      const delim = script[pos++];
+      for (let section = 0; section < 2; section++) {
+        while (pos < len && script[pos] !== delim) {
+          if (script[pos] === "\\") {
+            if (pos + 1 >= len) return rejectUnknown;
+            pos += 2;
+            continue;
+          }
+          pos++;
+        }
+        if (pos >= len) return rejectUnknown;
+        pos++;
+      }
+      if (cmd === "s") {
+        while (pos < len && /[A-Za-z0-9]/.test(script[pos])) {
+          const flag = script[pos++];
+          if (flag === "w" || flag === "W" || flag === "e") return true;
+        }
+      }
+      skipWs();
+      if (pos < len && script[pos] !== ";" && script[pos] !== "\n" && script[pos] !== "}" && script[pos] !== "#") {
+        if (rejectUnknown) return true;
+      }
+      continue;
+    }
+    if (cmd === "{" || cmd === "}" || cmd === ";") continue;
+    if (cmd === ":" || cmd === "b" || cmd === "t" || cmd === "T") {
+      while (pos < len && script[pos] !== ";" && script[pos] !== "\n" && script[pos] !== "}" && script[pos] !== "#") {
+        pos++;
+      }
+      continue;
+    }
+    if (cmd === "a" || cmd === "c" || cmd === "i") {
+      while (pos < len) {
+        if (script[pos] === "\\") {
+          if (pos + 1 < len) {
+            pos += 2;
+            continue;
+          }
+        }
+        if (script[pos] === "\n") {
+          pos++;
+          break;
+        }
+        pos++;
+      }
+      continue;
+    }
+    if (PURE_SED_COMMANDS.has(cmd)) {
+      if (cmd === "q" || cmd === "Q" || cmd === "l" || cmd === "v") {
+        while (pos < len && script[pos] !== ";" && script[pos] !== "\n" && script[pos] !== "}" && script[pos] !== "#") {
+          pos++;
+        }
+      }
+      continue;
+    }
+    if (rejectUnknown) return true;
+  }
+  return false;
+}
+
+export function isPureSedInvocation(
+  words: readonly string[],
+  options?: { strictFlags?: boolean },
+): boolean {
+  const strictFlags = options?.strictFlags ?? true;
+  const expressions: string[] = [];
+  const positionals: string[] = [];
+  let endOfOptions = false;
+  for (let index = 1; index < words.length; index++) {
+    const word = words[index];
+    if (endOfOptions) {
+      positionals.push(word);
+      continue;
+    }
+    if (word === "--") {
+      endOfOptions = true;
+      continue;
+    }
+    if (word.startsWith("-") && word !== "-") {
+      if (word.startsWith("--")) {
+        if (matchesGnuLongOptionPrefix(word, "--in-place", 3)) return false;
+        if (matchesGnuLongOptionPrefix(word, "--file", 3)) return false;
+        if (matchesGnuLongOptionPrefix(word, "--expression", 3)) {
+          if (word.includes("=")) {
+            expressions.push(word.slice(word.indexOf("=") + 1));
+          } else {
+            const expr = words[++index];
+            if (expr === undefined) return !strictFlags ? true : false;
+            expressions.push(expr);
+          }
+          continue;
+        }
+        if (matchesGnuLongOptionPrefix(word, "--line-length", 3)) {
+          if (!word.includes("=") && ++index >= words.length && strictFlags) return false;
+          continue;
+        }
+        if (
+          !strictFlags ||
+          word === "--quiet" ||
+          word === "--silent" ||
+          word === "--regexp-extended" ||
+          word === "--unbuffered" ||
+          word === "--null-data" ||
+          word === "--posix" ||
+          word === "--sandbox"
+        ) {
+          continue;
+        }
+        return false;
+      }
+      for (let ci = 1; ci < word.length; ci++) {
+        const flag = word[ci];
+        if (flag === "i" || flag === "f") return false;
+        if (flag === "e") {
+          const expr = ci + 1 < word.length ? word.slice(ci + 1) : words[++index];
+          if (expr === undefined) return !strictFlags ? true : false;
+          expressions.push(expr);
+          break;
+        }
+        if (flag === "l") {
+          // On GNU `sed -l N`, `-l` consumes an optional numeric width (or `--` sentinel in gnu args);
+          // on macOS/BSD `sed`, `-l` enables line buffering with NO argument, so `-l -i` or `-li` is `-i`.
+          if (ci + 1 < word.length) {
+            if (/^\d+$/.test(word.slice(ci + 1))) break;
+            continue;
+          }
+          const nextWord = words[index + 1];
+          if (nextWord === "--" || (nextWord !== undefined && /^\d+$/.test(nextWord))) {
+            index++;
+          }
+          break;
+        }
+        if (!strictFlags || flag === "n" || flag === "E" || flag === "r" || flag === "u" || flag === "z") {
+          continue;
+        }
+        return false;
+      }
+      continue;
+    }
+    positionals.push(word);
+  }
+  if (expressions.length === 0) {
+    if (positionals.length === 0) return !strictFlags;
+    expressions.push(positionals[0]);
+  }
+  return expressions.every(
+    (expr) => !sedExpressionMayWriteOrExec(expr, { rejectUnknownCommands: strictFlags }),
+  );
+}
+
+const SORT_VALUE_LONG_FLAGS: ReadonlyArray<readonly [string, number]> = [
+  ["--temporary-directory", 3],
+  ["--field-separator", 4],
+  ["--files0-from", 5],
+  ["--key", 3],
+  ["--buffer-size", 3],
+  ["--batch-size", 3],
+  ["--parallel", 3],
+  ["--random-source", 9],
+  ["--sort", 3],
+];
+
+export function isPureSortInvocation(words: readonly string[]): boolean {
+  for (let index = 1; index < words.length; index++) {
+    const word = words[index];
+    if (word === "--") break;
+    if (
+      matchesGnuLongOptionPrefix(word, "--output", 3) ||
+      matchesGnuLongOptionPrefix(word, "--compress-program", 4)
+    ) {
+      return false;
+    }
+    if (word.startsWith("--")) {
+      if (
+        !word.includes("=") &&
+        SORT_VALUE_LONG_FLAGS.some(([flag, minLen]) => matchesGnuLongOptionPrefix(word, flag, minLen))
+      ) {
+        index++;
+      }
+      continue;
+    }
+    if (word.startsWith("-") && word.length > 1) {
+      for (let charIdx = 1; charIdx < word.length; charIdx++) {
+        const opt = word[charIdx];
+        if (opt === "o") return false;
+        if (opt === "T" || opt === "t" || opt === "k" || opt === "S") {
+          if (charIdx === word.length - 1) index++;
+          break;
+        }
+      }
+    }
+  }
+  return true;
+}
+
+const UNIQ_VALUE_LONG_FLAGS: ReadonlyArray<readonly [string, number]> = [
+  ["--skip-fields", 8],
+  ["--skip-chars", 8],
+  ["--check-chars", 4],
+];
+
+const UNIQ_SAFE_LONG_FLAGS: ReadonlyArray<readonly [string, number]> = [
+  ["--count", 4],
+  ["--repeated", 4],
+  ["--ignore-case", 3],
+  ["--unique", 3],
+  ["--zero-terminated", 3],
+  ["--all-repeated", 3],
+  ["--group", 3],
+  ["--help", 3],
+  ["--version", 3],
+];
+
+export function isPureUniqOperands(
+  tokens: ReadonlyArray<{ value: string; hasShellGlobOrContext?: boolean }>,
+): boolean {
+  let endOfOptions = false;
+  let positionalCount = 0;
+  for (let index = 1; index < tokens.length; index++) {
+    const tok = tokens[index]!;
+    if (tok.hasShellGlobOrContext) return false;
+    const word = tok.value;
+    if (endOfOptions) {
+      positionalCount += 1;
+      continue;
+    }
+    if (word === "--") {
+      endOfOptions = true;
+      continue;
+    }
+    if (word.startsWith("--")) {
+      if (UNIQ_VALUE_LONG_FLAGS.some(([flag, minLen]) => matchesGnuLongOptionPrefix(word, flag, minLen))) {
+        if (!word.includes("=") && (++index >= tokens.length || tokens[index]?.hasShellGlobOrContext)) {
+          return false;
+        }
+        continue;
+      }
+      if (UNIQ_SAFE_LONG_FLAGS.some(([flag, minLen]) => matchesGnuLongOptionPrefix(word, flag, minLen))) {
+        continue;
+      }
+      return false;
+    }
+    if (word.startsWith("-") && word !== "-") {
+      if (/^-\d+$/.test(word)) continue;
+      for (let charIdx = 1; charIdx < word.length; charIdx++) {
+        const opt = word[charIdx];
+        if (opt === "f" || opt === "s" || opt === "w") {
+          if (charIdx === word.length - 1 && (++index >= tokens.length || tokens[index]?.hasShellGlobOrContext)) {
+            return false;
+          }
+          break;
+        }
+        if ("cdDiuz".includes(opt)) continue;
+        return false;
+      }
+      continue;
+    }
+    positionalCount += 1;
+  }
+  return positionalCount <= 1;
+}
+
 function trimAsciiShellWhitespace(text: string): string {
   return text.replace(/^[ \t\n]+|[ \t\n]+$/g, "");
 }
@@ -430,9 +810,11 @@ function safeAndChainSegments(command: string): string[] | undefined {
   return segments;
 }
 
-interface ParsedShellToken {
+export interface ParsedShellToken {
   word: string;
   hasUnquotedGlob: boolean;
+  hadQuoteOrEscape: boolean;
+  isAssignment: boolean;
 }
 
 const ANSI_C_PROBE_CACHE_KEY = Symbol.for("vinci.sourceOwnership.ansiCUnicodeSupportByShell");
@@ -600,12 +982,21 @@ function nextCodePointSlice(text: string, index: number): string {
   return cp !== undefined && cp > 0xffff ? text.slice(index, index + 2) : text.slice(index, index + 1);
 }
 
-function parseShellTokens(segment: string): ParsedShellToken[] | undefined {
+export function parseShellTokens(segment: string): ParsedShellToken[] | undefined {
   const tokens: ParsedShellToken[] = [];
   let token = "";
   let hasToken = false;
   let hasUnquotedGlob = false;
+  let hadQuoteOrEscape = false;
+  let isAssignment = false;
   let quote: "'" | '"' | null = null;
+  const resetWord = () => {
+    token = "";
+    hasToken = false;
+    hasUnquotedGlob = false;
+    hadQuoteOrEscape = false;
+    isAssignment = false;
+  };
   for (let index = 0; index < segment.length; index++) {
     const character = segment[index];
     if (quote) {
@@ -626,6 +1017,7 @@ function parseShellTokens(segment: string): ParsedShellToken[] | undefined {
     }
     if (character === "$" && index + 1 < segment.length && segment[index + 1] === "'") {
       hasToken = true;
+      hadQuoteOrEscape = true;
       index += 2;
       const ansiBytes: number[] = [];
       let truncatedByNul = false;
@@ -650,12 +1042,14 @@ function parseShellTokens(segment: string): ParsedShellToken[] | undefined {
     }
     if (character === "$" && index + 1 < segment.length && segment[index + 1] === '"') {
       hasToken = true;
+      hadQuoteOrEscape = true;
       quote = '"';
       index++;
       continue;
     }
     if (character === "'" || character === '"') {
       hasToken = true;
+      hadQuoteOrEscape = true;
       quote = character;
       continue;
     }
@@ -663,25 +1057,33 @@ function parseShellTokens(segment: string): ParsedShellToken[] | undefined {
       const next = segment[++index];
       if (next !== "\n") {
         hasToken = true;
+        hadQuoteOrEscape = true;
         token += next;
       }
       continue;
     }
     if (character === " " || character === "\t" || character === "\n") {
-      if (hasToken) tokens.push({ word: token, hasUnquotedGlob });
-      token = "";
-      hasToken = false;
-      hasUnquotedGlob = false;
+      if (hasToken) tokens.push({ word: token, hasUnquotedGlob, hadQuoteOrEscape, isAssignment });
+      resetWord();
       continue;
     }
     if (character === "*" || character === "?" || character === "[") {
       hasUnquotedGlob = true;
     }
+    if (
+      character === "=" &&
+      !isAssignment &&
+      !hadQuoteOrEscape &&
+      !hasUnquotedGlob &&
+      /^[A-Za-z_][A-Za-z0-9_]*$/.test(token)
+    ) {
+      isAssignment = true;
+    }
     hasToken = true;
     token += character;
   }
   if (quote) return undefined;
-  if (hasToken) tokens.push({ word: token, hasUnquotedGlob });
+  if (hasToken) tokens.push({ word: token, hasUnquotedGlob, hadQuoteOrEscape, isAssignment });
   return tokens;
 }
 
@@ -1159,6 +1561,39 @@ export function splitQuotedShellSegments(command: string): string[] | undefined 
   return segments;
 }
 
+function skipPendingHeredocBodies(
+  command: string,
+  bodyStartIndex: number,
+  pendingHeredocs: PendingHeredoc[],
+): number | undefined {
+  let cursor = bodyStartIndex;
+  while (pendingHeredocs.length > 0) {
+    if (cursor > command.length) return undefined;
+    const spec = pendingHeredocs[0];
+    let logicalLine = "";
+    let finishedAtEof = false;
+    while (true) {
+      const lineEnd = command.indexOf("\n", cursor);
+      const rawLine = lineEnd === -1 ? command.slice(cursor) : command.slice(cursor, lineEnd);
+      const hasNewline = lineEnd !== -1;
+      cursor = hasNewline ? lineEnd + 1 : command.length;
+      if (hasNewline && !spec.quoted && countPrecedingBackslashes(rawLine, rawLine.length) % 2 === 1) {
+        logicalLine += rawLine.slice(0, -1);
+        continue;
+      }
+      logicalLine += rawLine;
+      finishedAtEof = !hasNewline;
+      break;
+    }
+    const normalized = spec.stripLeadingTabs ? logicalLine.replace(/^\t+/, "") : logicalLine;
+    if (Buffer.from(normalized, "utf8").equals(spec.delimiterBytes)) pendingHeredocs.shift();
+    if (finishedAtEof) {
+      return pendingHeredocs.length === 0 ? command.length : undefined;
+    }
+  }
+  return cursor - 1;
+}
+
 function splitFallbackShellStatements(command: string): FallbackShellStatement[] {
   const statements: FallbackShellStatement[] = [];
   let currentStatement: FallbackShellItem[] = [];
@@ -1194,36 +1629,6 @@ function splitFallbackShellStatements(command: string): FallbackShellStatement[]
     }
     prevOp = null;
     pendingLineContinuationOp = null;
-  };
-
-  const skipHeredocBodies = (bodyStartIndex: number): number | undefined => {
-    let cursor = bodyStartIndex;
-    while (pendingHeredocs.length > 0) {
-      if (cursor > command.length) return undefined;
-      const spec = pendingHeredocs[0];
-      let logicalLine = "";
-      let finishedAtEof = false;
-      while (true) {
-        const lineEnd = command.indexOf("\n", cursor);
-        const rawLine = lineEnd === -1 ? command.slice(cursor) : command.slice(cursor, lineEnd);
-        const line = rawLine;
-        const hasNewline = lineEnd !== -1;
-        cursor = hasNewline ? lineEnd + 1 : command.length;
-        if (hasNewline && !spec.quoted && countPrecedingBackslashes(line, line.length) % 2 === 1) {
-          logicalLine += line.slice(0, -1);
-          continue;
-        }
-        logicalLine += line;
-        finishedAtEof = !hasNewline;
-        break;
-      }
-      const normalized = spec.stripLeadingTabs ? logicalLine.replace(/^\t+/, "") : logicalLine;
-      if (Buffer.from(normalized, "utf8").equals(spec.delimiterBytes)) pendingHeredocs.shift();
-      if (finishedAtEof) {
-        return pendingHeredocs.length === 0 ? command.length : undefined;
-      }
-    }
-    return cursor - 1;
   };
 
   for (let index = 0; index < command.length; index++) {
@@ -1327,7 +1732,7 @@ function splitFallbackShellStatements(command: string): FallbackShellStatement[]
         cleaned += ch;
       }
       if (pendingHeredocs.length > 0) {
-        const resumedIndex = skipHeredocBodies(index + 1);
+        const resumedIndex = skipPendingHeredocBodies(command, index + 1, pendingHeredocs);
         if (resumedIndex === undefined) return [];
         index = resumedIndex;
       }
@@ -1384,15 +1789,20 @@ function addShellSegmentReadPaths(
   allowSedReads = true,
   tokens?: readonly ParsedShellToken[],
 ): void {
-  const executable = words[0];
+  const effectiveTokens = tokens ? stripLeadingAssignments(tokens) : undefined;
+  if (tokens && effectiveTokens && tokens.slice(0, tokens.length - effectiveTokens.length).some((t) => t.word.startsWith("IFS="))) {
+    return;
+  }
+  const effectiveWords = effectiveTokens ? effectiveTokens.map((t) => t.word) : words;
+  const executable = effectiveWords[0];
   if (executable === "cat") {
-    for (const operand of catOperands(words, tokens)) {
+    for (const operand of catOperands(effectiveWords, effectiveTokens)) {
       const resolved = resolveShellOperand(dirPrefix, operand, cwd);
       if (resolved) addPath(resolved);
     }
   } else if (executable === "sed") {
     if (!allowSedReads) return;
-    const operands = readOnlySedOperands(words, tokens);
+    const operands = readOnlySedOperands(effectiveWords, effectiveTokens);
     if (!operands) return;
     for (const operand of operands) {
       if (!operand || operand === "-") continue;
@@ -1407,33 +1817,65 @@ const COMPOUND_MID_KEYWORDS = new Set(["then", "elif", "else", "do", "in"]);
 const COMPOUND_CLOSE_KEYWORDS = new Set(["fi", "done", "esac"]);
 
 const DIRECTORY_BUILTIN_RE = /\b(?:cd|pushd|popd)(?:[ \t\n\r]|$)/;
+const DIR_BUILTINS = new Set(["cd", "pushd", "popd"]);
+const EXIT_RETURN_BUILTINS = new Set(["exit", "return"]);
 
-function unwrapDirectoryBuiltin(words: readonly string[]): string[] {
+function stripLeadingAssignments(tokens: readonly ParsedShellToken[]): readonly ParsedShellToken[] {
   let idx = 0;
-  while (idx < words.length) {
-    const w = words[idx];
+  while (idx < tokens.length && tokens[idx].isAssignment) {
+    idx++;
+  }
+  return idx === 0 ? tokens : tokens.slice(idx);
+}
+
+function unwrapBuiltinTokens(
+  tokens: readonly ParsedShellToken[],
+  targetBuiltins: ReadonlySet<string>,
+  options?: { allowBang?: boolean },
+): readonly ParsedShellToken[] {
+  let idx = 0;
+  if (options?.allowBang && idx < tokens.length && tokens[idx].word === "!" && !tokens[idx].hadQuoteOrEscape) {
+    idx++;
+  }
+  while (idx < tokens.length && tokens[idx].isAssignment) {
+    idx++;
+  }
+  while (idx < tokens.length) {
+    const w = tokens[idx].word;
     if (w === "builtin") {
       let next = idx + 1;
-      if (words[next] === "--") next++;
-      if (next < words.length && ["cd", "pushd", "popd", "builtin"].includes(words[next])) {
+      if (tokens[next]?.word === "--") next++;
+      if (next < tokens.length && (targetBuiltins.has(tokens[next].word) || tokens[next].word === "builtin")) {
         idx = next;
         continue;
       }
-      return words.slice(idx);
+      return tokens.slice(idx);
     }
     if (w === "command") {
       let next = idx + 1;
-      while (next < words.length && words[next] === "-p") next++;
-      if (words[next] === "--") next++;
-      if (next < words.length && ["cd", "pushd", "popd", "command", "builtin"].includes(words[next])) {
+      while (next < tokens.length && tokens[next].word === "-p") next++;
+      if (tokens[next]?.word === "--") next++;
+      if (
+        next < tokens.length &&
+        (targetBuiltins.has(tokens[next].word) || tokens[next].word === "command" || tokens[next].word === "builtin")
+      ) {
         idx = next;
         continue;
       }
-      return words.slice(idx);
+      return tokens.slice(idx);
     }
     break;
   }
-  return words.slice(idx);
+  return tokens.slice(idx);
+}
+
+function unwrapDirectoryBuiltin(tokens: readonly ParsedShellToken[]): string[] {
+  return unwrapBuiltinTokens(tokens, DIR_BUILTINS).map((entry) => entry.word);
+}
+
+function isShellExitOrReturn(tokens: readonly ParsedShellToken[]): boolean {
+  const head = unwrapBuiltinTokens(tokens, EXIT_RETURN_BUILTINS, { allowBang: true })[0]?.word;
+  return head === "exit" || head === "return";
 }
 
 function stripSimpleOutputRedirectsForDirBuiltin(segment: string): string | undefined {
@@ -1590,6 +2032,7 @@ function segmentContainsDirectoryBuiltin(
 
 function commandHasAnsiCUnicodeInHeredoc(command: string): boolean {
   let quote: "'" | '"' | null = null;
+  const pendingHeredocs: PendingHeredoc[] = [];
   for (let index = 0; index < command.length; index++) {
     const ch = command[index];
     if (quote === "'") {
@@ -1626,6 +2069,14 @@ function commandHasAnsiCUnicodeInHeredoc(command: string): boolean {
       }
       continue;
     }
+    if (ch === "\n") {
+      if (pendingHeredocs.length > 0) {
+        const resumedIndex = skipPendingHeredocBodies(command, index + 1, pendingHeredocs);
+        if (resumedIndex === undefined) return false;
+        index = resumedIndex;
+      }
+      continue;
+    }
     if (ch === "<") {
       const prevLt = prevUnescapedCharIndex(command, index - 1);
       if (prevLt >= 0 && command[prevLt] === "<") continue;
@@ -1638,7 +2089,10 @@ function commandHasAnsiCUnicodeInHeredoc(command: string): boolean {
         }
         const parsed = parseHeredocOperator(command, index, secondLt);
         if (parsed?.hasAnsiCUnicodeEscape) return true;
-        if (parsed) index = parsed.nextIndex - 1;
+        if (parsed) {
+          pendingHeredocs.push(parsed.spec);
+          index = parsed.nextIndex - 1;
+        }
       }
     }
   }
@@ -1673,9 +2127,9 @@ function completeShellInspectionPaths(
       const strippedDirSeg = stripSimpleOutputRedirectsForDirBuiltin(segment);
       const rawTokens = parseShellTokens(strippedDirSeg ?? segment);
       const rawWords = rawTokens?.map((entry) => entry.word);
-      const dirWords = rawWords ? unwrapDirectoryBuiltin(rawWords) : undefined;
+      const dirWords = rawTokens ? unwrapDirectoryBuiltin(rawTokens) : undefined;
       const isDirBuiltinCmd =
-        Boolean(dirWords?.length) && ["cd", "pushd", "popd"].includes(dirWords![0]);
+        Boolean(dirWords?.length) && DIR_BUILTINS.has(dirWords![0]);
       const hasDirBuiltin = segmentContainsDirectoryBuiltin(segment, isDirBuiltinCmd, rawWords);
       const firstWord = rawWords?.[0] ?? "";
       if (COMPOUND_OPEN_KEYWORDS.has(firstWord)) {
@@ -1692,6 +2146,10 @@ function completeShellInspectionPaths(
           dirStack.splice(0, dirStack.length, null);
           compoundTouchedCd = false;
         }
+        continue;
+      }
+      if (compoundDepth === 0 && rawTokens && isShellExitOrReturn(rawTokens)) {
+        if (!statement.background) return paths;
         continue;
       }
       if (compoundDepth > 0 || COMPOUND_MID_KEYWORDS.has(firstWord) || firstWord === "!") {
@@ -1732,7 +2190,7 @@ function completeShellInspectionPaths(
         }
         continue;
       }
-      if (rawWords[0] === "exit" || rawWords[0] === "return") {
+      if (rawTokens && isShellExitOrReturn(rawTokens)) {
         if (!statement.background) return paths;
         continue;
       }
@@ -1765,10 +2223,10 @@ function shellReadInspectionPaths(
   for (const segment of segments) {
     const tokens = parseShellTokens(segment);
     const words = tokens?.map((entry) => entry.word);
-    if (!words || words.length === 0) continue;
-    if (words[0] === "exit" || words[0] === "return") break;
-    const dirWords = unwrapDirectoryBuiltin(words);
-    if (["cd", "pushd", "popd"].includes(dirWords[0])) {
+    if (!tokens || !words || words.length === 0) continue;
+    if (isShellExitOrReturn(tokens)) break;
+    const dirWords = unwrapDirectoryBuiltin(tokens);
+    if (DIR_BUILTINS.has(dirWords[0])) {
       applyDirStackBuiltin(dirStack, dirWords, segment, cwd);
       continue;
     }

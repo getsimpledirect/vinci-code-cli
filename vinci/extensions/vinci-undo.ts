@@ -32,7 +32,16 @@ import { spawnSync } from "node:child_process";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { persistVinciVerificationState } from "./lib/control.ts";
-import { readOnlyGitSubcommand, shellWords, splitQuotedShellSegments } from "./lib/source-ownership-state.ts";
+import {
+  isPureSedInvocation,
+  isPureSortInvocation,
+  isPureUniqOperands,
+  matchesGnuLongOptionPrefix,
+  parseShellTokens,
+  type ParsedShellToken,
+  readOnlyGitSubcommand,
+  splitQuotedShellSegments,
+} from "./lib/source-ownership-state.ts";
 import { recordVinciMutation, vinciCheckWarrantedPath } from "./lib/verification-state.ts";
 
 // A restored file that no longer parses is a sign the backup captured a mid-edit / interrupted state, so
@@ -172,8 +181,6 @@ const READ_ONLY_BASH = new Set([
   "uname",
   "tree",
   "diff",
-  "sort",
-  "uniq",
   "cut",
   "basename",
   "dirname",
@@ -194,37 +201,31 @@ const WRAPPER_OPTIONS_WITH_VALUES: Readonly<Record<string, ReadonlySet<string>>>
   xargs: new Set(["-a", "--arg-file", "-d", "--delimiter", "-E", "--eof", "-I", "--replace", "-L", "--max-lines", "-n", "--max-args", "-P", "--max-procs", "-s", "--max-chars"]),
 };
 
-function wrappedCommand(words: readonly string[]): string[] | undefined {
-  const wrapper = words[0]?.replace(/^.*\//, "");
+function wrappedCommandTokens(tokens: readonly ParsedShellToken[]): ParsedShellToken[] | undefined {
+  const wrapper = tokens[0]?.word.replace(/^.*\//, "");
   if (!wrapper || !BASH_WRAPPERS.has(wrapper)) return undefined;
   const optionsWithValues = WRAPPER_OPTIONS_WITH_VALUES[wrapper];
-  for (let index = 1; index < words.length; index++) {
-    const word = words[index];
-    if (wrapper === "env" && /^[A-Za-z_][A-Za-z0-9_]*=/.test(word)) continue;
-    if (word === "--") return words.slice(index + 1);
+  for (let index = 1; index < tokens.length; index++) {
+    const word = tokens[index]!.word;
+    if (wrapper === "env" && tokens[index]!.isAssignment) continue;
+    if (word === "--") return tokens.slice(index + 1);
     if (optionsWithValues.has(word)) {
       index++;
       continue;
     }
     if (word.startsWith("-")) continue;
-    return words.slice(index);
+    return tokens.slice(index);
   }
   return [];
 }
 
-function matchesUndoLongFlagPrefix(word: string, fullFlag: string, minPrefixLen: number): boolean {
-  if (!word.startsWith("--")) return false;
-  const eq = word.indexOf("=");
-  const flag = eq === -1 ? word : word.slice(0, eq);
-  return flag.length >= minPrefixLen && fullFlag.startsWith(flag);
-}
-
-function bashWordsLookMutating(words: string[], segment: string): boolean {
-  if (!words.length) return false;
-  const cmd = words[0].replace(/^.*\//, "");
-  const nested = wrappedCommand(words);
+function bashTokensLookMutating(tokens: readonly ParsedShellToken[]): boolean {
+  if (!tokens.length) return false;
+  const words = tokens.map((entry) => entry.word);
+  const cmd = words[0]!.replace(/^.*\//, "");
+  const nested = wrappedCommandTokens(tokens);
   if (nested) {
-    if (bashWordsLookMutating(nested, nested.join(" "))) return true;
+    if (bashTokensLookMutating(nested)) return true;
     // env without a nested mutation was already classified read-only. The other wrappers were
     // conservatively mutating before wrapper recursion and must not be loosened by this hardening.
     return cmd !== "env";
@@ -233,43 +234,32 @@ function bashWordsLookMutating(words: string[], segment: string): boolean {
     const subcommand = readOnlyGitSubcommand(words);
     return !subcommand || !GIT_READ_ONLY.has(subcommand);
   }
-  if (cmd === "sed" || cmd === "awk") {
+  if (cmd === "sed") {
+    return !isPureSedInvocation(words, { strictFlags: false });
+  }
+  if (cmd === "sort") {
+    return !isPureSortInvocation(words);
+  }
+  if (cmd === "uniq") {
+    return !isPureUniqOperands(
+      tokens.map((token) => ({
+        value: token.word,
+        hasShellGlobOrContext: token.hasUnquotedGlob,
+      })),
+    );
+  }
+  if (cmd === "awk") {
     for (let index = 1; index < words.length; index++) {
       const word = words[index];
       if (word === "--") break;
-      if (cmd === "sed") {
-        if (matchesUndoLongFlagPrefix(word, "--in-place", 3)) return true;
-        if (word.startsWith("--")) {
-          if (
-            !word.includes("=") &&
-            (matchesUndoLongFlagPrefix(word, "--expression", 3) ||
-              matchesUndoLongFlagPrefix(word, "--file", 3) ||
-              matchesUndoLongFlagPrefix(word, "--line-length", 3))
-          ) {
-            index++;
-          }
-          continue;
-        }
-        if (word.startsWith("-") && word.length > 1) {
-          for (let charIdx = 1; charIdx < word.length; charIdx++) {
-            const opt = word[charIdx];
-            if (opt === "i") return true;
-            if (opt === "e" || opt === "f" || opt === "l") {
-              if (charIdx === word.length - 1) index++;
-              break;
-            }
-          }
-        }
-        continue;
-      }
-      if (matchesUndoLongFlagPrefix(word, "--include", 5)) return true;
+      if (matchesGnuLongOptionPrefix(word, "--include", 5)) return true;
       if (word.startsWith("--")) {
         if (
           !word.includes("=") &&
-          (matchesUndoLongFlagPrefix(word, "--file", 3) ||
-            matchesUndoLongFlagPrefix(word, "--assign", 3) ||
-            matchesUndoLongFlagPrefix(word, "--field-separator", 3) ||
-            matchesUndoLongFlagPrefix(word, "--source", 3))
+          (matchesGnuLongOptionPrefix(word, "--file", 3) ||
+            matchesGnuLongOptionPrefix(word, "--assign", 3) ||
+            matchesGnuLongOptionPrefix(word, "--field-separator", 3) ||
+            matchesGnuLongOptionPrefix(word, "--source", 3))
         ) {
           index++;
         }
@@ -327,13 +317,15 @@ export function bashLooksMutating(command: string): boolean {
   for (const rawSegment of segments) {
     const segment = rawSegment.trim();
     if (!segment) continue;
-    const words = shellWords(segment);
-    if (!words) return true;
-    while (words.length > 0 && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[0])) {
-      words.shift();
+    const tokens = parseShellTokens(segment);
+    if (!tokens) return true;
+    let start = 0;
+    while (start < tokens.length && tokens[start]!.isAssignment) {
+      start++;
     }
-    if (!words.length) continue;
-    if (bashWordsLookMutating(words, segment)) return true;
+    const effectiveTokens = start === 0 ? tokens : tokens.slice(start);
+    if (!effectiveTokens.length) continue;
+    if (bashTokensLookMutating(effectiveTokens)) return true;
   }
   return false;
 }

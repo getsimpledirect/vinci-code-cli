@@ -74,6 +74,11 @@ export { vinciVerificationDisabled };
 import { redactSecrets } from "./lib/secrets.ts";
 import { recordVinciTaskCall } from "./lib/usage-accumulator.ts";
 import { currentRequestForbidsEdits } from "./lib/grader.ts";
+import {
+  isPureSedInvocation,
+  isPureSortInvocation,
+  isPureUniqOperands,
+} from "./lib/source-ownership-state.ts";
 import { bashLooksMutating } from "./vinci-undo.ts";
 
 // ── Deviation check v2: model-graded completion claims vs. actual diff ──────────────────────────
@@ -1493,7 +1498,7 @@ export function hasNonCdContext(command: string): boolean {
 // must be genuinely inert — move around, set a variable, drop a test cache. An allowlist, not a
 // blocklist, because the cost of admitting one state-changing command here is a false "verified".
 export const BENIGN_PREPARATION =
-  /^\s*(?:cd(?=\s|$)|pushd(?=\s|$)|popd(?=\s|$)|export\s|unset\s|source\s|\.\s|go\s+clean(?=\s|$)|(?:npm|pnpm|yarn|bun)\s+run\s+clean(?=\s|$)|cargo\s+clean(?=\s|$)|make\s+clean(?=\s|$))/;
+  /^\s*(?:cd(?=\s|$)|pushd(?=\s|$)|popd(?=\s|$)|export\s|unset\s|go\s+clean(?=\s|$)|(?:npm|pnpm|yarn|bun)\s+run\s+clean(?=\s|$)|cargo\s+clean(?=\s|$)|make\s+clean(?=\s|$))/;
 
 export function isBenignPreparationSegment(segment: string): boolean {
   if (/\$\(|`|<\(|>\(/.test(segment)) return false;
@@ -1522,7 +1527,7 @@ export function isBenignPreparationSegment(segment: string): boolean {
     );
   }
   const head = words[0];
-  if (head === "cd" || head === "pushd" || head === "popd" || head === "source" || head === ".") {
+  if (head === "cd" || head === "pushd" || head === "popd") {
     return BENIGN_PREPARATION.test(clean);
   }
   if (head === "go" || head === "cargo" || head === "make") {
@@ -1574,282 +1579,19 @@ const OUTPUT_FILTER_STAGE =
 // not redirect to/from a file and must not be an in-place editor — `tail > out`, `sed -i … file`,
 // `tee out`, `xargs …` all write files or run commands and are rejected, so a passing filtered run
 // can never smuggle a state mutation into the non-latching exemption.
-function scanSedFilterAddress(script: string, start: number): number {
-  const len = script.length;
-  let pos = start;
-  if (pos >= len) return -1;
-  const ch = script[pos];
-  if (ch === "$") return pos + 1;
-  if (ch >= "0" && ch <= "9") {
-    while (pos < len && script[pos] >= "0" && script[pos] <= "9") pos++;
-    if (pos < len && script[pos] === "~") {
-      pos++;
-      if (pos >= len || script[pos] < "0" || script[pos] > "9") return -1;
-      while (pos < len && script[pos] >= "0" && script[pos] <= "9") pos++;
-    }
-    return pos;
-  }
-  if (ch === "+" || ch === "~") {
-    pos++;
-    if (pos >= len || script[pos] < "0" || script[pos] > "9") return -1;
-    while (pos < len && script[pos] >= "0" && script[pos] <= "9") pos++;
-    return pos;
-  }
-  if (ch === "/" || (ch === "\\" && pos + 1 < len)) {
-    const delim = ch === "/" ? "/" : script[++pos];
-    pos++;
-    while (pos < len) {
-      if (script[pos] === "\\") {
-        if (pos + 1 >= len) return -1;
-        pos += 2;
-        continue;
-      }
-      if (script[pos] === delim) {
-        pos++;
-        while (pos < len && (script[pos] === "I" || script[pos] === "M")) pos++;
-        return pos;
-      }
-      pos++;
-    }
-    return -1;
-  }
-  return -1;
-}
-
-const PURE_SED_COMMANDS = new Set(["p", "P", "d", "D", "g", "G", "h", "H", "n", "N", "x", "z", "=", "l", "q", "Q", "F", "v"]);
-
-function sedExpressionMayWriteOrExec(script: string): boolean {
-  const len = script.length;
-  let pos = 0;
-  const skipWs = () => {
-    while (pos < len && (script[pos] === " " || script[pos] === "\t")) pos++;
-  };
-  while (pos < len) {
-    skipWs();
-    while (pos < len && (script[pos] === ";" || script[pos] === "\n" || script[pos] === "}" || script[pos] === "{")) {
-      pos++;
-      skipWs();
-    }
-    if (pos >= len) break;
-    if (script[pos] === "#") {
-      while (pos < len && script[pos] !== "\n") pos++;
-      continue;
-    }
-    const addr1End = scanSedFilterAddress(script, pos);
-    if (addr1End !== -1) {
-      pos = addr1End;
-      skipWs();
-      if (pos < len && script[pos] === ",") {
-        pos++;
-        skipWs();
-        const addr2End = scanSedFilterAddress(script, pos);
-        if (addr2End === -1) return true;
-        pos = addr2End;
-      }
-    }
-    skipWs();
-    while (pos < len && script[pos] === "!") {
-      pos++;
-      skipWs();
-    }
-    if (pos >= len) break;
-    const cmd = script[pos++];
-    if (cmd === "w" || cmd === "W" || cmd === "e") return true;
-    if (cmd === "s" || cmd === "y") {
-      if (pos >= len) return true;
-      const delim = script[pos++];
-      for (let section = 0; section < 2; section++) {
-        while (pos < len && script[pos] !== delim) {
-          if (script[pos] === "\\") {
-            if (pos + 1 >= len) return true;
-            pos += 2;
-            continue;
-          }
-          pos++;
-        }
-        if (pos >= len) return true;
-        pos++;
-      }
-      if (cmd === "s") {
-        while (pos < len && /[A-Za-z0-9]/.test(script[pos])) {
-          const flag = script[pos++];
-          if (flag === "w" || flag === "W" || flag === "e") return true;
-        }
-      }
-      skipWs();
-      if (pos < len && script[pos] !== ";" && script[pos] !== "\n" && script[pos] !== "}" && script[pos] !== "#") {
-        return true;
-      }
-      continue;
-    }
-    if (cmd === "{" || cmd === "}" || cmd === ";") continue;
-    if (cmd === ":" || cmd === "b" || cmd === "t" || cmd === "T") {
-      while (pos < len && script[pos] !== ";" && script[pos] !== "\n" && script[pos] !== "}" && script[pos] !== "#") {
-        pos++;
-      }
-      continue;
-    }
-    if (cmd === "a" || cmd === "c" || cmd === "i") {
-      while (pos < len) {
-        if (script[pos] === "\\") {
-          if (pos + 1 < len) {
-            pos += 2;
-            continue;
-          }
-        }
-        if (script[pos] === "\n") {
-          pos++;
-          break;
-        }
-        pos++;
-      }
-      continue;
-    }
-    if (PURE_SED_COMMANDS.has(cmd)) {
-      if (cmd === "q" || cmd === "Q" || cmd === "l" || cmd === "v") {
-        while (pos < len && script[pos] !== ";" && script[pos] !== "\n" && script[pos] !== "}" && script[pos] !== "#") {
-          pos++;
-        }
-      }
-      continue;
-    }
-    return true;
-  }
-  return false;
-}
-
-function isPureSedFilterWords(words: readonly string[]): boolean {
-  const expressions: string[] = [];
-  const positionals: string[] = [];
-  let endOfOptions = false;
-  for (let index = 1; index < words.length; index++) {
-    const word = words[index];
-    if (endOfOptions) {
-      positionals.push(word);
-      continue;
-    }
-    if (word === "--") {
-      endOfOptions = true;
-      continue;
-    }
-    if (word.startsWith("-") && word !== "-") {
-      if (word.startsWith("--")) {
-        if (word === "--expression") {
-          const expr = words[++index];
-          if (expr === undefined) return false;
-          expressions.push(expr);
-          continue;
-        }
-        if (word.startsWith("--expression=")) {
-          expressions.push(word.slice("--expression=".length));
-          continue;
-        }
-        if (word === "--line-length") {
-          if (++index >= words.length) return false;
-          continue;
-        }
-        if (word.startsWith("--line-length=")) continue;
-        if (
-          word === "--quiet" ||
-          word === "--silent" ||
-          word === "--regexp-extended" ||
-          word === "--unbuffered" ||
-          word === "--null-data" ||
-          word === "--posix" ||
-          word === "--sandbox"
-        ) {
-          continue;
-        }
-        return false;
-      }
-      for (let ci = 1; ci < word.length; ci++) {
-        const flag = word[ci];
-        if (flag === "e") {
-          const expr = ci + 1 < word.length ? word.slice(ci + 1) : words[++index];
-          if (expr === undefined) return false;
-          expressions.push(expr);
-          break;
-        }
-        if (flag === "l") {
-          if (ci + 1 === word.length && ++index >= words.length) return false;
-          break;
-        }
-        if (flag === "n" || flag === "E" || flag === "r" || flag === "u" || flag === "z") {
-          continue;
-        }
-        return false;
-      }
-      continue;
-    }
-    positionals.push(word);
-  }
-  if (expressions.length === 0) {
-    if (positionals.length === 0) return false;
-    expressions.push(positionals[0]);
-  }
-  return expressions.every((expr) => !sedExpressionMayWriteOrExec(expr));
-}
-
-function matchesGnuLongOptionPrefix(word: string, fullFlag: string, minPrefixLen: number): boolean {
-  if (!word.startsWith("--")) return false;
-  const eq = word.indexOf("=");
-  const flag = eq === -1 ? word : word.slice(0, eq);
-  return flag.length >= minPrefixLen && fullFlag.startsWith(flag);
-}
-
 function isPureFilterStage(stage: string): boolean {
   const clean = unquoted(stage);
   if (!OUTPUT_FILTER_STAGE.test(clean)) return false;
   if (/[<>]/.test(clean)) return false; // no input/output redirection to a file
   const tokens = shellTokens(stage);
   if (!tokens || tokens.some((token) => token.kind === "operator")) return false;
-  const words = tokens
-    .filter((token): token is ShellWordToken => token.kind === "word")
-    .map((token) => token.value);
+  const wordTokens = tokens.filter((token): token is ShellWordToken => token.kind === "word");
+  const words = wordTokens.map((token) => token.value);
   const exe = executableName(words[0] ?? "");
   if (exe === "sed") {
-    return isPureSedFilterWords(words);
+    return isPureSedInvocation(words, { strictFlags: true });
   } else if (exe === "sort") {
-    const sortValueLongFlags: Array<[string, number]> = [
-      ["--temporary-directory", 3],
-      ["--field-separator", 4],
-      ["--files0-from", 5],
-      ["--key", 3],
-      ["--buffer-size", 3],
-      ["--batch-size", 3],
-      ["--parallel", 3],
-      ["--random-source", 9],
-      ["--sort", 3],
-    ];
-    for (let index = 1; index < words.length; index++) {
-      const word = words[index];
-      if (word === "--") break;
-      if (
-        matchesGnuLongOptionPrefix(word, "--output", 3) ||
-        matchesGnuLongOptionPrefix(word, "--compress-program", 4)
-      ) {
-        return false;
-      }
-      if (word.startsWith("--")) {
-        if (
-          !word.includes("=") &&
-          sortValueLongFlags.some(([flag, minLen]) => matchesGnuLongOptionPrefix(word, flag, minLen))
-        ) {
-          index++;
-        }
-        continue;
-      }
-      if (word.startsWith("-") && word.length > 1) {
-        for (let charIdx = 1; charIdx < word.length; charIdx++) {
-          const opt = word[charIdx];
-          if (opt === "o") return false;
-          if (opt === "T" || opt === "t" || opt === "k" || opt === "S") {
-            if (charIdx === word.length - 1) index++;
-            break;
-          }
-        }
-      }
-    }
+    return isPureSortInvocation(words);
   } else if (exe === "awk") {
     for (let index = 1; index < words.length; index++) {
       const word = words[index];
@@ -1878,60 +1620,12 @@ function isPureFilterStage(stage: string): boolean {
       return false;
     }
   } else if (exe === "uniq") {
-    const uniqValueLongFlags: Array<[string, number]> = [
-      ["--skip-fields", 8],
-      ["--skip-chars", 8],
-      ["--check-chars", 4],
-    ];
-    const uniqSafeLongFlags: Array<[string, number]> = [
-      ["--count", 4],
-      ["--repeated", 4],
-      ["--ignore-case", 3],
-      ["--unique", 3],
-      ["--zero-terminated", 3],
-      ["--all-repeated", 3],
-      ["--group", 3],
-      ["--help", 3],
-      ["--version", 3],
-    ];
-    let endOfOptions = false;
-    let positionalCount = 0;
-    for (let index = 1; index < words.length; index++) {
-      const word = words[index];
-      if (endOfOptions) {
-        positionalCount += 1;
-        continue;
-      }
-      if (word === "--") {
-        endOfOptions = true;
-        continue;
-      }
-      if (word.startsWith("--")) {
-        if (uniqValueLongFlags.some(([flag, minLen]) => matchesGnuLongOptionPrefix(word, flag, minLen))) {
-          if (!word.includes("=") && ++index >= words.length) return false;
-          continue;
-        }
-        if (uniqSafeLongFlags.some(([flag, minLen]) => matchesGnuLongOptionPrefix(word, flag, minLen))) {
-          continue;
-        }
-        return false;
-      }
-      if (word.startsWith("-") && word !== "-") {
-        if (/^-\d+$/.test(word)) continue;
-        for (let charIdx = 1; charIdx < word.length; charIdx++) {
-          const opt = word[charIdx];
-          if (opt === "f" || opt === "s" || opt === "w") {
-            if (charIdx === word.length - 1 && ++index >= words.length) return false;
-            break;
-          }
-          if ("cdDiuz".includes(opt)) continue;
-          return false;
-        }
-        continue;
-      }
-      positionalCount += 1;
-    }
-    if (positionalCount > 1) return false;
+    return isPureUniqOperands(
+      wordTokens.map((token) => ({
+        value: token.value,
+        hasShellGlobOrContext: token.hasShellContext,
+      })),
+    );
   }
   return true;
 }

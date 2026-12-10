@@ -206,7 +206,7 @@ function hasUnsafeDirectShellSyntax(command: string): boolean {
     if (token.kind !== "word" || !token.hasShellContext) continue;
     if (/^[12]?>&[12]$/.test(token.raw) && !token.quoted) continue;
     if (
-      hasUnquotedCharacter(token.raw, "<>$~`(){}") ||
+      hasUnquotedCharacter(token.raw, "<>$~`(){}*?[") ||
       (token.quoted && hasDoubleQuotedShellExpansion(token.raw)) ||
       /^\s/.test(token.raw)
     ) {
