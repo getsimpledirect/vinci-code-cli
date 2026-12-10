@@ -18,6 +18,7 @@ import {
 	isReadOnlySedScript,
 	pendingVinciSourceOwnershipPaths,
 	resetVinciSourceOwnership,
+	splitQuotedShellSegments,
 } from "../../../../../vinci/extensions/lib/source-ownership-state.ts";
 import { getVinciTaskOutcome, setVinciTaskOutcome } from "../../../../../vinci/extensions/lib/task-outcome.ts";
 import {
@@ -4127,10 +4128,21 @@ describe("PR #346 R28 regressions", () => {
 		// must NOT qualify for the higher-class upgrade allowance OR the finalVerificationUsed cap bypass.
 		for (const badCmd of [
 			"CI=1 echo prep && npm test",
+			"CI=1 'prepare' && npm test",
+			'CI=1 "" && npm test',
+			"'CI=1' && npm test",
 			"FOO=bar git stash && npm test",
 			"npm test | sort -o /tmp/out.txt",
 			"npm test | sort --output=/tmp/out.txt",
 			"npm test | sort -uo /tmp/out.txt",
+			"npm test | sed 's/a/b/w /tmp/out.txt'",
+			"npm test | sed '/pass/w /tmp/out.txt'",
+			"npm test | sed -e 'w /tmp/out.txt'",
+			"npm test | sed -e 's/a/b/e'",
+			"npm test | sed -f /tmp/script.sed",
+			"npm test | awk -f /tmp/prog.awk",
+			"npm test | awk -f/tmp/prog.awk",
+			"npm test | awk --file=/tmp/prog.awk",
 			"npm test | awk '{print > \"/tmp/out.txt\"}'",
 		]) {
 			resetVinciVerificationState();
@@ -4152,8 +4164,16 @@ describe("PR #346 R28 regressions", () => {
 			expect(attempt?.reason, badCmd).toMatch(/limit of 25 actions/i);
 		}
 
-		// Positive controls for r29-F1: pure env assignments + pure `sort` filter retain upgrade allowance.
-		for (const okCmd of ["CI=1 && npm test", "export CI=1 && npm test", "npm test | sort", "npm test | sort -u"]) {
+		// Positive controls for r29/r30-F1: pure env assignments + pure `sort`/`sed`/`awk -Ffoo` filters retain upgrade allowance.
+		for (const okCmd of [
+			"CI=1 && npm test",
+			"export CI=1 && npm test",
+			"npm test | sort",
+			"npm test | sort -u",
+			"npm test | sed -n '1,5p'",
+			"npm test | sed 's/a/b/g'",
+			"npm test | awk -Ffoo '{print $1}'",
+		]) {
 			resetVinciVerificationState();
 			const repo = createDisposableGitRepo();
 			tempDirs.push(repo);
@@ -4168,7 +4188,7 @@ describe("PR #346 R28 regressions", () => {
 			expect(await f.call("bash", { command: okCmd }), okCmd).toBeUndefined();
 		}
 
-		// r29-F2/F3: backslash-newline inside `&&` / `||` and UTF-8 multi-byte ANSI-C heredoc delimiters + $"..." closer control.
+		// r29/r30: backslash-newline inside `&&` / `||` / heredoc operators + blanks+continuation before delimiter + non-BMP ANSI-C closer.
 		const repo = createDisposableGitRepo();
 		tempDirs.push(repo);
 		mkdirSync(join(repo, "src"), { recursive: true });
@@ -4176,36 +4196,52 @@ describe("PR #346 R28 regressions", () => {
 		execFileSync("git", ["add", "src/owner.ts"], { cwd: repo, stdio: "ignore" });
 		execFileSync("git", ["commit", "-m", "add src/owner.ts"], { cwd: repo, stdio: "ignore" });
 
-		const f = createLoopbreakFixture(repo, {
-			beforeExtensions: [scope as unknown as (pi: never) => void],
-			extraCtx: { hasUI: false },
-		});
-		await f.start("Fix bug safely");
-
 		for (const badReadCmd of [
 			"echo banner; exit 0 &\\\n& cat src/owner.ts",
 			"echo banner && exit 0 &\\\n& cat src/owner.ts",
 			"echo banner; true |\\\n| cat src/owner.ts",
+			"false |\\\n| exit 0\ncat src/owner.ts",
+			"echo banner; false |\\\n| exit 0\ncat src/owner.ts",
 			"cat <<$'#\\xc3\\xa9'\n#Ã©\ncat src/owner.ts\n#é\n",
 			"cat <<$'#\\303\\251'\n#Ã©\ncat src/owner.ts\n#é\n",
+			"cat << \\\nEOF\ncat src/owner.ts\nEOF",
+			"cat <\\\n< \\\nEOF\ncat src/owner.ts\nEOF",
+			"cat <<$'😀'\n\ufffd\ufffd\ncat src/owner.ts\n😀",
 		]) {
+			const fBad = createLoopbreakFixture(repo, {
+				beforeExtensions: [scope as unknown as (pi: never) => void],
+				extraCtx: { hasUI: false },
+			});
+			await fBad.start("Fix bug safely");
 			resetVinciSourceOwnership();
 			addVinciSourceOwnershipCandidates(["src/owner.ts"]);
-			expect(await f.call("bash", { command: badReadCmd }), badReadCmd).toBeUndefined();
-			await f.result("bash", { command: badReadCmd }, "banner\n", false);
+			expect(await fBad.call("bash", { command: badReadCmd }), badReadCmd).toBeUndefined();
+			await fBad.result("bash", { command: badReadCmd }, "banner\n", false);
 			expect(pendingVinciSourceOwnershipPaths(), badReadCmd).toEqual(["src/owner.ts"]);
 		}
 
-		// Positive controls: split && after success, UTF-8 closer `#é`, and locale `$"#END"` closer `#END` all credit read.
+		// Split `||` operator recognition in quote-aware splitter + mutating bash checker.
+		expect(splitQuotedShellSegments("false |\\\n| cat src/owner.ts")).toEqual(["false ", " cat src/owner.ts"]);
+		expect(bashLooksMutating("echo banner |\\\n| git status")).toBe(false);
+
+		// Non-vacuous positive controls: split `&&` after true, blanks+continuation heredoc, split `<\\\n<`, UTF-8 `#é`, and non-BMP `$'😀'`.
 		for (const okReadCmd of [
 			"echo banner && true &\\\n& cat src/owner.ts",
+			"cat << \\\nEOF\nhi\nEOF\ncat src/owner.ts",
+			"cat <\\\n< \\\nEOF\nhi\nEOF\ncat src/owner.ts",
 			"cat <<$'#\\xc3\\xa9'\n#é\ncat src/owner.ts",
+			"cat <<$'😀'\n😀\ncat src/owner.ts",
 			'cat <<$"#END"\n#END\ncat src/owner.ts',
 		]) {
+			const fOk = createLoopbreakFixture(repo, {
+				beforeExtensions: [scope as unknown as (pi: never) => void],
+				extraCtx: { hasUI: false },
+			});
+			await fOk.start("Fix bug safely");
 			resetVinciSourceOwnership();
 			addVinciSourceOwnershipCandidates(["src/owner.ts"]);
-			expect(await f.call("bash", { command: okReadCmd }), okReadCmd).toBeUndefined();
-			await f.result("bash", { command: okReadCmd }, "export const owner = true;\n", false);
+			expect(await fOk.call("bash", { command: okReadCmd }), okReadCmd).toBeUndefined();
+			await fOk.result("bash", { command: okReadCmd }, "export const owner = true;\n", false);
 			expect(pendingVinciSourceOwnershipPaths(), okReadCmd).toEqual([]);
 		}
 	});

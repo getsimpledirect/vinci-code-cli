@@ -1484,7 +1484,7 @@ export function hasNonCdContext(command: string): boolean {
 // must be genuinely inert — move around, set a variable, drop a test cache. An allowlist, not a
 // blocklist, because the cost of admitting one state-changing command here is a false "verified".
 export const BENIGN_PREPARATION =
-  /^\s*(?:cd(?=\s|$)|pushd(?=\s|$)|popd(?=\s|$)|export\s|unset\s|source\s|\.\s|(?:[A-Za-z_][A-Za-z0-9_]*=\S*)(?:\s+[A-Za-z_][A-Za-z0-9_]*=\S*)*\s*$|go\s+clean(?=\s|$)|(?:npm|pnpm|yarn|bun)\s+run\s+clean(?=\s|$)|cargo\s+clean(?=\s|$)|make\s+clean(?=\s|$))/;
+  /^\s*(?:cd(?=\s|$)|pushd(?=\s|$)|popd(?=\s|$)|export\s|unset\s|source\s|\.\s|go\s+clean(?=\s|$)|(?:npm|pnpm|yarn|bun)\s+run\s+clean(?=\s|$)|cargo\s+clean(?=\s|$)|make\s+clean(?=\s|$))/;
 
 export function isBenignPreparationSegment(segment: string): boolean {
   if (/\$\(|`|<\(|>\(/.test(segment)) return false;
@@ -1492,28 +1492,37 @@ export function isBenignPreparationSegment(segment: string): boolean {
   if (/[<>]/.test(clean)) return false;
   const tokens = shellTokens(segment);
   if (!tokens || tokens.length === 0 || tokens.some((token) => token.kind === "operator")) return false;
-  const words = tokens
-    .filter((token): token is ShellWordToken => token.kind === "word")
-    .map((token) => token.value);
+  const wordTokens = tokens.filter((token): token is ShellWordToken => token.kind === "word");
+  const words = wordTokens.map((token) => token.value);
   if (words.length === 0) return false;
-  if (words.every((word) => /^[A-Za-z_][A-Za-z0-9_]*=/.test(word))) {
-    return !tokens.some((token) => token.kind === "word" && token.hasShellContext);
+  if (wordTokens.every((token) => /^[A-Za-z_][A-Za-z0-9_]*=/.test(token.raw))) {
+    return !wordTokens.some((token) => token.hasShellContext);
   }
   if (words[0] === "export") {
     return (
       words.length >= 2 &&
-      !tokens.some((token) => token.kind === "word" && token.hasShellContext) &&
+      !wordTokens.some((token) => token.hasShellContext) &&
       words.slice(1).every((word) => /^[A-Za-z_][A-Za-z0-9_]*(?:=|$)/.test(word))
     );
   }
   if (words[0] === "unset") {
     return (
       words.length >= 2 &&
-      !tokens.some((token) => token.kind === "word" && token.hasShellContext) &&
+      !wordTokens.some((token) => token.hasShellContext) &&
       words.slice(1).every((word) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(word))
     );
   }
-  return BENIGN_PREPARATION.test(clean);
+  const head = words[0];
+  if (head === "cd" || head === "pushd" || head === "popd" || head === "source" || head === ".") {
+    return BENIGN_PREPARATION.test(clean);
+  }
+  if (head === "go" || head === "cargo" || head === "make") {
+    return words[1] === "clean" && BENIGN_PREPARATION.test(clean);
+  }
+  if (head === "npm" || head === "pnpm" || head === "yarn" || head === "bun") {
+    return words[1] === "run" && words[2] === "clean" && BENIGN_PREPARATION.test(clean);
+  }
+  return false;
 }
 
 export function isExitCodeFaithfulChain(command: string): boolean {
@@ -1556,6 +1565,207 @@ const OUTPUT_FILTER_STAGE =
 // not redirect to/from a file and must not be an in-place editor — `tail > out`, `sed -i … file`,
 // `tee out`, `xargs …` all write files or run commands and are rejected, so a passing filtered run
 // can never smuggle a state mutation into the non-latching exemption.
+function scanSedFilterAddress(script: string, start: number): number {
+  const len = script.length;
+  let pos = start;
+  if (pos >= len) return -1;
+  const ch = script[pos];
+  if (ch === "$") return pos + 1;
+  if (ch >= "0" && ch <= "9") {
+    while (pos < len && script[pos] >= "0" && script[pos] <= "9") pos++;
+    if (pos < len && script[pos] === "~") {
+      pos++;
+      if (pos >= len || script[pos] < "0" || script[pos] > "9") return -1;
+      while (pos < len && script[pos] >= "0" && script[pos] <= "9") pos++;
+    }
+    return pos;
+  }
+  if (ch === "+" || ch === "~") {
+    pos++;
+    if (pos >= len || script[pos] < "0" || script[pos] > "9") return -1;
+    while (pos < len && script[pos] >= "0" && script[pos] <= "9") pos++;
+    return pos;
+  }
+  if (ch === "/" || (ch === "\\" && pos + 1 < len)) {
+    const delim = ch === "/" ? "/" : script[++pos];
+    pos++;
+    while (pos < len) {
+      if (script[pos] === "\\") {
+        if (pos + 1 >= len) return -1;
+        pos += 2;
+        continue;
+      }
+      if (script[pos] === delim) {
+        pos++;
+        while (pos < len && (script[pos] === "I" || script[pos] === "M")) pos++;
+        return pos;
+      }
+      pos++;
+    }
+    return -1;
+  }
+  return -1;
+}
+
+const PURE_SED_COMMANDS = new Set(["p", "P", "d", "D", "g", "G", "h", "H", "n", "N", "x", "z", "=", "l", "q", "Q", "F", "v"]);
+
+function sedExpressionMayWriteOrExec(script: string): boolean {
+  const len = script.length;
+  let pos = 0;
+  const skipWs = () => {
+    while (pos < len && (script[pos] === " " || script[pos] === "\t")) pos++;
+  };
+  while (pos < len) {
+    skipWs();
+    while (pos < len && (script[pos] === ";" || script[pos] === "\n" || script[pos] === "}" || script[pos] === "{")) {
+      pos++;
+      skipWs();
+    }
+    if (pos >= len) break;
+    if (script[pos] === "#") {
+      while (pos < len && script[pos] !== "\n") pos++;
+      continue;
+    }
+    const addr1End = scanSedFilterAddress(script, pos);
+    if (addr1End !== -1) {
+      pos = addr1End;
+      skipWs();
+      if (pos < len && script[pos] === ",") {
+        pos++;
+        skipWs();
+        const addr2End = scanSedFilterAddress(script, pos);
+        if (addr2End === -1) return true;
+        pos = addr2End;
+      }
+    }
+    skipWs();
+    while (pos < len && script[pos] === "!") {
+      pos++;
+      skipWs();
+    }
+    if (pos >= len) break;
+    const cmd = script[pos++];
+    if (cmd === "w" || cmd === "W" || cmd === "e") return true;
+    if (cmd === "s" || cmd === "y") {
+      if (pos >= len) return true;
+      const delim = script[pos++];
+      for (let section = 0; section < 2; section++) {
+        while (pos < len && script[pos] !== delim) {
+          if (script[pos] === "\\") {
+            if (pos + 1 >= len) return true;
+            pos += 2;
+            continue;
+          }
+          pos++;
+        }
+        if (pos >= len) return true;
+        pos++;
+      }
+      if (cmd === "s") {
+        while (pos < len && /[A-Za-z0-9]/.test(script[pos])) {
+          const flag = script[pos++];
+          if (flag === "w" || flag === "W" || flag === "e") return true;
+        }
+      }
+      skipWs();
+      if (pos < len && script[pos] !== ";" && script[pos] !== "\n" && script[pos] !== "}" && script[pos] !== "#") {
+        return true;
+      }
+      continue;
+    }
+    if (cmd === "{" || cmd === "}" || cmd === ";") continue;
+    if (cmd === ":" || cmd === "b" || cmd === "t" || cmd === "T") {
+      while (pos < len && script[pos] !== ";" && script[pos] !== "\n" && script[pos] !== "}" && script[pos] !== "#") {
+        pos++;
+      }
+      continue;
+    }
+    if (cmd === "a" || cmd === "c" || cmd === "i") {
+      while (pos < len) {
+        if (script[pos] === "\\") {
+          if (pos + 1 < len) {
+            pos += 2;
+            continue;
+          }
+        }
+        if (script[pos] === "\n") {
+          pos++;
+          break;
+        }
+        pos++;
+      }
+      continue;
+    }
+    if (PURE_SED_COMMANDS.has(cmd)) {
+      if (cmd === "q" || cmd === "Q" || cmd === "l" || cmd === "v") {
+        while (pos < len && script[pos] !== ";" && script[pos] !== "\n" && script[pos] !== "}" && script[pos] !== "#") {
+          pos++;
+        }
+      }
+      continue;
+    }
+    return true;
+  }
+  return false;
+}
+
+function isPureSedFilterWords(words: readonly string[]): boolean {
+  const expressions: string[] = [];
+  const positionals: string[] = [];
+  let endOfOptions = false;
+  for (let index = 1; index < words.length; index++) {
+    const word = words[index];
+    if (endOfOptions) {
+      positionals.push(word);
+      continue;
+    }
+    if (word === "--") {
+      endOfOptions = true;
+      continue;
+    }
+    if (word.startsWith("-") && word !== "-") {
+      if (word === "-e" || word === "--expression") {
+        const expr = words[++index];
+        if (expr === undefined) return false;
+        expressions.push(expr);
+        continue;
+      }
+      if (word.startsWith("--expression=")) {
+        expressions.push(word.slice("--expression=".length));
+        continue;
+      }
+      if (word.startsWith("-e") && word.length > 2) {
+        expressions.push(word.slice(2));
+        continue;
+      }
+      if (word === "-l" || word === "--line-length") {
+        if (++index >= words.length) return false;
+        continue;
+      }
+      if (word.startsWith("--line-length=")) continue;
+      if (
+        word === "--quiet" ||
+        word === "--silent" ||
+        word === "--regexp-extended" ||
+        word === "--unbuffered" ||
+        word === "--null-data" ||
+        word === "--posix" ||
+        word === "--sandbox" ||
+        /^-[nEruzl]+$/.test(word)
+      ) {
+        continue;
+      }
+      return false;
+    }
+    positionals.push(word);
+  }
+  if (expressions.length === 0) {
+    if (positionals.length === 0) return false;
+    expressions.push(positionals[0]);
+  }
+  return expressions.every((expr) => !sedExpressionMayWriteOrExec(expr));
+}
+
 function isPureFilterStage(stage: string): boolean {
   const clean = unquoted(stage);
   if (!OUTPUT_FILTER_STAGE.test(clean)) return false;
@@ -1567,10 +1777,7 @@ function isPureFilterStage(stage: string): boolean {
     .map((token) => token.value);
   const exe = executableName(words[0] ?? "");
   if (exe === "sed") {
-    for (const word of words.slice(1)) {
-      if (word === "--") break;
-      if (/^-[A-Za-z]*i/.test(word) || /^--in-place(?:=|$)/.test(word)) return false;
-    }
+    return isPureSedFilterWords(words);
   } else if (exe === "sort") {
     for (const word of words.slice(1)) {
       if (word === "--") break;
@@ -1579,6 +1786,28 @@ function isPureFilterStage(stage: string): boolean {
       }
     }
   } else if (exe === "awk") {
+    for (let index = 1; index < words.length; index++) {
+      const word = words[index];
+      if (word === "--") break;
+      if (word === "-F" || word === "-v") {
+        index++;
+        continue;
+      }
+      if (word.startsWith("-F") || word.startsWith("-v")) continue;
+      if (
+        word === "-f" ||
+        word.startsWith("-f") ||
+        /^--file(?:=|$)/.test(word) ||
+        word === "-E" ||
+        word.startsWith("-E") ||
+        /^--exec(?:=|$)/.test(word) ||
+        word === "-i" ||
+        word.startsWith("-i") ||
+        /^--include(?:=|$)/.test(word)
+      ) {
+        return false;
+      }
+    }
     if (words.slice(1).some((word) => /[<>|]|\bsystem\s*\(/.test(word))) return false;
   }
   return true;

@@ -505,6 +505,11 @@ function readAnsiCEscapeBytes(
   return { bytes: [...Buffer.from(`\\${next}`, "utf8")], nextIndex: slashIndex + 2 };
 }
 
+function nextCodePointSlice(text: string, index: number): string {
+  const cp = text.codePointAt(index);
+  return cp !== undefined && cp > 0xffff ? text.slice(index, index + 2) : text.slice(index, index + 1);
+}
+
 function parseShellTokens(segment: string): ParsedShellToken[] | undefined {
   const tokens: ParsedShellToken[] = [];
   let token = "";
@@ -543,8 +548,9 @@ function parseShellTokens(segment: string): ParsedShellToken[] | undefined {
           index = esc.nextIndex;
           continue;
         }
-        if (!truncatedByNul) ansiBytes.push(...Buffer.from(segment[index], "utf8"));
-        index++;
+        const unit = nextCodePointSlice(segment, index);
+        if (!truncatedByNul) ansiBytes.push(...Buffer.from(unit, "utf8"));
+        index += unit.length;
       }
       if (index >= segment.length) return undefined;
       token += Buffer.from(ansiBytes).toString("utf8");
@@ -807,9 +813,18 @@ function parseHeredocOperator(
     operatorText += "-";
     cursor = nextUnescapedCharIndex(command, cursor + 1);
   }
-  while (cursor < command.length && (command[cursor] === " " || command[cursor] === "\t")) {
-    operatorText += command[cursor];
-    cursor++;
+  while (cursor < command.length) {
+    if (command[cursor] === " " || command[cursor] === "\t") {
+      operatorText += command[cursor];
+      cursor++;
+      continue;
+    }
+    if (command[cursor] === "\\" && command[cursor + 1] === "\n") {
+      operatorText += "\\\n";
+      cursor += 2;
+      continue;
+    }
+    break;
   }
   const delimiterBytesList: number[] = [];
   let hasDelimiterToken = false;
@@ -843,9 +858,10 @@ function parseHeredocOperator(
           cursor = esc.nextIndex;
           continue;
         }
-        operatorText += command[cursor];
-        pushDelimiterText(command[cursor]);
-        cursor++;
+        const unit = nextCodePointSlice(command, cursor);
+        operatorText += unit;
+        pushDelimiterText(unit);
+        cursor += unit.length;
       }
       if (cursor >= command.length) return undefined;
       operatorText += "'";
@@ -875,9 +891,10 @@ function parseHeredocOperator(
             cursor++;
           }
         }
-        operatorText += command[cursor];
-        pushDelimiterText(command[cursor]);
-        cursor++;
+        const unit = nextCodePointSlice(command, cursor);
+        operatorText += unit;
+        pushDelimiterText(unit);
+        cursor += unit.length;
       }
       if (cursor >= command.length) return undefined;
       operatorText += q;
@@ -893,16 +910,18 @@ function parseHeredocOperator(
       }
       quoted = true;
       hasDelimiterToken = true;
-      operatorText += command[cursor] + command[cursor + 1];
-      pushDelimiterText(command[cursor + 1]);
-      cursor += 2;
+      const escapedUnit = nextCodePointSlice(command, cursor + 1);
+      operatorText += command[cursor] + escapedUnit;
+      pushDelimiterText(escapedUnit);
+      cursor += 1 + escapedUnit.length;
       continue;
     }
     if (/[ \t\n;|&<>()]/.test(active)) break;
     hasDelimiterToken = true;
-    operatorText += active;
-    pushDelimiterText(active);
-    cursor++;
+    const unit = nextCodePointSlice(command, cursor);
+    operatorText += unit;
+    pushDelimiterText(unit);
+    cursor += unit.length;
   }
   if (!hasDelimiterToken) return undefined;
   return {
