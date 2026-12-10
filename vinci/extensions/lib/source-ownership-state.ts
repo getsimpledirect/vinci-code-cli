@@ -386,11 +386,11 @@ const SORT_VALUE_LONG_FLAGS: ReadonlyArray<readonly [string, number]> = [
 ];
 
 export function isPureSortInvocation(
-  tokensOrWords: ReadonlyArray<string | { value: string; hasShellGlobOrContext?: boolean }>,
+  tokensOrWords: ReadonlyArray<string | { value: string; hasShellGlobOrContext?: boolean; hasShellExpansion?: boolean }>,
 ): boolean {
   for (let index = 1; index < tokensOrWords.length; index++) {
     const entry = tokensOrWords[index]!;
-    if (typeof entry !== "string" && entry.hasShellGlobOrContext) {
+    if (typeof entry !== "string" && (entry.hasShellGlobOrContext || entry.hasShellExpansion)) {
       return false;
     }
     const word = typeof entry === "string" ? entry : entry.value;
@@ -839,6 +839,7 @@ export interface ParsedShellToken {
   hasShellContext: boolean;
   hadQuoteOrEscape: boolean;
   isAssignment: boolean;
+  hasShellExpansion?: boolean;
 }
 
 const ANSI_C_PROBE_CACHE_KEY = Symbol.for("vinci.sourceOwnership.ansiCUnicodeSupportByShell");
@@ -882,21 +883,21 @@ export function sanitizedShellProbeEnv(environment: NodeJS.ProcessEnv = process.
   return env;
 }
 
-function resolveDefaultProbeShell(): string {
-  if (existsSync("/bin/bash")) return "/bin/bash";
-  try {
-    const out = execFileSync("which", ["bash"], {
-      encoding: "utf8",
-      timeout: 2000,
-      env: sanitizedShellProbeEnv(),
-      stdio: ["ignore", "pipe", "ignore"],
-    });
-    const resolved = out.trim().split(/\r?\n/)[0];
-    if (resolved && existsSync(resolved)) return resolved;
-  } catch {
-    // ignore missing bash on PATH
+const DEFAULT_PROBE_BASH_PATHS = [
+  "/bin/bash",
+  "/usr/bin/bash",
+  "/usr/local/bin/bash",
+  "/opt/homebrew/bin/bash",
+] as const;
+
+export function resolveDefaultProbeShell(
+  bashCandidates: readonly string[] = DEFAULT_PROBE_BASH_PATHS,
+  fallbackShellPath = "/bin/sh",
+): string {
+  for (const candidate of bashCandidates) {
+    if (existsSync(candidate)) return candidate;
   }
-  return "sh";
+  return existsSync(fallbackShellPath) ? fallbackShellPath : "/bin/sh";
 }
 
 function supportsAnsiCUnicodeEscapes(shellPath?: string): boolean {
@@ -913,7 +914,7 @@ function supportsAnsiCUnicodeEscapes(shellPath?: string): boolean {
     const out = execFileSync(shell, args, {
       encoding: "utf8",
       timeout: 2000,
-      env: sanitizedShellProbeEnv(),
+      env: { ...sanitizedShellProbeEnv(), PATH: "/bin:/usr/bin" },
       stdio: ["ignore", "pipe", "ignore"],
     });
     supported = out === "A";
@@ -1016,17 +1017,35 @@ function nextCodePointSlice(text: string, index: number): string {
   return cp !== undefined && cp > 0xffff ? text.slice(index, index + 2) : text.slice(index, index + 1);
 }
 
+function collapseDoubleQuotedLineContinuations(segment: string, startIndex: number): string {
+  let out = "";
+  for (let i = startIndex; i < segment.length; i++) {
+    const ch = segment[i];
+    if (ch === "\\" && i + 1 < segment.length) {
+      if (segment[i + 1] === "\n") {
+        i++;
+        continue;
+      }
+      out += ch + segment[++i];
+      continue;
+    }
+    out += ch;
+  }
+  return out;
+}
+
 function doubleQuotedDollarHasMultiWordOrSubshell(segment: string, dollarIndex: number): boolean {
-  const next = segment[dollarIndex + 1];
+  const tail = collapseDoubleQuotedLineContinuations(segment, dollarIndex + 1);
+  const next = tail[0];
   if (next === "(" || next === "@") return true;
   if (next !== "{") return false;
   let depth = 1;
-  let cursor = dollarIndex + 2;
+  let cursor = 1;
   let innerQuote: "'" | '"' | null = null;
-  while (cursor < segment.length && depth > 0) {
-    const ch = segment[cursor];
+  while (cursor < tail.length && depth > 0) {
+    const ch = tail[cursor];
     if (innerQuote) {
-      if (ch === "\\" && innerQuote === '"' && cursor + 1 < segment.length) {
+      if (ch === "\\" && innerQuote === '"' && cursor + 1 < tail.length) {
         cursor += 2;
         continue;
       }
@@ -1048,7 +1067,7 @@ function doubleQuotedDollarHasMultiWordOrSubshell(segment: string, dollarIndex: 
     cursor++;
   }
   if (depth !== 0) return true;
-  const inner = segment.slice(dollarIndex + 2, cursor);
+  const inner = tail.slice(1, cursor);
   return (
     /^@(?=$|[:#%/])/.test(inner) ||
     /^(?:!)?[A-Za-z_][A-Za-z0-9_]*\[@\](?=$|[:#%/])/.test(inner) ||
@@ -1062,6 +1081,7 @@ export function parseShellTokens(segment: string): ParsedShellToken[] | undefine
   let hasToken = false;
   let hasUnquotedGlob = false;
   let hasShellContext = false;
+  let hasShellExpansion = false;
   let hadQuoteOrEscape = false;
   let isAssignment = false;
   let quote: "'" | '"' | null = null;
@@ -1070,6 +1090,7 @@ export function parseShellTokens(segment: string): ParsedShellToken[] | undefine
     hasToken = false;
     hasUnquotedGlob = false;
     hasShellContext = false;
+    hasShellExpansion = false;
     hadQuoteOrEscape = false;
     isAssignment = false;
   };
@@ -1089,6 +1110,9 @@ export function parseShellTokens(segment: string): ParsedShellToken[] | undefine
         }
         token += character;
       } else {
+        if (quote === '"' && (character === "$" || character === "`")) {
+          hasShellExpansion = true;
+        }
         if (
           quote === '"' &&
           (character === "`" ||
@@ -1128,6 +1152,7 @@ export function parseShellTokens(segment: string): ParsedShellToken[] | undefine
     if (character === "$" && index + 1 < segment.length && segment[index + 1] === '"') {
       hasToken = true;
       hadQuoteOrEscape = true;
+      hasShellExpansion = true;
       quote = '"';
       index++;
       continue;
@@ -1148,7 +1173,9 @@ export function parseShellTokens(segment: string): ParsedShellToken[] | undefine
       continue;
     }
     if (character === " " || character === "\t" || character === "\n") {
-      if (hasToken) tokens.push({ word: token, hasUnquotedGlob, hasShellContext, hadQuoteOrEscape, isAssignment });
+      if (hasToken) {
+        tokens.push({ word: token, hasUnquotedGlob, hasShellContext, hasShellExpansion, hadQuoteOrEscape, isAssignment });
+      }
       resetWord();
       continue;
     }
@@ -1156,7 +1183,11 @@ export function parseShellTokens(segment: string): ParsedShellToken[] | undefine
       hasUnquotedGlob = true;
       hasShellContext = true;
     }
-    if (character === "$" || character === "`" || character === "~" || character === "{" || character === "}") {
+    if (character === "$" || character === "`") {
+      hasShellExpansion = true;
+      hasShellContext = true;
+    }
+    if (character === "~" || character === "{" || character === "}") {
       hasShellContext = true;
     }
     if (
@@ -1172,7 +1203,9 @@ export function parseShellTokens(segment: string): ParsedShellToken[] | undefine
     token += character;
   }
   if (quote) return undefined;
-  if (hasToken) tokens.push({ word: token, hasUnquotedGlob, hasShellContext, hadQuoteOrEscape, isAssignment });
+  if (hasToken) {
+    tokens.push({ word: token, hasUnquotedGlob, hasShellContext, hasShellExpansion, hadQuoteOrEscape, isAssignment });
+  }
   return tokens;
 }
 
@@ -1873,6 +1906,56 @@ function hasNonEmptyShellReadOutput(output: string | undefined): boolean {
 const ENV_TAINT_NAME_RE = /^(?:IFS|PATH|LD_[^=]*|DYLD_[^=]*|ENV|BASH_ENV)(?:=|$)/;
 const ENV_MUTATION_BUILTINS = new Set(["export", "declare", "typeset", "local", "readonly", "unset"]);
 
+const COMPOUND_LEADING_TOKENS = new Set([
+  "if",
+  "elif",
+  "else",
+  "then",
+  "while",
+  "until",
+  "for",
+  "select",
+  "case",
+  "do",
+  "in",
+  "!",
+  "{",
+  "time",
+]);
+
+function stripCompoundPrefixes(tokens: readonly ParsedShellToken[]): readonly ParsedShellToken[] {
+  let idx = 0;
+  while (idx < tokens.length) {
+    const w = tokens[idx].word;
+    if (!tokens[idx].hadQuoteOrEscape && (COMPOUND_LEADING_TOKENS.has(w) || /^\(+$/.test(w))) {
+      idx++;
+      continue;
+    }
+    if (!tokens[idx].hadQuoteOrEscape && w.startsWith("(") && w.length > 1) {
+      return [{ ...tokens[idx], word: w.replace(/^\(+/, "") }, ...tokens.slice(idx + 1)];
+    }
+    break;
+  }
+  return idx === 0 ? tokens : tokens.slice(idx);
+}
+
+function segmentOrCompoundMutatesCommandLookupEnv(
+  segment: string,
+  rawTokens?: readonly ParsedShellToken[],
+): boolean {
+  if (rawTokens && rawTokens.length > 0) {
+    if (segmentMutatesCommandLookupEnv(rawTokens)) return true;
+    const stripped = stripCompoundPrefixes(rawTokens);
+    if (stripped !== rawTokens && segmentMutatesCommandLookupEnv(stripped)) return true;
+  }
+  if (!rawTokens || /[()]/.test(segment)) {
+    return /(?:^|[;|&({!])\s*(?:(?:if|elif|else|then|while|until|do|time)\s+)*(?:(?:export|declare|typeset|local|readonly|unset|builtin|command)(?:\s+-[A-Za-z-]+)*\s+)?(?:IFS|PATH|LD_[A-Za-z0-9_]*|DYLD_[A-Za-z0-9_]*|ENV|BASH_ENV)(?:=|\b)/.test(
+      segment,
+    );
+  }
+  return false;
+}
+
 function segmentMutatesCommandLookupEnv(tokens: readonly ParsedShellToken[]): boolean {
   const effective = stripLeadingAssignments(tokens);
   if (effective.length === 0) {
@@ -2248,6 +2331,9 @@ function completeShellInspectionPaths(
         Boolean(dirWords?.length) && DIR_BUILTINS.has(dirWords![0]);
       const hasDirBuiltin = segmentContainsDirectoryBuiltin(segment, isDirBuiltinCmd, rawWords);
       const firstWord = rawWords?.[0] ?? "";
+      if (segmentOrCompoundMutatesCommandLookupEnv(segment, rawTokens)) {
+        return paths;
+      }
       if (COMPOUND_OPEN_KEYWORDS.has(firstWord)) {
         compoundDepth++;
         if (hasDirBuiltin) {
@@ -2347,7 +2433,7 @@ function shellReadInspectionPaths(
     const words = tokens?.map((entry) => entry.word);
     if (!tokens || !words || words.length === 0) continue;
     if (isShellExitOrReturn(tokens)) break;
-    if (segmentMutatesCommandLookupEnv(tokens)) break;
+    if (segmentOrCompoundMutatesCommandLookupEnv(segment, tokens)) break;
     const dirWords = unwrapDirectoryBuiltin(tokens);
     if (DIR_BUILTINS.has(dirWords[0])) {
       applyDirStackBuiltin(dirStack, dirWords, segment, cwd);

@@ -240,6 +240,7 @@ function bashTokensLookMutating(tokens: readonly ParsedShellToken[]): boolean {
   const operandTokens = tokens.map((token) => ({
     value: token.word,
     hasShellGlobOrContext: token.hasShellContext || token.hasUnquotedGlob,
+    hasShellExpansion: Boolean(token.hasShellExpansion),
   }));
   if (cmd === "sort") {
     return !isPureSortInvocation(operandTokens);

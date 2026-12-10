@@ -19,16 +19,23 @@ import {
 	pendingVinciSourceOwnershipPaths,
 	resetAnsiCUnicodeProbeCacheForTests,
 	resetVinciSourceOwnership,
+	resolveDefaultProbeShell,
 	sanitizedShellProbeEnv,
 	splitQuotedShellSegments,
 } from "../../../../../vinci/extensions/lib/source-ownership-state.ts";
-import { getVinciTaskOutcome, setVinciTaskOutcome } from "../../../../../vinci/extensions/lib/task-outcome.ts";
+import {
+	buildVinciTaskOutcome,
+	getVinciTaskOutcome,
+	partialVerificationLine,
+	setVinciTaskOutcome,
+} from "../../../../../vinci/extensions/lib/task-outcome.ts";
 import {
 	chainHasSourcedSegment,
 	isReplayableChainCommand,
 	VINCI_VERIFICATION_SCHEMA_VERSION,
 } from "../../../../../vinci/extensions/lib/verification-contract.ts";
 import {
+	getVinciRequiredCheckStatus,
 	getVinciVerificationState,
 	hydrateVinciVerificationState,
 	recordVinciMutation,
@@ -4583,7 +4590,14 @@ describe("PR #346 R28 regressions", () => {
 			await fSrc.result("bash", { command: sourceCmd }, "Tests: 1 passed, 1 total\n", false);
 			expect(getVinciVerificationState().status, `${sourceCmd} retry`).toBe("failed");
 
-			// With a valid hydrated failed latch (`npm test`), retrying a sourced chain cannot clear it either.
+			// On a freshly reset session, hydrate a valid failed latch (`npm test`) and prove unconditionally
+			// that retrying a sourced chain preserves the `normal` failed latch & partial receipt label.
+			resetVinciVerificationState();
+			setVinciTaskOutcome(undefined);
+			const fHydrated = createLoopbreakFixture(srcRepo, {
+				beforeExtensions: [verification as unknown as (pi: never) => void],
+			});
+			await fHydrated.start("Fix bug safely");
 			hydrateVinciVerificationState({
 				schemaVersion: VINCI_VERIFICATION_SCHEMA_VERSION,
 				variant: "normal",
@@ -4610,15 +4624,29 @@ describe("PR #346 R28 regressions", () => {
 				behavioralAttemptCompleted: true,
 			});
 			const hydratedBefore = getVinciVerificationState();
+			expect(hydratedBefore.variant, `${sourceCmd} hydrated variant before`).toBe("normal");
 			expect(hydratedBefore.status, `${sourceCmd} pre-hydrated`).toBe("failed");
-			await fSrc.call("bash", { command: sourceCmd });
-			await fSrc.result("bash", { command: sourceCmd }, "Tests: 1 passed, 1 total\n", false);
+			expect(hydratedBefore.requiredCommand, `${sourceCmd} required before`).toBe("npm test");
+
+			await fHydrated.call("bash", { command: sourceCmd });
+			await fHydrated.result("bash", { command: sourceCmd }, "Tests: 1 passed, 1 total\n", false);
 			const hydratedAfter = getVinciVerificationState();
-			expect(hydratedAfter.status, `${sourceCmd} hydrated retry`).not.toBe("passed");
-			if (hydratedAfter.variant === "normal") {
-				expect(hydratedAfter.requiredCommand, `${sourceCmd} requiredCommand preserved`).toBe("npm test");
-				expect(hydratedAfter.verifiedRevision, `${sourceCmd} verifiedRevision still unverified`).toBe(-1);
-			}
+			expect(hydratedAfter.variant, `${sourceCmd} hydrated variant after`).toBe("normal");
+			expect(hydratedAfter.status, `${sourceCmd} hydrated retry moves latch to stale`).toBe("stale");
+			expect(getVinciRequiredCheckStatus(hydratedAfter), `${sourceCmd} required check stays failed`).toBe("failed");
+			expect(hydratedAfter.requiredCommand, `${sourceCmd} requiredCommand preserved`).toBe("npm test");
+			expect(hydratedAfter.requiredCommandKey, `${sourceCmd} requiredCommandKey preserved`).toBe("npm test");
+			expect(hydratedAfter.verifiedRevision, `${sourceCmd} verifiedRevision still unverified`).toBe(-1);
+
+			// If a focused check runs alongside the hydrated failed required check, partial receipt label names it.
+			recordVinciVerification("npm test -- focused.test.ts", true, "1 passed", false, "behavioral", "npm test -- focused.test.ts");
+			const partialOutcome = buildVinciTaskOutcome({
+				taskId: "task-r38-hydrated",
+				messages: [],
+				changedFiles: ["owner.ts"],
+				verification: getVinciVerificationState(),
+			});
+			expect(partialVerificationLine(partialOutcome)).toBe("Partially verified: required check `npm test` failed");
 		}
 
 		// F3: wrapped `builtin command exit 0`, `PATH=... cat`, assignment-only / `export` lookup-env mutation before `&& cat`/`; cat`, and assignment-prefixed cd never falsely credit root owner.ts.
@@ -4714,5 +4742,46 @@ describe("PR #346 R28 regressions", () => {
 		expect(bashLooksMutating("sort -u owner.ts")).toBe(false);
 		expect(bashLooksMutating("uniq -c owner.ts")).toBe(false);
 		expect(bashLooksMutating("uniq '*.txt'")).toBe(false);
+
+		// R38 F1: sort with double-quoted runtime expansion before `--` counts as potentially mutating, while `sort -- "$FILE"` stays read-only.
+		expect(bashLooksMutating('sort "$FLAG" owner.ts')).toBe(true);
+		expect(bashLooksMutating('sort "$OUT"')).toBe(true);
+		expect(bashLooksMutating('sort -- "$FILE"')).toBe(false);
+
+		// R38 F2: backslash-newline continuations inside double-quoted expansions still mark multi-arg/subshell mutating.
+		expect(bashLooksMutating('uniq "$\\\n@"')).toBe(true);
+		expect(bashLooksMutating('uniq "$\\\n(echo a)"')).toBe(true);
+		expect(bashLooksMutating('uniq "$\\\n{\\\nFILES[@]\\\n}"')).toBe(true);
+		expect(bashLooksMutating('uniq "$\\\\\n(literal)"')).toBe(false);
+
+		// R38 F3: default probe shell lookup never falls back through inherited PATH `which`/`sh`.
+		const poisonedBin = mkdtempSync(join(tmpdir(), "r38-probe-path-"));
+		tempDirs.push(poisonedBin);
+		const poisonedBash = join(poisonedBin, "bash");
+		const poisonedSh = join(poisonedBin, "sh");
+		writeFileSync(poisonedBash, "#!/bin/sh\necho A\n", "utf8");
+		writeFileSync(poisonedSh, "#!/bin/sh\necho A\n", "utf8");
+		chmodSync(poisonedBash, 0o755);
+		chmodSync(poisonedSh, 0o755);
+		vi.stubEnv("PATH", `${poisonedBin}:${process.env.PATH ?? "/usr/bin:/bin"}`);
+		expect(resolveDefaultProbeShell(["/nonexistent/bash"], "/bin/sh")).toBe("/bin/sh");
+
+		// R38 F4: compound commands and expansion-containing exports before `if`/`then`/subshell block false ownership credit.
+		for (const r38CompoundCmd of [
+			'export PATH="$DIR:$PATH"; if true; then cat owner.ts; fi',
+			"if export PATH=/tmp:$PATH; then cat owner.ts; fi",
+			"if true; then export PATH=/tmp:$PATH; cat owner.ts; fi",
+			"(export PATH=/tmp:$PATH) && cat owner.ts",
+		]) {
+			const fComp = createLoopbreakFixture(repo, {
+				beforeExtensions: [scope as unknown as (pi: never) => void],
+				extraCtx: { hasUI: false },
+			});
+			await fComp.start("Fix bug safely");
+			resetVinciSourceOwnership();
+			addVinciSourceOwnershipCandidates(["owner.ts"]);
+			await fComp.result("bash", { command: r38CompoundCmd }, "export const root = true;\n", false);
+			expect(pendingVinciSourceOwnershipPaths(), r38CompoundCmd).toEqual(["owner.ts"]);
+		}
 	});
 });
