@@ -86,6 +86,7 @@ export function isReadOnlySedScript(script: string, options?: { requireSourcePri
       skipSpaces();
     }
     if (pos >= len || !"pq=ln".includes(script[pos])) return false;
+    if (options?.requireSourcePrint && script[pos] === "=") return false;
     if (script[pos] === "p" || script[pos] === "l") {
       printedSource = true;
     }
@@ -191,10 +192,61 @@ function joinDirPrefix(dirPrefix: string, target: string): string {
   return preserveParentRawPath(dirPrefix === "/" ? `/${preserved}` : `${dirPrefix}/${preserved}`);
 }
 
+function resolveReadToolTarget(rawPath: string, cwd?: string): string {
+  const normalizedSpaces = rawPath.replace(/[\u00A0\u2000-\u200B\u202F\u205F\u3000]/g, " ");
+  const stripped = normalizedSpaces.startsWith("@") ? normalizedSpaces.slice(1) : normalizedSpaces;
+  const slashed = stripped.replaceAll("\\", "/");
+  if (!slashed) return "";
+  if (slashed === "~" || slashed.startsWith("~/")) return slashed;
+  const baseSlashed = cwd ? cwd.replaceAll("\\", "/") : "";
+  const isAbs = slashed.startsWith("/") || /^[A-Za-z]:\//.test(slashed);
+  if (!isAbs && !baseSlashed) {
+    const collapsed = collapseLogicalRelativeSegments("", slashed);
+    return collapsed === null ? "" : collapsed;
+  }
+  const combined = isAbs ? slashed : `${baseSlashed.replace(/\/+$/, "") || "/"}/${slashed}`;
+  return collapseLexicalAbsolutePath(combined);
+}
+
+function collapseLexicalAbsolutePath(absoluteSlashed: string): string {
+  const driveMatch = absoluteSlashed.match(/^([A-Za-z]:)(?:\/(.*))?$/);
+  const root = driveMatch ? `${driveMatch[1]}/` : "/";
+  const rest = driveMatch ? (driveMatch[2] ?? "") : absoluteSlashed.slice(1);
+  const stack: string[] = [];
+  for (const seg of rest.split("/")) {
+    if (!seg || seg === ".") continue;
+    if (seg === "..") {
+      if (stack.length > 0) stack.pop();
+    } else {
+      stack.push(seg);
+    }
+  }
+  return root === "/" ? `/${stack.join("/")}` : `${root}${stack.join("/")}`;
+}
+
+function collapseLogicalRelativeSegments(base: string, relativeSlashed: string): string | null {
+  const stack = base ? base.split("/").filter(Boolean) : [];
+  for (const seg of relativeSlashed.split("/")) {
+    if (!seg || seg === ".") continue;
+    if (seg === "..") {
+      if (stack.length === 0) return null;
+      stack.pop();
+    } else {
+      stack.push(seg);
+    }
+  }
+  return stack.join("/");
+}
+
+function normalizeReadToolOwnershipPath(rawPath: string, cwd?: string): string {
+  const resolvedTarget = resolveReadToolTarget(rawPath, cwd);
+  return resolvedTarget ? normalizeOwnershipPath(resolvedTarget, cwd) : "";
+}
+
 function inputPath(input: unknown, cwd?: string): string {
   if (!input || typeof input !== "object") return "";
   const value = input as { path?: unknown; file_path?: unknown };
-  return normalizeOwnershipPath(String(value.path ?? value.file_path ?? ""), cwd);
+  return normalizeReadToolOwnershipPath(String(value.path ?? value.file_path ?? ""), cwd);
 }
 
 function shellCommand(input: unknown): string {
@@ -408,21 +460,68 @@ function readOnlySedOperands(words: readonly string[]): string[] | undefined {
   return operands;
 }
 
-function nextDirPrefixAfterCd(dirPrefix: string | null, words: readonly string[]): string | null {
-  const target =
-    words.length === 2 && !words[1].startsWith("-")
-      ? words[1]
-      : words.length === 3 && words[1] === "--" && words[2] !== "-"
-        ? words[2]
-        : "";
+function parseCdInvocation(words: readonly string[]): { physical: boolean; target: string } | null {
+  if (words[0] !== "cd") return null;
+  let physical = false;
+  let index = 1;
+  for (; index < words.length; index++) {
+    const word = words[index];
+    if (word === "--") {
+      index++;
+      break;
+    }
+    if (!word.startsWith("-") || word === "-") break;
+    if (!/^-[LP]+$/.test(word)) return null;
+    for (let charIndex = 1; charIndex < word.length; charIndex++) {
+      physical = word[charIndex] === "P";
+    }
+  }
+  if (index !== words.length - 1) return null;
+  const target = words[index];
   if (!target || target === "-" || target.startsWith("~")) return null;
-  const slashed = target.replaceAll("\\", "/");
-  if (slashed.startsWith("/")) return preserveParentRawPath(slashed);
+  return { physical, target };
+}
+
+function nextDirPrefixAfterCd(dirPrefix: string | null, words: readonly string[], cwd?: string): string | null {
+  const parsed = parseCdInvocation(words);
+  if (!parsed) return null;
+  const slashed = parsed.target.replaceAll("\\", "/");
+  if (parsed.physical) {
+    if (!cwd) return null;
+    const rawPhysical = slashed.startsWith("/")
+      ? preserveParentRawPath(slashed)
+      : dirPrefix === null
+        ? null
+        : dirPrefix.startsWith("/") || /^[A-Za-z]:\//.test(dirPrefix)
+          ? `${dirPrefix.replace(/\/+$/, "") || "/"}/${slashed}`
+          : `${cwd.replace(/\/+$/, "") || "/"}/${joinDirPrefix(dirPrefix, slashed)}`;
+    if (!rawPhysical) return null;
+    try {
+      return realpathSync.native(rawPhysical).replaceAll("\\", "/");
+    } catch {
+      return null;
+    }
+  }
+  if (slashed.startsWith("/")) return collapseLexicalAbsolutePath(slashed);
   const next = slashed.replace(/\/+$/, "");
   if (!next || next === ".") return dirPrefix;
   if (dirPrefix === null) return null;
-  return joinDirPrefix(dirPrefix, next);
+  if (dirPrefix.startsWith("/") || /^[A-Za-z]:\//.test(dirPrefix)) {
+    return collapseLexicalAbsolutePath(`${dirPrefix.replace(/\/+$/, "") || "/"}/${next}`);
+  }
+  return collapseLogicalRelativeSegments(dirPrefix, next);
 }
+
+const KNOWN_CAT_SHORT_FLAGS = /^-[benstuvAET]+$/;
+const KNOWN_CAT_LONG_FLAGS = new Set([
+  "--show-all",
+  "--number-nonblank",
+  "--show-ends",
+  "--number",
+  "--squeeze-blank",
+  "--show-tabs",
+  "--show-nonprinting",
+]);
 
 function catOperands(words: readonly string[]): string[] {
   const operands: string[] = [];
@@ -433,8 +532,12 @@ function catOperands(words: readonly string[]): string[] {
       endOfOptions = true;
       continue;
     }
-    if (!endOfOptions && word.startsWith("-")) continue;
-    if (!word || word === "-") continue;
+    if (!endOfOptions && word.startsWith("-")) {
+      if (word === "-") continue;
+      if (KNOWN_CAT_SHORT_FLAGS.test(word) || KNOWN_CAT_LONG_FLAGS.has(word)) continue;
+      return [];
+    }
+    if (!word) continue;
     operands.push(word);
   }
   return operands;
@@ -927,7 +1030,7 @@ function completeShellInspectionPaths(
           dirPrefix = null;
           conditionalCd = true;
         } else {
-          dirPrefix = nextDirPrefixAfterCd(dirPrefix, words);
+          dirPrefix = nextDirPrefixAfterCd(dirPrefix, words, cwd);
           conditionalCd = isConditionalStatement;
         }
         continue;
@@ -961,7 +1064,7 @@ function shellReadInspectionPaths(
     const words = shellWords(segment);
     if (!words || words.length === 0) continue;
     if (words[0] === "cd") {
-      dirPrefix = nextDirPrefixAfterCd(dirPrefix, words);
+      dirPrefix = nextDirPrefixAfterCd(dirPrefix, words, cwd);
       continue;
     }
     addShellSegmentReadPaths(
@@ -997,7 +1100,7 @@ export function addVinciSourceOwnershipCandidates(paths: readonly string[], cwd?
 }
 
 export function recordVinciSourceInspection(path: string, cwd?: string): void {
-  const inspected = normalizeOwnershipPath(path, cwd);
+  const inspected = normalizeReadToolOwnershipPath(path, cwd);
   if (!inspected) return;
   store.successfulFileInspections.push(inspected);
   if (store.successfulFileInspections.length > 24) store.successfulFileInspections.shift();
@@ -1041,9 +1144,20 @@ function hasUnquotedShellMetaOrExpansion(text: string): boolean {
 function isSilentCdInvocation(words: readonly string[]): boolean {
   if (words[0] !== "cd") return false;
   if (words.length === 1) return true;
-  if (words.length === 2) return !words[1].startsWith("-");
-  if (words.length === 3 && words[1] === "--") return words[2] !== "-";
-  return false;
+  if (parseCdInvocation(words)) return true;
+  let index = 1;
+  for (; index < words.length; index++) {
+    const word = words[index];
+    if (word === "--") {
+      index++;
+      break;
+    }
+    if (!word.startsWith("-") || word === "-") break;
+    if (!/^-[LP]+$/.test(word)) return false;
+  }
+  if (index === words.length) return true;
+  if (index !== words.length - 1) return false;
+  return words[index].startsWith("~");
 }
 
 function isGuaranteedSilentSegment(segment: string, depth = 0): boolean {

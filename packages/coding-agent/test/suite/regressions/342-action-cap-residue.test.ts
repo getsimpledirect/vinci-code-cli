@@ -3252,7 +3252,8 @@ describe("Issue #342: action-cap residue regressions", () => {
 				expect(pendingVinciSourceOwnershipPaths()).toEqual(["src/app.mjs"]);
 			}
 
-			expect(isPendingVinciSourceOwnershipInspection("read", { path: "src/link/../app.mjs" }, repo)).toBe(false);
+			expect(isPendingVinciSourceOwnershipInspection("read", { path: "src/link/app.mjs" }, repo)).toBe(false);
+			expect(isPendingVinciSourceOwnershipInspection("read", { path: "src/link/../app.mjs" }, repo)).toBe(true);
 
 			// Real non-symlink subdir with .. resolves cleanly to src/app.mjs and clears ownership.
 			const validCmd = { command: "cd src/real_sub && sed -n '1p' ../app.mjs" };
@@ -3263,6 +3264,141 @@ describe("Issue #342: action-cap residue regressions", () => {
 				.map((p) => p.text)
 				.join("\n");
 			await f.result("bash", validCmd, validOut, false, validRes.details);
+			expect(pendingVinciSourceOwnershipPaths()).toEqual([]);
+		} finally {
+			resetVinciSourceOwnership();
+			rmSync(repo, { recursive: true, force: true });
+			rmSync(outsideParent, { recursive: true, force: true });
+		}
+	});
+
+	it("(r18-F1/F2/F3/F4) blocks mixed sed '=', separates logical vs cd -P, aligns read lexical '..', and rejects unknown cat flags", async () => {
+		resetVinciSourceOwnership();
+		const repo = createDisposableGitRepo();
+		const outsideParent = mkdtempSync(join(tmpdir(), "outside-ownership-r18-"));
+		const outsideSub = join(outsideParent, "sub");
+		tempDirs.push(repo, outsideParent);
+		mkdirSync(outsideSub, { recursive: true });
+		mkdirSync(join(repo, "src", "real_sub"), { recursive: true });
+		writeFileSync(join(repo, "src", "app.mjs"), "export const ownerTarget = true;\n", "utf8");
+		writeFileSync(join(outsideParent, "app.mjs"), "export const outsideParentDecoy = true;\n", "utf8");
+		writeFileSync(join(outsideSub, "app.mjs"), "export const outsideSubDecoy = true;\n", "utf8");
+		symlinkSync(outsideSub, join(repo, "src", "link"));
+		try {
+			const f = createLoopbreakFixture(repo, { extraExtensions: [scope] });
+			await f.start("Fix src/app.mjs");
+			const bashTool = createBashTool(repo);
+			const readTool = createReadTool(repo);
+
+			// F1: Mixed `1=;2p` prints line number "1" on 1-line file without showing source text.
+			expect(isReadOnlySedScript("1=;2p")).toBe(true);
+			expect(isReadOnlySedScript("1=;2p", { requireSourcePrint: true })).toBe(false);
+			addVinciSourceOwnershipCandidates(["src/app.mjs"], repo);
+			const mixedSed = { command: "sed -n '1=;2p' src/app.mjs" };
+			expect(isPendingVinciSourceOwnershipInspection("bash", mixedSed, repo)).toBe(false);
+			const mixedRes = await bashTool.execute("bash-r18-f1", mixedSed);
+			const mixedOut = mixedRes.content
+				.filter((p): p is { type: "text"; text: string } => p.type === "text")
+				.map((p) => p.text)
+				.join("\n");
+			await f.result("bash", mixedSed, mixedOut, false, mixedRes.details);
+			expect(pendingVinciSourceOwnershipPaths()).toEqual(["src/app.mjs"]);
+
+			// F4: Unknown cat options (--help / --version) never credit trailing operands even when exiting 0 (GNU cat behavior).
+			const fakeBin = mkdtempSync(join(tmpdir(), "fake-gnu-cat-"));
+			tempDirs.push(fakeBin);
+			writeFileSync(
+				join(fakeBin, "cat"),
+				'#!/bin/sh\nfor arg in "$@"; do\n  case "$arg" in\n    --help|--version) printf "Usage: cat [OPTION]... [FILE]...\\n"; exit 0 ;;\n  esac\ndone\nexec /bin/cat "$@"\n',
+				"utf8",
+			);
+			chmodSync(join(fakeBin, "cat"), 0o755);
+			const prevPath = process.env.PATH;
+			process.env.PATH = `${fakeBin}:${prevPath ?? ""}`;
+			try {
+				for (const cmdStr of ["cat --help src/app.mjs", "cat --version src/app.mjs"]) {
+					const catFlagCmd = { command: cmdStr };
+					expect(isPendingVinciSourceOwnershipInspection("bash", catFlagCmd, repo)).toBe(false);
+					const r = await bashTool.execute(`bash-r18-f4-${cmdStr}`, catFlagCmd);
+					const outText = r.content
+						.filter((p): p is { type: "text"; text: string } => p.type === "text")
+						.map((p) => p.text)
+						.join("\n");
+					await f.result("bash", catFlagCmd, outText, false, r.details);
+					expect(pendingVinciSourceOwnershipPaths()).toEqual(["src/app.mjs"]);
+				}
+			} finally {
+				if (prevPath === undefined) delete process.env.PATH;
+				else process.env.PATH = prevPath;
+			}
+
+			// F2: Physical `cd -P` resolves symlinks before '..' and never clears src/app.mjs.
+			for (const cmdStr of ["cd -P src/link/.. && cat app.mjs", "cd -P src/link && cd .. && cat app.mjs"]) {
+				const physCmd = { command: cmdStr };
+				expect(isPendingVinciSourceOwnershipInspection("bash", physCmd, repo)).toBe(false);
+				const r = await bashTool.execute(`bash-r18-f2-phys-${cmdStr}`, physCmd);
+				const outText = r.content
+					.filter((p): p is { type: "text"; text: string } => p.type === "text")
+					.map((p) => p.text)
+					.join("\n");
+				await f.result("bash", physCmd, outText, false, r.details);
+				expect(pendingVinciSourceOwnershipPaths()).toEqual(["src/app.mjs"]);
+			}
+
+			// F2: Logical bash default `cd` / `cd -L` strips `src/link/..` -> `src/` and clears src/app.mjs.
+			for (const cmdStr of [
+				"cd src/link/.. && sed -n '1p' app.mjs",
+				"cd src/link && cd .. && sed -n '1p' app.mjs",
+				"cd -L src/link/.. && cat app.mjs",
+			]) {
+				resetVinciSourceOwnership();
+				addVinciSourceOwnershipCandidates(["src/app.mjs"], repo);
+				const logCmd = { command: cmdStr };
+				expect(isPendingVinciSourceOwnershipInspection("bash", logCmd, repo)).toBe(true);
+				const r = await bashTool.execute(`bash-r18-f2-log-${cmdStr}`, logCmd);
+				const outText = r.content
+					.filter((p): p is { type: "text"; text: string } => p.type === "text")
+					.map((p) => p.text)
+					.join("\n");
+				await f.result("bash", logCmd, outText, false, r.details);
+				expect(pendingVinciSourceOwnershipPaths()).toEqual([]);
+			}
+
+			// F3: Node `read` resolves `src/link/app.mjs` outside repo (does not clear) vs lexical `src/link/../app.mjs` inside repo (does clear).
+			resetVinciSourceOwnership();
+			addVinciSourceOwnershipCandidates(["src/app.mjs"], repo);
+			const outsideRead = { path: "src/link/app.mjs" };
+			expect(isPendingVinciSourceOwnershipInspection("read", outsideRead, repo)).toBe(false);
+			const outsideReadRes = await readTool.execute("read-r18-outside", outsideRead);
+			const outsideReadOut = outsideReadRes.content
+				.filter((p): p is { type: "text"; text: string } => p.type === "text")
+				.map((p) => p.text)
+				.join("\n");
+			await f.result("read", outsideRead, outsideReadOut, false, outsideReadRes.details);
+			expect(pendingVinciSourceOwnershipPaths()).toEqual(["src/app.mjs"]);
+
+			const lexicalRead = { path: "src/link/../app.mjs" };
+			expect(isPendingVinciSourceOwnershipInspection("read", lexicalRead, repo)).toBe(true);
+			const lexicalReadRes = await readTool.execute("read-r18-lexical", lexicalRead);
+			const lexicalReadOut = lexicalReadRes.content
+				.filter((p): p is { type: "text"; text: string } => p.type === "text")
+				.map((p) => p.text)
+				.join("\n");
+			expect(lexicalReadOut).toContain("ownerTarget = true");
+			await f.result("read", lexicalRead, lexicalReadOut, false, lexicalReadRes.details);
+			expect(pendingVinciSourceOwnershipPaths()).toEqual([]);
+
+			// F4: Recognized `cat -n` still clears ownership cleanly.
+			resetVinciSourceOwnership();
+			addVinciSourceOwnershipCandidates(["src/app.mjs"], repo);
+			const catNum = { command: "cat -n src/app.mjs" };
+			expect(isPendingVinciSourceOwnershipInspection("bash", catNum, repo)).toBe(true);
+			const catNumRes = await bashTool.execute("bash-r18-cat-n", catNum);
+			const catNumOut = catNumRes.content
+				.filter((p): p is { type: "text"; text: string } => p.type === "text")
+				.map((p) => p.text)
+				.join("\n");
+			await f.result("bash", catNum, catNumOut, false, catNumRes.details);
 			expect(pendingVinciSourceOwnershipPaths()).toEqual([]);
 		} finally {
 			resetVinciSourceOwnership();
