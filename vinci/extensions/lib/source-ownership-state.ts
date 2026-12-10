@@ -193,7 +193,7 @@ function joinDirPrefix(dirPrefix: string, target: string): string {
 }
 
 function resolveReadToolTarget(rawPath: string, cwd?: string): string {
-  const normalizedSpaces = rawPath.replace(/[\u00A0\u2000-\u200B\u202F\u205F\u3000]/g, " ");
+  const normalizedSpaces = rawPath.replace(/[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g, " ");
   const stripped = normalizedSpaces.startsWith("@") ? normalizedSpaces.slice(1) : normalizedSpaces;
   const slashed = stripped.replaceAll("\\", "/");
   if (!slashed) return "";
@@ -494,7 +494,9 @@ function nextDirPrefixAfterCd(dirPrefix: string | null, words: readonly string[]
         ? null
         : dirPrefix.startsWith("/") || /^[A-Za-z]:\//.test(dirPrefix)
           ? `${dirPrefix.replace(/\/+$/, "") || "/"}/${slashed}`
-          : `${cwd.replace(/\/+$/, "") || "/"}/${joinDirPrefix(dirPrefix, slashed)}`;
+          : dirPrefix
+            ? `${cwd.replace(/\/+$/, "") || "/"}/${dirPrefix.replace(/\/+$/, "")}/${slashed}`
+            : `${cwd.replace(/\/+$/, "") || "/"}/${slashed}`;
     if (!rawPhysical) return null;
     try {
       return realpathSync.native(rawPhysical).replaceAll("\\", "/");
@@ -537,7 +539,7 @@ function catOperands(words: readonly string[]): string[] {
       if (KNOWN_CAT_SHORT_FLAGS.test(word) || KNOWN_CAT_LONG_FLAGS.has(word)) continue;
       return [];
     }
-    if (!word) continue;
+    if (!word || word === "-") continue;
     operands.push(word);
   }
   return operands;

@@ -853,7 +853,7 @@ export default function (pi: ExtensionAPI) {
     const resultTruncated = toolResultIsTruncated(event);
     if (!event.isError && !resultTruncated && event.toolName === "read") {
       const rawPath = String(input.path ?? input.file_path ?? "");
-      const readTarget = rawPath.replace(/[\u00A0\u2000-\u200B\u202F\u205F\u3000]/g, " ").replace(/^@/, "");
+      const readTarget = rawPath.replace(/[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g, " ").replace(/^@/, "");
       const path = normalizedProjectPath(readTarget, ctx.cwd);
       if (path && !INSTALLED_DEPENDENCY.test(path)) recordVinciSourceInspection(rawPath, ctx.cwd);
     } else if (!event.isError && !resultTruncated && event.toolName === "bash") {

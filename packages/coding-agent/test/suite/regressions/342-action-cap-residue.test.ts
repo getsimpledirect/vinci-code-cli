@@ -3400,6 +3400,55 @@ describe("Issue #342: action-cap residue regressions", () => {
 				.join("\n");
 			await f.result("bash", catNum, catNumOut, false, catNumRes.details);
 			expect(pendingVinciSourceOwnershipPaths()).toEqual([]);
+
+			// R19 F1: `cd sub && cd -P .` preserves `sub` before resolving physical cwd; never falls back to checkout root.
+			mkdirSync(join(repo, "sub", "src"), { recursive: true });
+			writeFileSync(join(repo, "sub", "src", "app.mjs"), "export const subTarget = true;\n", "utf8");
+			resetVinciSourceOwnership();
+			addVinciSourceOwnershipCandidates(["src/app.mjs"], repo);
+			const cdDotCmd = { command: "cd sub && cd -P . && cat src/app.mjs" };
+			expect(isPendingVinciSourceOwnershipInspection("bash", cdDotCmd, repo)).toBe(false);
+			const cdDotRes = await bashTool.execute("bash-r19-cd-p-dot", cdDotCmd);
+			const cdDotOut = cdDotRes.content
+				.filter((p): p is { type: "text"; text: string } => p.type === "text")
+				.map((p) => p.text)
+				.join("\n");
+			expect(cdDotOut).toContain("subTarget = true");
+			await f.result("bash", cdDotCmd, cdDotOut, false, cdDotRes.details);
+			expect(pendingVinciSourceOwnershipPaths()).toEqual(["src/app.mjs"]);
+
+			// R19 F2: `cat -- -` still treats `-` after `--` as stdin, never clearing a pending `src/-` checkpoint.
+			writeFileSync(join(repo, "src", "-"), "export const dashFile = true;\n", "utf8");
+			writeFileSync(join(repo, "src", "other.mjs"), "export const otherFile = true;\n", "utf8");
+			resetVinciSourceOwnership();
+			addVinciSourceOwnershipCandidates(["src/-"], repo);
+			const catDashCmd = { command: "cd src && printf 'stdin-ignored\\n' | cat -- - other.mjs" };
+			expect(isPendingVinciSourceOwnershipInspection("bash", catDashCmd, repo)).toBe(false);
+			const catDashRes = await bashTool.execute("bash-r19-cat-dash", catDashCmd);
+			const catDashOut = catDashRes.content
+				.filter((p): p is { type: "text"; text: string } => p.type === "text")
+				.map((p) => p.text)
+				.join("\n");
+			await f.result("bash", catDashCmd, catDashOut, false, catDashRes.details);
+			expect(pendingVinciSourceOwnershipPaths()).toEqual(["src/-"]);
+
+			// R19 F3: U+200B zero-width space is preserved identically to `read` (`paths.ts:7`), not mapped to ASCII space.
+			const zwspRel = "src/a\u200Bb.ts";
+			const spaceRel = "src/a b.ts";
+			writeFileSync(join(repo, zwspRel), "export const zwsp = 1;\n", "utf8");
+			writeFileSync(join(repo, spaceRel), "export const space = 1;\n", "utf8");
+			resetVinciSourceOwnership();
+			addVinciSourceOwnershipCandidates([spaceRel], repo);
+			const zwspRead = { path: `@${zwspRel}` };
+			expect(isPendingVinciSourceOwnershipInspection("read", zwspRead, repo)).toBe(false);
+			const zwspReadRes = await readTool.execute("read-r19-zwsp", zwspRead);
+			const zwspReadOut = zwspReadRes.content
+				.filter((p): p is { type: "text"; text: string } => p.type === "text")
+				.map((p) => p.text)
+				.join("\n");
+			expect(zwspReadOut).toContain("zwsp = 1");
+			await f.result("read", zwspRead, zwspReadOut, false, zwspReadRes.details);
+			expect(pendingVinciSourceOwnershipPaths()).toEqual([spaceRel]);
 		} finally {
 			resetVinciSourceOwnership();
 			rmSync(repo, { recursive: true, force: true });
