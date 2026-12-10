@@ -244,7 +244,7 @@ function bashTokensLookMutating(tokens: readonly ParsedShellToken[]): boolean {
     return !isPureUniqOperands(
       tokens.map((token) => ({
         value: token.word,
-        hasShellGlobOrContext: token.hasUnquotedGlob,
+        hasShellGlobOrContext: token.hasShellContext || token.hasUnquotedGlob,
       })),
     );
   }

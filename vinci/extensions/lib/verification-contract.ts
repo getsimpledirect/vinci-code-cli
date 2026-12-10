@@ -819,12 +819,54 @@ function stripSharedTrailingFdRedirect(command: string): string {
  * command or process substitution and here-docs (not deterministically re-runnable), and any joiner
  * other than `&&` (`||` and `;` run regardless of failure, so the chain proves less than it looks).
  */
+export function chainHasSourcedSegment(command: string): boolean {
+	const stripped = stripSharedTrailingFdRedirect(command.trim());
+	if (!stripped) return false;
+	const tokens = sharedCommandTokens(stripped);
+	if (!tokens || tokens.length === 0) return false;
+	const segments: string[][] = [];
+	let cur: string[] = [];
+	for (const token of tokens) {
+		if (token.kind === "operator") {
+			segments.push(cur);
+			cur = [];
+		} else {
+			cur.push(token.value);
+		}
+	}
+	segments.push(cur);
+	for (const words of segments) {
+		let idx = 0;
+		while (idx < words.length && (/^[A-Za-z_][A-Za-z0-9_]*=/.test(words[idx]!) || words[idx] === "!")) {
+			idx++;
+		}
+		while (idx < words.length) {
+			const w = words[idx];
+			if (w === "builtin") {
+				idx += words[idx + 1] === "--" ? 2 : 1;
+				continue;
+			}
+			if (w === "command") {
+				idx++;
+				while (idx < words.length && words[idx] === "-p") idx++;
+				if (words[idx] === "--") idx++;
+				continue;
+			}
+			break;
+		}
+		const exe = words[idx];
+		if (exe === "source" || exe === ".") return true;
+	}
+	return false;
+}
+
 export function isReplayableChainCommand(command: string): boolean {
 	const stripped = stripSharedTrailingFdRedirect(command.trim());
 	if (!stripped) return false;
 	const tokens = sharedCommandTokens(stripped);
 	if (!tokens || tokens.length === 0) return false;
 	if (tokens.some((token) => token.kind === "word" && token.hasShellContext)) return false;
+	if (chainHasSourcedSegment(stripped)) return false;
 	const operators = tokens.filter((token): token is SharedCommandOperator => token.kind === "operator");
 	if (operators.length === 0) return false;
 	if (operators.some((operator) => operator.value !== "&&")) return false;

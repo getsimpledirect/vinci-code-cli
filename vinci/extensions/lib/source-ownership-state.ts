@@ -813,6 +813,7 @@ function safeAndChainSegments(command: string): string[] | undefined {
 export interface ParsedShellToken {
   word: string;
   hasUnquotedGlob: boolean;
+  hasShellContext: boolean;
   hadQuoteOrEscape: boolean;
   isAssignment: boolean;
 }
@@ -832,7 +833,7 @@ export function resetAnsiCUnicodeProbeCacheForTests(): void {
   getAnsiCProbeCache().clear();
 }
 
-function sanitizedShellProbeEnv(environment: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+export function sanitizedShellProbeEnv(environment: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   const env = { ...environment };
   for (const key of Object.keys(env)) {
     if (
@@ -987,6 +988,7 @@ export function parseShellTokens(segment: string): ParsedShellToken[] | undefine
   let token = "";
   let hasToken = false;
   let hasUnquotedGlob = false;
+  let hasShellContext = false;
   let hadQuoteOrEscape = false;
   let isAssignment = false;
   let quote: "'" | '"' | null = null;
@@ -994,6 +996,7 @@ export function parseShellTokens(segment: string): ParsedShellToken[] | undefine
     token = "";
     hasToken = false;
     hasUnquotedGlob = false;
+    hasShellContext = false;
     hadQuoteOrEscape = false;
     isAssignment = false;
   };
@@ -1012,7 +1015,15 @@ export function parseShellTokens(segment: string): ParsedShellToken[] | undefine
           continue;
         }
         token += character;
-      } else token += character;
+      } else {
+        if (
+          quote === '"' &&
+          (character === "`" || (character === "$" && segment[index + 1] === "("))
+        ) {
+          hasShellContext = true;
+        }
+        token += character;
+      }
       continue;
     }
     if (character === "$" && index + 1 < segment.length && segment[index + 1] === "'") {
@@ -1063,12 +1074,16 @@ export function parseShellTokens(segment: string): ParsedShellToken[] | undefine
       continue;
     }
     if (character === " " || character === "\t" || character === "\n") {
-      if (hasToken) tokens.push({ word: token, hasUnquotedGlob, hadQuoteOrEscape, isAssignment });
+      if (hasToken) tokens.push({ word: token, hasUnquotedGlob, hasShellContext, hadQuoteOrEscape, isAssignment });
       resetWord();
       continue;
     }
     if (character === "*" || character === "?" || character === "[") {
       hasUnquotedGlob = true;
+      hasShellContext = true;
+    }
+    if (character === "$" || character === "`" || character === "~" || character === "{" || character === "}") {
+      hasShellContext = true;
     }
     if (
       character === "=" &&
@@ -1083,7 +1098,7 @@ export function parseShellTokens(segment: string): ParsedShellToken[] | undefine
     token += character;
   }
   if (quote) return undefined;
-  if (hasToken) tokens.push({ word: token, hasUnquotedGlob, hadQuoteOrEscape, isAssignment });
+  if (hasToken) tokens.push({ word: token, hasUnquotedGlob, hasShellContext, hadQuoteOrEscape, isAssignment });
   return tokens;
 }
 
@@ -1790,7 +1805,13 @@ function addShellSegmentReadPaths(
   tokens?: readonly ParsedShellToken[],
 ): void {
   const effectiveTokens = tokens ? stripLeadingAssignments(tokens) : undefined;
-  if (tokens && effectiveTokens && tokens.slice(0, tokens.length - effectiveTokens.length).some((t) => t.word.startsWith("IFS="))) {
+  if (
+    tokens &&
+    effectiveTokens &&
+    tokens
+      .slice(0, tokens.length - effectiveTokens.length)
+      .some((t) => /^(?:IFS|PATH|LD_[^=]*|DYLD_[^=]*|ENV|BASH_ENV)=/.test(t.word))
+  ) {
     return;
   }
   const effectiveWords = effectiveTokens ? effectiveTokens.map((t) => t.word) : words;
@@ -1845,7 +1866,12 @@ function unwrapBuiltinTokens(
     if (w === "builtin") {
       let next = idx + 1;
       if (tokens[next]?.word === "--") next++;
-      if (next < tokens.length && (targetBuiltins.has(tokens[next].word) || tokens[next].word === "builtin")) {
+      if (
+        next < tokens.length &&
+        (targetBuiltins.has(tokens[next].word) ||
+          tokens[next].word === "builtin" ||
+          tokens[next].word === "command")
+      ) {
         idx = next;
         continue;
       }

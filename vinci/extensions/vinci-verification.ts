@@ -63,7 +63,7 @@ import {
   type VinciVerificationClass,
   type VinciVerificationState,
 } from "./lib/verification-state.ts";
-import { isReplayableChainCommand } from "./lib/verification-contract.ts";
+import { chainHasSourcedSegment, isReplayableChainCommand } from "./lib/verification-contract.ts";
 import { setVinciContinuationPending } from "./lib/ui-state.ts";
 import {
   setVinciVerificationDisabledForSession,
@@ -2790,6 +2790,7 @@ export default function (pi: ExtensionAPI) {
       const current = getVinciVerificationState();
       if (current.variant !== "normal") return false;
       if (current.status !== "failed" && current.status !== "stale") return false;
+      if (chainHasSourcedSegment(command)) return false;
       const identity = current.requiredCommandKey || current.commandKey || "";
       return (
         Boolean(identity) &&
@@ -2837,6 +2838,7 @@ export default function (pi: ExtensionAPI) {
     const identityMatchesLatch =
       Boolean(latchedIdentity) &&
       !unattributable &&
+      !chainHasSourcedSegment(command) &&
       (() => {
         const current = getVinciVerificationState();
         return current.variant !== "normal" ||

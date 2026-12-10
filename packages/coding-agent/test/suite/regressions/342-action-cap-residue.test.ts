@@ -19,11 +19,13 @@ import {
 	pendingVinciSourceOwnershipPaths,
 	resetAnsiCUnicodeProbeCacheForTests,
 	resetVinciSourceOwnership,
+	sanitizedShellProbeEnv,
 	splitQuotedShellSegments,
 } from "../../../../../vinci/extensions/lib/source-ownership-state.ts";
 import { getVinciTaskOutcome, setVinciTaskOutcome } from "../../../../../vinci/extensions/lib/task-outcome.ts";
 import {
 	getVinciVerificationState,
+	hydrateVinciVerificationState,
 	recordVinciMutation,
 	recordVinciVerification,
 	recordVinciVerificationRecovery,
@@ -38,7 +40,10 @@ import renderExtension from "../../../../../vinci/extensions/vinci-render.ts";
 import scope from "../../../../../vinci/extensions/vinci-scope.ts";
 import todo from "../../../../../vinci/extensions/vinci-todo.ts";
 import { bashLooksMutating } from "../../../../../vinci/extensions/vinci-undo.ts";
-import verification, { isBenignPreparationSegment } from "../../../../../vinci/extensions/vinci-verification.ts";
+import verification, {
+	isBenignPreparationSegment,
+	isPipeFilteredDirectVerifier,
+} from "../../../../../vinci/extensions/vinci-verification.ts";
 import type { ToolDefinition } from "../../../src/core/extensions/types.ts";
 import { createBashTool } from "../../../src/core/tools/bash.ts";
 import { createEditTool } from "../../../src/core/tools/edit.ts";
@@ -4432,6 +4437,13 @@ describe("PR #346 R28 regressions", () => {
 					: "cat <<$\\\n'\\u0041END'\nhello\n\\u0041END\ncat owner.ts",
 			];
 			for (const probeCmd of probeCases) {
+				// Direct verification that sanitizedShellProbeEnv strips BASH_ENV before bash -c executes it.
+				const sanitizedEnv = sanitizedShellProbeEnv({ ...process.env, BASH_ENV: bashEnvHook, ENV: bashEnvHook });
+				expect(sanitizedEnv.BASH_ENV).toBeUndefined();
+				expect(sanitizedEnv.ENV).toBeUndefined();
+				execFileSync("bash", ["--noprofile", "--norc", "-c", "true"], { env: sanitizedEnv, stdio: "ignore" });
+				expect(existsSync(bashEnvMarker), `${probeCmd} sanitized bash -c`).toBe(false);
+
 				// Positive control without customShellUsed must credit owner.ts.
 				resetVinciSourceOwnership();
 				addVinciSourceOwnershipCandidates(["owner.ts"]);
@@ -4473,11 +4485,12 @@ describe("PR #346 R28 regressions", () => {
 		expect(bashLooksMutating("sed -e 's/a/b/g' owner.ts")).toBe(false);
 		expect(bashLooksMutating("awk '{print}' owner.ts")).toBe(false);
 
-		// r35-F1..F5: unquoted globs in cap-guard & uniq filter, source/. removed from benign prep,
-		// wrapped builtin exit / assignment-prefixed cd, multi-heredoc body lone quote before unicode delim,
-		// and macOS sed -l -i + sed script writes + sort/uniq output-file writes in bashLooksMutating.
-		// F1: unquoted globs rejected on uniq pipe filters in cap-guard & verification.
+		// r35/r36-F1..F5: independent glob guards, source/. never clearing a failed latch,
+		// nested builtin+command wrappers & PATH= assignments before cat, multi-heredoc positive/negative
+		// controls matching platform bash Unicode support, and unquoted variable expansion in uniq /undo.
+		// F1: independently cover BOTH vinci-verification uniq glob filter AND vinci-loopbreak cap syntax check.
 		for (const globUniqCmd of ["npm test | uniq *.log", "npm test | uniq -c ?.log", "npm test | uniq [ab].log"]) {
+			expect(isPipeFilteredDirectVerifier(globUniqCmd), globUniqCmd).toBe(false);
 			resetVinciVerificationState();
 			const globRepo = createDisposableGitRepo();
 			tempDirs.push(globRepo);
@@ -4493,8 +4506,26 @@ describe("PR #346 R28 regressions", () => {
 			expect(attempt?.block, globUniqCmd).toBe(true);
 			expect(attempt?.vinciActionLimitStop, globUniqCmd).toBeDefined();
 		}
+		{
+			const capOnlyGlobCmd = "npm test foo*.test.ts | head -n 5";
+			expect(isPipeFilteredDirectVerifier(capOnlyGlobCmd)).toBe(true);
+			resetVinciVerificationState();
+			const globRepo = createDisposableGitRepo();
+			tempDirs.push(globRepo);
+			const fGlob = createLoopbreakFixture(globRepo);
+			await fGlob.start("Fix bug safely");
+			recordVinciVerification("tsc", true, "passed", false, "static", "tsc", false, globRepo);
+			for (let i = 1; i <= TURN_CALL_CEILING + 1; i++) {
+				await fGlob.call("edit", { path: `r36-cap-glob-${i}.ts`, edits: [{ oldText: "a", newText: "b" }] });
+			}
+			const capBlocked = (await fGlob.call("bash", { command: capOnlyGlobCmd })) as
+				| { block?: boolean; vinciActionLimitStop?: unknown }
+				| undefined;
+			expect(capBlocked?.block).toBe(true);
+			expect(capBlocked?.vinciActionLimitStop).toBeDefined();
+		}
 
-		// F2: `source` and `.` in `&&` chains are NOT benign preparation (sourced script could `exit 0`).
+		// F2: `source` / `.` in `&&` chains never create a replayable latch and cannot clear a failed latch on retry.
 		for (const sourceCmd of ["source setup.sh && npm test", ". ./env.sh && npm test"]) {
 			expect(isBenignPreparationSegment(sourceCmd.split("&&")[0].trim()), sourceCmd).toBe(false);
 			resetVinciVerificationState();
@@ -4505,13 +4536,38 @@ describe("PR #346 R28 regressions", () => {
 			});
 			await fSrc.start("Fix bug safely");
 			await fSrc.call("bash", { command: sourceCmd });
-			await fSrc.result("bash", { command: sourceCmd }, "ok\n", false);
+			await fSrc.result("bash", { command: sourceCmd }, "FAIL suite\n", true);
 			expect(getVinciVerificationState().status, sourceCmd).not.toBe("passed");
+			// Retry with sourced script short-circuiting `exit 0` must not clear to passed.
+			await fSrc.call("bash", { command: sourceCmd });
+			await fSrc.result("bash", { command: sourceCmd }, "ok\n", false);
+			expect(getVinciVerificationState().status, `${sourceCmd} retry`).not.toBe("passed");
+
+			// Even if a matching failed latch already exists, `source`/`.` chain retry cannot clear it.
+			hydrateVinciVerificationState({
+				variant: "normal",
+				status: "failed",
+				checkClass: "behavioral",
+				command: sourceCmd,
+				commandKey: sourceCmd,
+				requiredCommand: sourceCmd,
+				requiredCommandKey: sourceCmd,
+				requiredSummary: "failed",
+				isReplayable: false,
+				summary: "failed",
+				outputFailed: true,
+				mutationRevision: 0,
+			} as never);
+			await fSrc.call("bash", { command: sourceCmd });
+			await fSrc.result("bash", { command: sourceCmd }, "ok\n", false);
+			expect(getVinciVerificationState().status, `${sourceCmd} hydrated retry`).not.toBe("passed");
 		}
 
-		// F3: wrapped `builtin exit 0` and `FOO=1 cd sub` in plain `&&` chains never falsely credit root owner.ts.
+		// F3: wrapped `builtin command exit 0`, `PATH=... cat`, and assignment-prefixed cd never falsely credit root owner.ts.
 		for (const r35NonCredit of [
 			"echo prefetched && builtin exit 0 && cat owner.ts",
+			"echo prefetched && builtin command exit 0 && cat owner.ts",
+			"echo prefetched && command builtin exit 0 && cat owner.ts",
 			"echo prefetched && FOO=1 exit 0 && cat owner.ts",
 			"FOO=1 cd sub && cat owner.ts",
 			"FOO=1 builtin cd sub && cat owner.ts",
@@ -4528,11 +4584,24 @@ describe("PR #346 R28 regressions", () => {
 			await fWrap.result("bash", { command: r35NonCredit }, execRes.output, execRes.isError);
 			expect(pendingVinciSourceOwnershipPaths(), r35NonCredit).toEqual(["owner.ts"]);
 		}
-
-		// F4: lone apostrophe in heredoc #1 body does not mask heredoc #2's ANSI-C unicode delimiter.
 		{
-			const multiHeredoc =
-				"cat <<EOF1\ndon't close quote here\nEOF1\ncat <<$'\\U00000041END'\nhello\nAEND\ncat owner.ts";
+			const pathPrefixedCmd = "PATH=/nonexistent:/bin cat owner.ts";
+			const fPath = createLoopbreakFixture(repo, {
+				beforeExtensions: [scope as unknown as (pi: never) => void],
+				extraCtx: { hasUI: false },
+			});
+			await fPath.start("Fix bug safely");
+			resetVinciSourceOwnership();
+			addVinciSourceOwnershipCandidates(["owner.ts"]);
+			await fPath.result("bash", { command: pathPrefixedCmd }, "spoofed output\n", false);
+			expect(pendingVinciSourceOwnershipPaths(), pathPrefixedCmd).toEqual(["owner.ts"]);
+		}
+
+		// F4: lone apostrophe in heredoc #1 body does not mask heredoc #2's ANSI-C unicode delimiter;
+		// positive control (default shell) credits while customShellUsed keeps pending.
+		{
+			const delim2 = bashSupportsUnicode ? "AEND" : "\\U00000041END";
+			const multiHeredoc = `cat <<EOF1\ndon't close quote here\nEOF1\ncat <<$'\\U00000041END'\nhello\n${delim2}\ncat owner.ts`;
 			const fMulti = createLoopbreakFixture(repo, {
 				beforeExtensions: [scope as unknown as (pi: never) => void],
 				extraCtx: { hasUI: false },
@@ -4540,13 +4609,18 @@ describe("PR #346 R28 regressions", () => {
 			await fMulti.start("Fix bug safely");
 			resetVinciSourceOwnership();
 			addVinciSourceOwnershipCandidates(["owner.ts"]);
+			await fMulti.result("bash", { command: multiHeredoc }, "hello\nexport const root = true;\n", false);
+			expect(pendingVinciSourceOwnershipPaths(), `${multiHeredoc} default shell`).toEqual([]);
+
+			resetVinciSourceOwnership();
+			addVinciSourceOwnershipCandidates(["owner.ts"]);
 			await fMulti.result("bash", { command: multiHeredoc }, "hello\nexport const root = true;\n", false, {
 				execution: { exitCode: 0, cwd: repo, originalCommand: false, nonOriginalReasons: ["shellPath"] },
 			});
-			expect(pendingVinciSourceOwnershipPaths(), multiHeredoc).toEqual(["owner.ts"]);
+			expect(pendingVinciSourceOwnershipPaths(), `${multiHeredoc} customShellUsed`).toEqual(["owner.ts"]);
 		}
 
-		// F5: macOS `sed -l -i`, `sed -li`, `sed` w/W/e/`-f` script writes, and `sort`/`uniq` output writes mark bashLooksMutating true.
+		// F5: macOS `sed -l -i`, `sed -li`, `sed` w/W/e/`-f` script writes, `sort`/`uniq` output writes, and unquoted var word splitting in `uniq` mark bashLooksMutating true.
 		expect(bashLooksMutating("sed -l -i '' 's/a/b/' owner.ts")).toBe(true);
 		expect(bashLooksMutating("sed -l -i 's/a/b/' owner.ts")).toBe(true);
 		expect(bashLooksMutating("sed -li 's/a/b/' owner.ts")).toBe(true);
@@ -4560,6 +4634,9 @@ describe("PR #346 R28 regressions", () => {
 		expect(bashLooksMutating("uniq in.txt out.txt")).toBe(true);
 		expect(bashLooksMutating("uniq - out.txt")).toBe(true);
 		expect(bashLooksMutating("uniq *.txt")).toBe(true);
+		expect(bashLooksMutating("uniq $FILES")).toBe(true);
+		expect(bashLooksMutating(["uniq ", "$", "{FILES}"].join(""))).toBe(true);
+		expect(bashLooksMutating('uniq "$FILES"')).toBe(false);
 		// Positive read-only controls for sort/uniq/sed.
 		expect(bashLooksMutating("sed -l '1p' owner.ts")).toBe(false);
 		expect(bashLooksMutating("sort -u owner.ts")).toBe(false);
