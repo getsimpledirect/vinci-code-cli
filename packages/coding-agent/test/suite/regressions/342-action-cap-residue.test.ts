@@ -3745,4 +3745,62 @@ describe("Issue #342: action-cap residue regressions", () => {
 		expect(observedMessageStarts).toEqual([{ inputSource: "interactive" }]);
 		expect(getVinciAutomationStop().stopped).toBe(false);
 	});
+
+	it("(r23-F1/F2/F3) preserves trailing NBSP filenames, stops on && exit 0, and rejects limit: 0 read checkpoints", async () => {
+		const repo = mkdtempSync(join(tmpdir(), "vinci-r23-"));
+		tempDirs.push(repo);
+		try {
+			mkdirSync(join(repo, "src"), { recursive: true });
+			writeFileSync(join(repo, "src/owner.ts"), "export const owner = 1;\nexport const two = 2;\nexport const three = 3;\n", "utf-8");
+			writeFileSync(join(repo, "src/owner.ts\u00A0"), "export const shadow = true;\n", "utf-8");
+			const realBash = createBashTool(repo);
+			const realRead = createReadTool(repo);
+			const f = createLoopbreakFixture(repo, { extraExtensions: [scope] });
+			await f.start("Fix src/owner.ts");
+
+			// r23-F1: trailing NBSP filename does not clear owner.ts checkpoint via shell trim or loopbreak repeat keys
+			resetVinciSourceOwnership();
+			addVinciSourceOwnershipCandidates(["src/owner.ts"], repo);
+			const nbspCatCmd = "cat src/owner.ts\u00A0";
+			const nbspRes = await realBash.execute("b1", { command: nbspCatCmd });
+			const nbspOut = nbspRes.content.filter((c) => c.type === "text").map((c) => c.text).join("\n");
+			await f.result("bash", { command: nbspCatCmd }, nbspOut, false, nbspRes.details);
+			expect(pendingVinciSourceOwnershipPaths()).toEqual(["src/owner.ts"]);
+
+			// Different trailing NBSP calls are not collapsed into one repeat key in loopbreak
+			const plainCall = { command: "git status" };
+			const nbspStatusCall = { command: "git status\u00A0" };
+			const r1 = await f.call("bash", plainCall);
+			expect(r1?.block).not.toBe(true);
+			await f.result("bash", plainCall, "fatal: not a git repository", true);
+			const r2 = await f.call("bash", nbspStatusCall);
+			expect(r2?.block).not.toBe(true);
+			await f.result("bash", nbspStatusCall, "fatal: not a git repository", true);
+
+			// r23-F2: `echo banner && exit 0 && cat src/owner.ts` must NOT credit src/owner.ts
+			resetVinciSourceOwnership();
+			addVinciSourceOwnershipCandidates(["src/owner.ts"], repo);
+			const earlyExitCmd = "echo banner && exit 0 && cat src/owner.ts";
+			const exitRes = await realBash.execute("b2", { command: earlyExitCmd });
+			const exitOut = exitRes.content.filter((c) => c.type === "text").map((c) => c.text).join("\n");
+			await f.result("bash", { command: earlyExitCmd }, exitOut, false, exitRes.details);
+			expect(pendingVinciSourceOwnershipPaths()).toEqual(["src/owner.ts"]);
+
+			// r23-F3: structured read with limit: 0 must NOT clear ownership checkpoint
+			const zeroRead = { path: "src/owner.ts", limit: 0 };
+			const zeroRes = await realRead.execute("r1", zeroRead);
+			const zeroOut = zeroRes.content.filter((c) => c.type === "text").map((c) => c.text).join("\n");
+			await f.result("read", zeroRead, zeroOut, false, zeroRes.details);
+			expect(pendingVinciSourceOwnershipPaths()).toEqual(["src/owner.ts"]);
+
+			// Positive control: full read clears ownership checkpoint
+			const fullRead = { path: "src/owner.ts" };
+			const fullRes = await realRead.execute("r2", fullRead);
+			const fullOut = fullRes.content.filter((c) => c.type === "text").map((c) => c.text).join("\n");
+			await f.result("read", fullRead, fullOut, false, fullRes.details);
+			expect(pendingVinciSourceOwnershipPaths()).toEqual([]);
+		} finally {
+			resetVinciSourceOwnership();
+		}
+	});
 });

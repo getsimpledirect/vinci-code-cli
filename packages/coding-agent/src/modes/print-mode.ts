@@ -251,8 +251,16 @@ export function printModeExitCode({
 			message: "The run ended without a final answer (provider or stream failure).",
 		};
 	}
-	if (lastMessage.stopReason === "error" || lastMessage.stopReason === "aborted") {
-		return { exitCode: 1, emitText: false, message: lastMessage.errorMessage || `Request ${lastMessage.stopReason}` };
+	if (lastMessage.stopReason === "error") {
+		return { exitCode: 1, emitText: false, message: lastMessage.errorMessage || "Request error" };
+	}
+	if (lastMessage.stopReason === "aborted") {
+		return {
+			// [vinci] Preserve blocked exit 3 when a deferred action/lookup cap stop aborted the final stream.
+			exitCode: headlessExitHint === 3 ? 3 : 1,
+			emitText: false,
+			message: lastMessage.errorMessage || "Request aborted",
+		};
 	}
 	if (lastMessage.stopReason === "length") {
 		return {

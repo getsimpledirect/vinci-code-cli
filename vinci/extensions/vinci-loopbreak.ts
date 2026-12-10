@@ -468,7 +468,7 @@ function isLoopbreakShellCommentStart(text: string, index: number): boolean {
   }
   if (prev < 0) return true;
   const ch = text[prev];
-  if (!/[\s;|&(){}]/.test(ch)) return false;
+  if (!/[ \t\n\r;|&(){}]/.test(ch)) return false;
   return countLoopbreakBackslashes(text, prev) % 2 === 0;
 }
 
@@ -550,7 +550,7 @@ function normalizeShellWhitespace(command: string): string {
       afterNewline = true;
       continue;
     }
-    if (/\s/.test(ch)) {
+    if (ch === " " || ch === "\t" || ch === "\r") {
       pendingSpace = true;
       continue;
     }
@@ -623,7 +623,7 @@ function readOnlyShellSegments(command: string): string[] | undefined {
     if (character === "|" || (character === "&" && command[index + 1] !== "&")) return undefined;
     if (character === ";") return undefined;
     if (character === "&" && command[index + 1] === "&") {
-      const segment = command.slice(start, index).trim();
+      const segment = command.slice(start, index).replace(/^[ \t\n\r]+|[ \t\n\r]+$/g, "");
       if (!segment) return undefined;
       segments.push(segment);
       index++;
@@ -631,7 +631,7 @@ function readOnlyShellSegments(command: string): string[] | undefined {
     }
   }
   if (quote) return undefined;
-  const segment = command.slice(start).trim();
+  const segment = command.slice(start).replace(/^[ \t\n\r]+|[ \t\n\r]+$/g, "");
   if (!segment) return undefined;
   segments.push(segment);
   return segments;
@@ -658,7 +658,7 @@ function shellWords(command: string): string[] | undefined {
       token += command[++index];
       continue;
     }
-    if (/\s/.test(character)) {
+    if (character === " " || character === "\t" || character === "\n" || character === "\r") {
       if (token) words.push(token);
       token = "";
       continue;
@@ -1514,7 +1514,7 @@ export default function (pi: ExtensionAPI) {
     // The compound-check streak follows every bash call, before any early return: a different
     // command (read-only ones included) starts a new streak; other tools leave it alone.
     if (tool === "bash") {
-      const streakKey = String((event.input as { command?: unknown } | undefined)?.command ?? "").trim();
+      const streakKey = normalizeShellWhitespace(String((event.input as { command?: unknown } | undefined)?.command ?? ""));
       if (streakKey !== compoundStreakKey) {
         compoundStreakKey = streakKey;
         compoundStreakBlocks = 0;

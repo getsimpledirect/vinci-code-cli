@@ -767,6 +767,33 @@ try {
       "queued continue still executes with fresh budget when two deferred turnstops fire across Run 1 + Run 2");
   });
 
+  await check("R23 F4 print and JSON exit 3 when deferred cap turnstop aborts final stream", async () => {
+    for (const mode of ["text", "json"]) {
+      const result = await withDeferredTurnstop(async (fireTurnstop) => {
+        const { session, faux } = await fixture({ withReceipt: true });
+        faux.setResponses([
+          exhaust({ writes: 29 }),
+          fauxAssistantMessage("Partial closing answer before deferred abort."),
+        ]);
+        let fired = false;
+        const unsubscribe = session.agent.subscribe((event) => {
+          if (!fired && event.type === "message_update" && event.assistantMessageEvent.type === "text_delta") {
+            fired = true;
+            fireTurnstop();
+          }
+        });
+        try {
+          const captured = await capturePrint(session, mode);
+          return { ...captured, fired };
+        } finally {
+          unsubscribe();
+        }
+      });
+      assert.equal(result.fired, true, `${mode}: deferred turnstop fired during closing answer`);
+      assert.equal(result.exitCode, 3, `${mode}: deferred cap abort returns exit 3`);
+    }
+  });
+
 } finally {
   rmSync(scratch, { recursive: true, force: true });
 }

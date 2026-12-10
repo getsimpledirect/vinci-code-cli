@@ -103,6 +103,10 @@ export function isReadOnlySedScript(script: string, options?: { requireSourcePri
   return commands > 0 && (!options?.requireSourcePrint || printedSource);
 }
 
+function trimAsciiShellWhitespace(text: string): string {
+  return text.replace(/^[ \t\n\r]+|[ \t\n\r]+$/g, "");
+}
+
 function toPlatformSlashes(value: string): string {
   return process.platform === "win32" ? value.replaceAll("\\", "/") : value;
 }
@@ -370,7 +374,7 @@ function safeAndChainSegments(command: string): string[] | undefined {
       return undefined;
     }
     if (character === "#" && isShellCommentStart(command, index)) {
-      const segment = command.slice(start, index).trim();
+      const segment = trimAsciiShellWhitespace(command.slice(start, index));
       while (index + 1 < command.length && command[index + 1] !== "\n") {
         index++;
       }
@@ -380,7 +384,7 @@ function safeAndChainSegments(command: string): string[] | undefined {
       return segments;
     }
     if (character === "\n") {
-      const pendingSegment = command.slice(start, index).trim();
+      const pendingSegment = trimAsciiShellWhitespace(command.slice(start, index));
       if (!pendingSegment) {
         start = index + 1;
         continue;
@@ -392,7 +396,7 @@ function safeAndChainSegments(command: string): string[] | undefined {
     if (character === "|" || (character === "&" && command[index + 1] !== "&")) return undefined;
     if (character === ";") return undefined;
     if (character === "&" && command[index + 1] === "&") {
-      const segment = command.slice(start, index).trim();
+      const segment = trimAsciiShellWhitespace(command.slice(start, index));
       if (!segment) return undefined;
       segments.push(segment);
       index++;
@@ -400,7 +404,7 @@ function safeAndChainSegments(command: string): string[] | undefined {
     }
   }
   if (quote) return undefined;
-  const segment = command.slice(start).trim();
+  const segment = trimAsciiShellWhitespace(command.slice(start));
   if (!segment) return undefined;
   segments.push(segment);
   return segments;
@@ -848,7 +852,7 @@ function splitFallbackShellStatements(command: string): FallbackShellStatement[]
   const pendingHeredocs: PendingHeredoc[] = [];
 
   const pushItem = (nextOp: "&&" | "||" | null) => {
-    const segment = cleaned.trim();
+    const segment = trimAsciiShellWhitespace(cleaned);
     cleaned = "";
     if (segment) {
       currentStatement.push({ prevOp: pendingLineContinuationOp ?? prevOp, segment });
@@ -965,7 +969,7 @@ function splitFallbackShellStatements(command: string): FallbackShellStatement[]
     }
     if (ch === "\n") {
       if (parenDepth === 0 && braceDepth === 0) {
-        if (cleaned.trim() === "" && (prevOp !== null || pendingLineContinuationOp !== null)) {
+        if (trimAsciiShellWhitespace(cleaned) === "" && (prevOp !== null || pendingLineContinuationOp !== null)) {
           pendingLineContinuationOp = pendingLineContinuationOp ?? prevOp;
           prevOp = null;
         } else {
@@ -1133,6 +1137,7 @@ function completeShellInspectionPaths(
         continue;
       }
       if (!isGuaranteedIfOuterExitsZero) continue;
+      if (words[0] === "exit" || words[0] === "return") return paths;
       addShellSegmentReadPaths(
         words,
         dirPrefix,
@@ -1162,6 +1167,7 @@ function shellReadInspectionPaths(
     const tokens = parseShellTokens(segment);
     const words = tokens?.map((entry) => entry.word);
     if (!words || words.length === 0) continue;
+    if (words[0] === "exit" || words[0] === "return") break;
     if (words[0] === "cd") {
       dirPrefix = hasUnquotedShellGlob(segment) ? null : nextDirPrefixAfterCd(dirPrefix, words, cwd);
       continue;
@@ -1261,7 +1267,7 @@ function isSilentCdInvocation(words: readonly string[]): boolean {
 }
 
 function isGuaranteedSilentSegment(segment: string, depth = 0): boolean {
-  const trimmed = segment.trim();
+  const trimmed = trimAsciiShellWhitespace(segment);
   if (!trimmed) return true;
   if (depth < 2) {
     const wrapped =
