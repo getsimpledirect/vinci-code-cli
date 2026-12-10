@@ -71,6 +71,7 @@ import {
   classifyVerificationCommand,
   contextualVerificationKey,
   isDirectVerificationCommand,
+  isPipeFilteredDirectVerifier,
   isVerificationCommand,
   shellTokens,
   undoVinciVerificationToolCall,
@@ -171,6 +172,24 @@ export type VerificationReservationDecision = {
  * increment, the refusal controls) at their usual sites; the compound check asks the same question
  * about the direct command it would name.
  */
+function hasUnsafeDirectShellSyntax(command: string): boolean {
+  if (/<<|\$\(|`|<\(|>\(|\r|\n/.test(command)) return true;
+  if (hasUnquotedCharacter(command, "(){}")) return true;
+  const tokens = shellTokens(command);
+  if (!tokens) return true;
+  for (const token of tokens) {
+    if (token.kind !== "word" || !token.hasShellContext) continue;
+    if (/^[12]?>&[12]$/.test(token.raw) && !token.quoted) continue;
+    if (hasUnquotedCharacter(token.raw, "<>$~`(){}") || /^\s/.test(token.raw)) return true;
+  }
+  return false;
+}
+
+function eligibleUpgradeBashVerifier(command: string): boolean {
+  if (!isDirectVerificationCommand(command) && !isPipeFilteredDirectVerifier(command)) return false;
+  return !hasUnsafeDirectShellSyntax(command);
+}
+
 export function verificationReservationDecision({
   tool,
   input,
@@ -211,9 +230,12 @@ export function verificationReservationDecision({
     ((recordedIdentity && commandIdentity === recordedIdentity) ||
       (requiredIdentity && commandIdentity === requiredIdentity)),
   );
+  const eligibleUpgradeTarget =
+    tool === "rerun_check" || (tool === "bash" && eligibleUpgradeBashVerifier(command));
   const higherClassCheck =
     verificationState.variant === "normal" &&
     !contextualIdentityMatch &&
+    eligibleUpgradeTarget &&
     Boolean(checkClass && recordedCommand) &&
     vinciVerificationClassRank(checkClass) >
       vinciVerificationClassRank(vinciVerificationCheckClass(verificationState));
@@ -1677,16 +1699,7 @@ export default function (pi: ExtensionAPI) {
     };
     if (compoundStop && compoundBlocksThisTurn < MAX_UNCOUNTED_COMPOUND_BLOCKS) return stopCompound();
 
-    let isCompoundCheck = Boolean(compoundStop);
-    if (!isCompoundCheck && tool === "bash" && verificationState.variant !== "terminal-unverifiable") {
-      try {
-        if (vinciCompoundCheckTestSeam.fault === "evaluate") throw new Error("injected compound-check evaluate fault");
-        isCompoundCheck = compoundCheckShape(command) !== undefined;
-      } catch {
-        // Fail open on injected/unexpected compound-check evaluation faults, matching the preblock hook above.
-      }
-    }
-    const upgradeAllowance = !isCompoundCheck && reservation.upgradeAllowance;
+    const upgradeAllowance = !compoundStop && reservation.upgradeAllowance;
     if (upgradeAllowance) incompleteUpgradeAttempts++;
 
     if (verificationState.variant === "terminal-unverifiable" && verificationCall) {
@@ -1714,7 +1727,7 @@ export default function (pi: ExtensionAPI) {
       // finalization step passes the ceiling too (it does not count as investigation; the turn
       // still ends on the answer). Interactively the refusal stands and is a recorded hard stop.
       if (finalizationExempt) return undefined;
-      if (!finalVerificationUsed && (tool === "rerun_check" || isDirectVerificationCommand(command))) {
+      if (!finalVerificationUsed && (tool === "rerun_check" || (isDirectVerificationCommand(command) && !hasUnsafeDirectShellSyntax(command)))) {
         finalVerificationUsed = true;
         return undefined;
       }

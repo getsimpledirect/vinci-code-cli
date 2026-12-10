@@ -415,6 +415,65 @@ interface ParsedShellToken {
   hasUnquotedGlob: boolean;
 }
 
+function readAnsiCEscape(text: string, slashIndex: number): { char: string; nextIndex: number } {
+  const next = text[slashIndex + 1];
+  if (next === undefined) return { char: "\\", nextIndex: slashIndex + 1 };
+  const simple: Record<string, string> = {
+    a: "\x07",
+    b: "\b",
+    e: "\x1b",
+    E: "\x1b",
+    f: "\f",
+    n: "\n",
+    r: "\r",
+    t: "\t",
+    v: "\v",
+    "\\": "\\",
+    "'": "'",
+    '"': '"',
+    "?": "?",
+  };
+  if (next in simple) return { char: simple[next], nextIndex: slashIndex + 2 };
+  if (next >= "0" && next <= "7") {
+    const match = /^[0-7]{1,3}/.exec(text.slice(slashIndex + 1));
+    const oct = match?.[0] ?? next;
+    return {
+      char: String.fromCharCode(Number.parseInt(oct, 8) & 0xff),
+      nextIndex: slashIndex + 1 + oct.length,
+    };
+  }
+  if (next === "x") {
+    const match = /^[0-9a-fA-F]{1,2}/.exec(text.slice(slashIndex + 2));
+    if (match) {
+      return {
+        char: String.fromCodePoint(Number.parseInt(match[0], 16)),
+        nextIndex: slashIndex + 2 + match[0].length,
+      };
+    }
+    return { char: "\\x", nextIndex: slashIndex + 2 };
+  }
+  if (next === "u" || next === "U") {
+    const limit = next === "u" ? 4 : 8;
+    const match = new RegExp(`^[0-9a-fA-F]{1,${limit}}`).exec(text.slice(slashIndex + 2));
+    if (match) {
+      const codePoint = Number.parseInt(match[0], 16);
+      if (codePoint <= 0x10ffff) {
+        return {
+          char: String.fromCodePoint(codePoint),
+          nextIndex: slashIndex + 2 + match[0].length,
+        };
+      }
+    }
+    return { char: `\\${next}`, nextIndex: slashIndex + 2 };
+  }
+  if (next === "c" && slashIndex + 2 < text.length) {
+    const ctrl = text[slashIndex + 2];
+    const code = ctrl === "?" ? 0x7f : ctrl.charCodeAt(0) & 0x1f;
+    return { char: String.fromCharCode(code), nextIndex: slashIndex + 3 };
+  }
+  return { char: `\\${next}`, nextIndex: slashIndex + 2 };
+}
+
 function parseShellTokens(segment: string): ParsedShellToken[] | undefined {
   const tokens: ParsedShellToken[] = [];
   let token = "";
@@ -424,9 +483,38 @@ function parseShellTokens(segment: string): ParsedShellToken[] | undefined {
     const character = segment[index];
     if (quote) {
       if (character === quote) quote = null;
-      else if (character === "\\" && quote === '"' && index + 1 < segment.length && '$`"\\'.includes(segment[index + 1])) {
-        token += segment[++index];
+      else if (character === "\\" && quote === '"' && index + 1 < segment.length) {
+        const next = segment[index + 1];
+        if (next === "\n") {
+          index++;
+          continue;
+        }
+        if ('$`"\\'.includes(next)) {
+          token += segment[++index];
+          continue;
+        }
+        token += character;
       } else token += character;
+      continue;
+    }
+    if (character === "$" && index + 1 < segment.length && segment[index + 1] === "'") {
+      index += 2;
+      while (index < segment.length && segment[index] !== "'") {
+        if (segment[index] === "\\") {
+          if (index + 1 >= segment.length) return undefined;
+          const esc = readAnsiCEscape(segment, index);
+          token += esc.char;
+          index = esc.nextIndex;
+          continue;
+        }
+        token += segment[index++];
+      }
+      if (index >= segment.length) return undefined;
+      continue;
+    }
+    if (character === "$" && index + 1 < segment.length && segment[index + 1] === '"') {
+      quote = '"';
+      index++;
       continue;
     }
     if (character === "'" || character === '"') {
@@ -434,7 +522,8 @@ function parseShellTokens(segment: string): ParsedShellToken[] | undefined {
       continue;
     }
     if (character === "\\" && index + 1 < segment.length) {
-      token += segment[++index];
+      const next = segment[++index];
+      if (next !== "\n") token += next;
       continue;
     }
     if (character === " " || character === "\t" || character === "\n") {
@@ -684,17 +773,54 @@ function parseHeredocOperator(
     cursor++;
   }
   let delimiter = "";
+  let hasDelimiterToken = false;
   while (cursor < command.length) {
     const ch = command[cursor];
-    if (ch === "'" || ch === '"') {
+    if (ch === "$" && cursor + 1 < command.length && command[cursor + 1] === "'") {
       quoted = true;
-      const q = ch;
+      hasDelimiterToken = true;
+      operatorText += "$'";
+      cursor += 2;
+      while (cursor < command.length && command[cursor] !== "'") {
+        if (command[cursor] === "\\") {
+          if (cursor + 1 >= command.length) return undefined;
+          const esc = readAnsiCEscape(command, cursor);
+          operatorText += command.slice(cursor, esc.nextIndex);
+          delimiter += esc.char;
+          cursor = esc.nextIndex;
+          continue;
+        }
+        operatorText += command[cursor];
+        delimiter += command[cursor];
+        cursor++;
+      }
+      if (cursor >= command.length) return undefined;
+      operatorText += "'";
+      cursor++;
+      continue;
+    }
+    if (ch === "$" && cursor + 1 < command.length && command[cursor + 1] === '"') {
+      operatorText += "$";
+      cursor++;
+    }
+    const active = command[cursor];
+    if (active === "'" || active === '"') {
+      quoted = true;
+      hasDelimiterToken = true;
+      const q = active;
       operatorText += q;
       cursor++;
       while (cursor < command.length && command[cursor] !== q) {
-        if (q === '"' && command[cursor] === "\\" && cursor + 1 < command.length && '$`"\\'.includes(command[cursor + 1])) {
-          operatorText += command[cursor];
-          cursor++;
+        if (q === '"' && command[cursor] === "\\") {
+          if (cursor + 1 < command.length && command[cursor + 1] === "\n") {
+            operatorText += "\\\n";
+            cursor += 2;
+            continue;
+          }
+          if (cursor + 1 < command.length && '$`"\\'.includes(command[cursor + 1])) {
+            operatorText += command[cursor];
+            cursor++;
+          }
         }
         operatorText += command[cursor];
         delimiter += command[cursor];
@@ -705,20 +831,27 @@ function parseHeredocOperator(
       cursor++;
       continue;
     }
-    if (ch === "\\") {
+    if (active === "\\") {
+      if (cursor + 1 >= command.length) return undefined;
+      if (command[cursor + 1] === "\n") {
+        operatorText += "\\\n";
+        cursor += 2;
+        continue;
+      }
       quoted = true;
-      if (cursor + 1 >= command.length || command[cursor + 1] === "\n") return undefined;
+      hasDelimiterToken = true;
       operatorText += command[cursor] + command[cursor + 1];
       delimiter += command[cursor + 1];
       cursor += 2;
       continue;
     }
-    if (/[ \t\n;|&<>()]/.test(ch)) break;
-    operatorText += ch;
-    delimiter += ch;
+    if (/[ \t\n;|&<>()]/.test(active)) break;
+    hasDelimiterToken = true;
+    operatorText += active;
+    delimiter += active;
     cursor++;
   }
-  if (!delimiter) return undefined;
+  if (!hasDelimiterToken) return undefined;
   return { operatorText, nextIndex: cursor, spec: { delimiter, stripLeadingTabs, quoted } };
 }
 
@@ -915,15 +1048,39 @@ function splitFallbackShellStatements(command: string): FallbackShellStatement[]
       continue;
     }
     if (quote === '"') {
-      cleaned += ch;
       if (ch === "\\") {
+        if (index + 1 < command.length && command[index + 1] === "\n") {
+          index++;
+          continue;
+        }
+        cleaned += ch;
         if (index + 1 < command.length) cleaned += command[++index];
         continue;
       }
+      cleaned += ch;
       if (ch === '"') quote = null;
       continue;
     }
+    if (ch === "$" && index + 1 < command.length && command[index + 1] === "'") {
+      cleaned += "$'";
+      index += 2;
+      while (index < command.length && command[index] !== "'") {
+        cleaned += command[index];
+        if (command[index] === "\\") {
+          if (index + 1 >= command.length) return [];
+          cleaned += command[++index];
+        }
+        index++;
+      }
+      if (index >= command.length) return [];
+      cleaned += "'";
+      continue;
+    }
     if (ch === "\\") {
+      if (index + 1 < command.length && command[index + 1] === "\n") {
+        index++;
+        continue;
+      }
       cleaned += ch;
       if (index + 1 < command.length) cleaned += command[++index];
       continue;

@@ -4001,3 +4001,121 @@ describe("PR #346 R27 regressions", () => {
 		expect(pendingVinciSourceOwnershipPaths()).toEqual([]);
 	});
 });
+
+describe("PR #346 R28 regressions", () => {
+	const tempDirs: string[] = [];
+
+	afterEach(() => {
+		vi.restoreAllMocks();
+		vi.unstubAllEnvs();
+		clearVinciAutomationStop();
+		clearVinciHardStop("session-342");
+		resetVinciSourceOwnership();
+		resetVinciVerificationState();
+		setVinciTaskOutcome(undefined);
+		while (tempDirs.length > 0) {
+			const dir = tempDirs.pop();
+			if (dir) rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("(r28-F1) non-direct/fallback compound verifiers (`||`, redirects, subshells) cannot bypass latched cap via static upgrade", async () => {
+		vi.stubEnv("VINCI_CODE", "1");
+		vi.stubEnv("VINCI_NO_TURNSTOP", "1");
+		for (const badCmd of [
+			"npm test || true",
+			"npm test || echo fallback",
+			"echo prep && npm test",
+			"npm test > /tmp/out.log",
+			"(npm test)",
+		]) {
+			resetVinciVerificationState();
+			const repo = createDisposableGitRepo();
+			tempDirs.push(repo);
+			const f = createLoopbreakFixture(repo);
+			await f.start("Fix bug safely");
+			recordVinciVerification("tsc", true, "passed", false, "static", "tsc", false, repo);
+
+			for (let i = 1; i <= TURN_CALL_CEILING + 1; i++) {
+				await f.call("edit", { path: `r28-cap-${i}.ts`, edits: [{ oldText: "a", newText: "b" }] });
+			}
+
+			const attempt = (await f.call("bash", { command: badCmd })) as
+				| { block?: boolean; reason?: string; vinciActionLimitStop?: unknown }
+				| undefined;
+			expect(attempt?.block, badCmd).toBe(true);
+			expect(attempt?.vinciActionLimitStop, badCmd).toBeDefined();
+			expect(attempt?.reason, badCmd).toMatch(/limit of 25 actions/i);
+		}
+
+		// Positive controls: genuine direct & pure pipe-filtered higher-class verifiers retain upgrade allowance.
+		for (const okCmd of ["npm test", "npm test | tail -20", "bundle exec rspec 2>&1 | tail -60"]) {
+			resetVinciVerificationState();
+			const repo = createDisposableGitRepo();
+			tempDirs.push(repo);
+			const f = createLoopbreakFixture(repo);
+			await f.start("Fix bug safely");
+			recordVinciVerification("tsc", true, "passed", false, "static", "tsc", false, repo);
+
+			for (let i = 1; i <= TURN_CALL_CEILING + 1; i++) {
+				await f.call("edit", { path: `r28-ok-${i}.ts`, edits: [{ oldText: "a", newText: "b" }] });
+			}
+
+			expect(await f.call("bash", { command: okCmd }), okCmd).toBeUndefined();
+		}
+	});
+
+	it("(r28-F2/F3) backslash-newline continued exit and ANSI-C heredoc delimiters prevent spurious credit", async () => {
+		vi.stubEnv("VINCI_CODE", "1");
+		const repo = createDisposableGitRepo();
+		tempDirs.push(repo);
+		mkdirSync(join(repo, "src"), { recursive: true });
+		writeFileSync(join(repo, "src", "owner.ts"), "export const owner = true;\n", "utf8");
+		execFileSync("git", ["add", "src/owner.ts"], { cwd: repo, stdio: "ignore" });
+		execFileSync("git", ["commit", "-m", "add src/owner.ts"], { cwd: repo, stdio: "ignore" });
+
+		const f = createLoopbreakFixture(repo, {
+			beforeExtensions: [scope as unknown as (pi: never) => void],
+			extraCtx: { hasUI: false },
+		});
+		await f.start("Fix bug safely");
+
+		// r28-F2: unquoted backslash-newline before/inside `exit` removes the continuation, so Bash exits before trailing `cat`.
+		for (const command of [
+			"echo banner; true && \\\nexit 0; cat src/owner.ts",
+			"echo banner; false || \\\nexit 0; cat src/owner.ts",
+			"echo banner; true && ex\\\nit 0; cat src/owner.ts",
+			"echo banner && \\\nexit 0 && cat src/owner.ts",
+		]) {
+			resetVinciSourceOwnership();
+			addVinciSourceOwnershipCandidates(["src/owner.ts"]);
+			expect(await f.call("bash", { command }), command).toBeUndefined();
+			await f.result("bash", { command }, "banner\n", false);
+			expect(pendingVinciSourceOwnershipPaths(), command).toEqual(["src/owner.ts"]);
+		}
+
+		// r28-F3: ANSI-C-quoted `$'#END'`, hex `$'\x23END'`, escaped `$'A\'B'`, and locale `$"#END"` delimiters
+		// must match Bash's stripped/unescaped delimiter rather than closing early on literal body text.
+		for (const command of [
+			"cat <<$'#END'\n$'#END'\ncat src/owner.ts\n#END\n",
+			"cat <<$'\\x23END'\n$'\\x23END'\n\\x23END\ncat src/owner.ts\n#END\n",
+			"cat <<$'A\\'B'\nA\\'B\ncat src/owner.ts\nA'B\n",
+			'cat <<$"#END"\n$"#END"\ncat src/owner.ts\n#END\n',
+		]) {
+			resetVinciSourceOwnership();
+			addVinciSourceOwnershipCandidates(["src/owner.ts"]);
+			expect(await f.call("bash", { command }), command).toBeUndefined();
+			await f.result("bash", { command }, "body\n", false);
+			expect(pendingVinciSourceOwnershipPaths(), command).toEqual(["src/owner.ts"]);
+		}
+
+		// Controls: legitimate continuation read & genuine `#END` closer credit `cat src/owner.ts`.
+		for (const command of ["echo banner && \\\ntrue && cat src/owner.ts", "cat <<$'#END'\n#END\ncat src/owner.ts"]) {
+			resetVinciSourceOwnership();
+			addVinciSourceOwnershipCandidates(["src/owner.ts"]);
+			expect(await f.call("bash", { command }), command).toBeUndefined();
+			await f.result("bash", { command }, "export const owner = true;\n", false);
+			expect(pendingVinciSourceOwnershipPaths(), command).toEqual([]);
+		}
+	});
+});
