@@ -349,8 +349,8 @@ export class AgentSession {
 	private _followUpObjects: AgentMessage[] = [];
 	/** Exact input origin for non-queued direct prompt messages dispatched by _runAgentPrompt. */
 	private _directPromptSources = new WeakMap<AgentMessage, InputSource>();
-	/** A capped prompt owns its pending fresh continue until the prompt settles. */
-	private _vinciPrompt?: { followUp?: VinciFreshFollowUp };
+	/** A capped prompt owns its pending fresh continue and cap stop until the prompt settles. */
+	private _vinciPrompt?: { followUp?: VinciFreshFollowUp; actionLimitStop?: VinciActionLimitStop };
 	private _vinciActionLimitStop?: VinciActionLimitStop;
 	private _nextAgentStartFreshUserFollowUp = false;
 	/** Messages queued to be included with the next user prompt as context ("asides"). */
@@ -527,7 +527,10 @@ export class AgentSession {
 					toolCallId: toolCall.id,
 					input: args as Record<string, unknown>,
 				})) as (ToolCallEventResult & { vinciActionLimitStop?: VinciActionLimitStop }) | undefined;
-				if (result?.block && result.vinciActionLimitStop) this._vinciActionLimitStop = result.vinciActionLimitStop;
+				if (result?.block && result.vinciActionLimitStop) {
+					this._vinciActionLimitStop = result.vinciActionLimitStop;
+					if (this._vinciPrompt) this._vinciPrompt.actionLimitStop = result.vinciActionLimitStop;
+				}
 				return result;
 			} catch (err) {
 				if (err instanceof Error) {
@@ -888,7 +891,7 @@ export class AgentSession {
 	private async _emitExtensionEvent(event: AgentEvent, queuedInputSource?: InputSource): Promise<void> {
 		if (event.type === "agent_start") {
 			this._turnIndex = 0;
-			if (this._retryAttempt === 0) {
+			if (this._retryAttempt === 0 && !this._vinciAutoContinuation) {
 				this._vinciActionLimitStop = undefined;
 			}
 			// [vinci] A custom turn sent with newRequest starts a separate request (#170).
@@ -1335,6 +1338,7 @@ export class AgentSession {
 
 	private _installAgentFollowUpDeferral(): void {
 		this.agent.shouldDeferFollowUp = (nextFollowUps) =>
+			process.env.VINCI_CODE === "1" &&
 			this._vinciAutoContinuation &&
 			nextFollowUps.some((msg) =>
 				this._isUserQueuedPrompt(msg, this._followUpObjects, this._followUpSources, this._followUpMessages),
@@ -1359,6 +1363,7 @@ export class AgentSession {
 	}
 
 	private _nextContinuationAutoState(continuation: "retry" | "overflow" | "queued", currentlyAuto: boolean): boolean {
+		if (process.env.VINCI_CODE !== "1") return false;
 		if (continuation === "retry") return currentlyAuto;
 		if (continuation === "overflow") return true;
 		return !this._willRunUserPromptNext();
@@ -1383,7 +1388,11 @@ export class AgentSession {
 			const continuation = await this._handlePostAgentRunKind();
 			if (!continuation) break;
 			const nextAuto = this._nextContinuationAutoState(continuation, inAuto);
-			this._nextAgentStartFreshUserFollowUp = continuation === "queued" && !nextAuto;
+			this._nextAgentStartFreshUserFollowUp =
+				process.env.VINCI_CODE === "1" && continuation === "queued" && !nextAuto;
+			if (this._nextAgentStartFreshUserFollowUp && this._vinciPrompt) {
+				this._vinciPrompt.actionLimitStop = undefined;
+			}
 			inAuto = nextAuto;
 			try {
 				await this._runWithAutoContinuationMarker(() => this.agent.continue(), inAuto);
@@ -1568,6 +1577,7 @@ export class AgentSession {
 			if (this._vinciPrompt === prompt) {
 				followUp = prompt.followUp;
 				this._vinciPrompt = undefined;
+				this._vinciActionLimitStop = undefined;
 				if (followUp) this._emitQueueUpdate();
 			}
 			this._flushPendingBashMessages();
@@ -1653,7 +1663,7 @@ export class AgentSession {
 		}
 
 		const cappedPrompt = this._vinciPrompt;
-		const actionLimitStop = this._vinciActionLimitStop;
+		const actionLimitStop = this._vinciActionLimitStop ?? cappedPrompt?.actionLimitStop;
 		// Once a continue is queued, also recognize a repeat request with an appended instruction.
 		const continueText = cappedPrompt?.followUp ? (text.split(/\s+and\s+/i, 1)[0] ?? text) : text;
 		if (

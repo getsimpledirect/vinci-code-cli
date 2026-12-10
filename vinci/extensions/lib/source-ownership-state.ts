@@ -1,4 +1,5 @@
 /** Shared dependency-ownership state across isolated Vinci extension loaders. */
+import { realpathSync } from "node:fs";
 import { isAbsolute, posix, relative, resolve } from "node:path";
 
 type SourceOwnershipStore = {
@@ -53,9 +54,10 @@ function scanSedAddress(script: string, start: number): number {
 }
 
 /** Linear-time verifier for read-only sed scripts (no backtracking). */
-export function isReadOnlySedScript(script: string): boolean {
+export function isReadOnlySedScript(script: string, options?: { requireSourcePrint?: boolean }): boolean {
   let pos = 0;
   let commands = 0;
+  let printedSource = false;
   const len = script.length;
   const skipSpaces = () => {
     while (pos < len && /\s/.test(script[pos])) pos++;
@@ -84,6 +86,9 @@ export function isReadOnlySedScript(script: string): boolean {
       skipSpaces();
     }
     if (pos >= len || !"pq=ln".includes(script[pos])) return false;
+    if (script[pos] === "p" || script[pos] === "l") {
+      printedSource = true;
+    }
     pos++;
     commands++;
     skipSpaces();
@@ -92,7 +97,7 @@ export function isReadOnlySedScript(script: string): boolean {
       skipSpaces();
     }
   }
-  return commands > 0;
+  return commands > 0 && (!options?.requireSourcePrint || printedSource);
 }
 
 function cleanPath(path: string): string {
@@ -102,23 +107,88 @@ function cleanPath(path: string): string {
   return normalized === "." ? "" : normalized.replace(/^\.\//, "");
 }
 
-function normalizeOwnershipPath(rawPath: string, cwd?: string): string {
-  const cleaned = cleanPath(rawPath);
-  if (!cleaned) return "";
-  if (!cwd) return cleaned;
-  const resolvedCwd = resolve(cwd);
-  const resolvedTarget = resolve(resolvedCwd, cleaned);
-  const rel = relative(resolvedCwd, resolvedTarget).replaceAll("\\", "/");
+function preserveParentRawPath(path: string): string {
+  const slashed = path.replaceAll("\\", "/");
+  if (!slashed.trim()) return "";
+  const leadingSlash = slashed.startsWith("/");
+  const parts: string[] = [];
+  for (const part of slashed.split("/")) {
+    if (!part || part === ".") continue;
+    parts.push(part);
+  }
+  if (parts.length === 0) return leadingSlash ? "/" : "";
+  return leadingSlash ? `/${parts.join("/")}` : parts.join("/");
+}
+
+function formatCwdRelativePath(targetAbs: string, baseCwd: string): string {
+  const rel = relative(baseCwd, targetAbs).replaceAll("\\", "/");
   if (!rel || rel === ".") return "";
-  if (rel === ".." || rel.startsWith("../") || isAbsolute(rel)) return cleaned;
+  if (rel === ".." || rel.startsWith("../") || isAbsolute(rel)) return cleanPath(targetAbs);
   return cleanPath(rel);
 }
 
+function resolveWithExistingAncestorRealpath(absPath: string): string {
+  try {
+    return realpathSync.native(absPath);
+  } catch {
+    // Walk up until an existing ancestor (e.g. symlinked parent dir) can be resolved.
+    const trailing: string[] = [];
+    let current = absPath;
+    while (current.length > 1) {
+      const idx = current.lastIndexOf("/");
+      if (idx === -1) break;
+      const tail = current.slice(idx + 1);
+      const parent = idx === 0 ? "/" : current.slice(0, idx);
+      if (tail) trailing.unshift(tail);
+      current = parent;
+      try {
+        const realParent = realpathSync.native(current);
+        return trailing.length === 0
+          ? realParent
+          : `${realParent.replace(/\/+$/, "") || "/"}/${trailing.join("/")}`;
+      } catch {
+        // Keep walking up.
+      }
+    }
+    return absPath;
+  }
+}
+
+function normalizeOwnershipPath(rawPath: string, cwd?: string): string {
+  const preserved = preserveParentRawPath(rawPath);
+  if (!preserved) return "";
+  const hasDotDot = preserved.split("/").includes("..");
+  if (!cwd) {
+    if (hasDotDot) return "";
+    return cleanPath(preserved);
+  }
+  const resolvedCwd = resolve(cwd);
+  let realCwd = resolvedCwd;
+  try {
+    realCwd = realpathSync.native(resolvedCwd);
+  } catch {
+    // Use resolvedCwd when cwd does not exist on disk.
+  }
+  const cwdPrefix = realCwd.replaceAll("\\", "/").replace(/\/+$/, "") || "/";
+  const rawAbs = preserved.startsWith("/") ? preserved : `${cwdPrefix}/${preserved}`;
+  if (hasDotDot) {
+    try {
+      const realTarget = realpathSync.native(rawAbs);
+      return formatCwdRelativePath(realTarget, realCwd);
+    } catch {
+      // Never lexically collapse `..` when OS resolution fails (prevents symlink + `..` spoofing).
+      return "";
+    }
+  }
+  const canonicalTarget = resolveWithExistingAncestorRealpath(rawAbs);
+  return formatCwdRelativePath(canonicalTarget, realCwd);
+}
+
 function joinDirPrefix(dirPrefix: string, target: string): string {
-  const cleaned = cleanPath(target);
-  if (!cleaned) return "";
-  if (cleaned.startsWith("/") || !dirPrefix) return cleaned;
-  return cleanPath(dirPrefix === "/" ? `/${cleaned}` : `${dirPrefix}/${cleaned}`);
+  const preserved = preserveParentRawPath(target);
+  if (!preserved) return "";
+  if (preserved.startsWith("/") || !dirPrefix) return preserved;
+  return preserveParentRawPath(dirPrefix === "/" ? `/${preserved}` : `${dirPrefix}/${preserved}`);
 }
 
 function inputPath(input: unknown, cwd?: string): string {
@@ -332,7 +402,7 @@ function readOnlySedOperands(words: readonly string[]): string[] | undefined {
     scripts.push(first);
   }
   if (operands.length === 0) return undefined;
-  if (!scripts.every((script) => isReadOnlySedScript(script))) return undefined;
+  if (!scripts.every((script) => isReadOnlySedScript(script, { requireSourcePrint: true }))) return undefined;
   // A quitting sed script (e.g. `1p;1q`) exits after the matching file and leaves later operands unread.
   if (operands.length > 1 && scripts.some(hasSedQuitCommand)) return undefined;
   return operands;
@@ -347,7 +417,7 @@ function nextDirPrefixAfterCd(dirPrefix: string | null, words: readonly string[]
         : "";
   if (!target || target === "-" || target.startsWith("~")) return null;
   const slashed = target.replaceAll("\\", "/");
-  if (slashed.startsWith("/")) return cleanPath(slashed);
+  if (slashed.startsWith("/")) return preserveParentRawPath(slashed);
   const next = slashed.replace(/\/+$/, "");
   if (!next || next === ".") return dirPrefix;
   if (dirPrefix === null) return null;
@@ -371,11 +441,11 @@ function catOperands(words: readonly string[]): string[] {
 }
 
 function resolveShellOperand(dirPrefix: string | null, operand: string, cwd?: string): string {
-  const cleaned = cleanPath(operand);
-  if (!cleaned) return "";
-  if (cleaned.startsWith("/")) return normalizeOwnershipPath(cleaned, cwd);
+  const preserved = preserveParentRawPath(operand);
+  if (!preserved) return "";
+  if (preserved.startsWith("/")) return normalizeOwnershipPath(preserved, cwd);
   if (dirPrefix === null) return "";
-  return normalizeOwnershipPath(joinDirPrefix(dirPrefix, cleaned), cwd);
+  return normalizeOwnershipPath(joinDirPrefix(dirPrefix, preserved), cwd);
 }
 
 interface FallbackShellItem {

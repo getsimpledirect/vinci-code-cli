@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
@@ -3203,5 +3203,144 @@ describe("Issue #342: action-cap residue regressions", () => {
 		expect(isReadOnlySedScript(hostile)).toBe(false);
 		expect(Date.now() - startedAt).toBeLessThan(200);
 		expect(isReadOnlySedScript("1p;2,5p;/foo/,/bar/p")).toBe(true);
+		expect(isReadOnlySedScript("1=")).toBe(true);
+		expect(isReadOnlySedScript("1=", { requireSourcePrint: true })).toBe(false);
+	});
+
+	it("(r15-F2/F3) sed -n 1= and symlink+.. paths never falsely satisfy source ownership checkpoint", async () => {
+		resetVinciSourceOwnership();
+		const repo = createDisposableGitRepo();
+		const outsideParent = mkdtempSync(join(tmpdir(), "outside-ownership-"));
+		const outsideSub = join(outsideParent, "sub");
+		tempDirs.push(repo, outsideParent);
+		mkdirSync(outsideSub, { recursive: true });
+		mkdirSync(join(repo, "src", "real_sub"), { recursive: true });
+		writeFileSync(join(repo, "src", "app.mjs"), "export const ownerTarget = true;\n", "utf8");
+		writeFileSync(join(outsideParent, "app.mjs"), "export const outsideDecoy = true;\n", "utf8");
+		symlinkSync(outsideSub, join(repo, "src", "link"));
+		try {
+			const f = createLoopbreakFixture(repo, { extraExtensions: [scope] });
+			await f.start("Fix src/app.mjs");
+			addVinciSourceOwnershipCandidates(["src/app.mjs"], repo);
+
+			const bashTool = createBashTool(repo);
+			// F2: sed -n '1=' prints only line number "1", NOT source text, so it must NOT clear ownership.
+			const sedLineNum = { command: "sed -n '1=' src/app.mjs" };
+			expect(await f.call("bash", sedLineNum)).toBeUndefined();
+			const sedRes = await bashTool.execute("bash-sed-linenum", sedLineNum);
+			const sedOut = sedRes.content
+				.filter((p): p is { type: "text"; text: string } => p.type === "text")
+				.map((p) => p.text)
+				.join("\n");
+			await f.result("bash", sedLineNum, sedOut, false, sedRes.details);
+			expect(pendingVinciSourceOwnershipPaths()).toEqual(["src/app.mjs"]);
+
+			// F3: src/link/../app.mjs resolves through symlink outside repo via OS semantics, never crediting src/app.mjs.
+			for (const cmdStr of [
+				"cat src/link/../app.mjs",
+				"cd src/link && cat ../app.mjs",
+				"cat src/link/../nonexistent.mjs; true",
+			]) {
+				const cmd = { command: cmdStr };
+				expect(await f.call("bash", cmd)).toBeUndefined();
+				const r = await bashTool.execute(`bash-${cmdStr}`, cmd);
+				const outText = r.content
+					.filter((p): p is { type: "text"; text: string } => p.type === "text")
+					.map((p) => p.text)
+					.join("\n");
+				await f.result("bash", cmd, outText, false, r.details);
+				expect(pendingVinciSourceOwnershipPaths()).toEqual(["src/app.mjs"]);
+			}
+
+			expect(isPendingVinciSourceOwnershipInspection("read", { path: "src/link/../app.mjs" }, repo)).toBe(false);
+
+			// Real non-symlink subdir with .. resolves cleanly to src/app.mjs and clears ownership.
+			const validCmd = { command: "cd src/real_sub && sed -n '1p' ../app.mjs" };
+			expect(await f.call("bash", validCmd)).toBeUndefined();
+			const validRes = await bashTool.execute("bash-real-sub", validCmd);
+			const validOut = validRes.content
+				.filter((p): p is { type: "text"; text: string } => p.type === "text")
+				.map((p) => p.text)
+				.join("\n");
+			await f.result("bash", validCmd, validOut, false, validRes.details);
+			expect(pendingVinciSourceOwnershipPaths()).toEqual([]);
+		} finally {
+			resetVinciSourceOwnership();
+			rmSync(repo, { recursive: true, force: true });
+			rmSync(outsideParent, { recursive: true, force: true });
+		}
+	});
+
+	it("(r15-F4) overflow recovery preserves in-run queued user followUp lifecycle when VINCI_CODE is unset", async () => {
+		const prevVinci = process.env.VINCI_CODE;
+		delete process.env.VINCI_CODE;
+		try {
+			const observedEnds: Array<{ messagesCount: number; autoContinuation?: boolean }> = [];
+			const observedStarts: Array<{ autoContinuation?: unknown; freshUserFollowUp?: unknown }> = [];
+			const harness = await createHarness({
+				tools: [],
+				initialActiveToolNames: [],
+				extensionFactories: [
+					(pi) => {
+						pi.on("agent_start", async (ev) => {
+							observedStarts.push({
+								autoContinuation: (ev as { autoContinuation?: unknown }).autoContinuation,
+								freshUserFollowUp: (ev as { freshUserFollowUp?: unknown }).freshUserFollowUp,
+							});
+						});
+						pi.on("agent_end", async (ev) => {
+							observedEnds.push({
+								messagesCount: ev.messages.length,
+								autoContinuation: (ev as { autoContinuation?: boolean }).autoContinuation,
+							});
+						});
+						pi.on("session_before_compact", async (event) => ({
+							compaction: {
+								summary: "compacted-summary",
+								firstKeptEntryId: event.preparation.firstKeptEntryId,
+								tokensBefore: event.preparation.tokensBefore,
+							},
+						}));
+					},
+				],
+				settings: {
+					retry: { enabled: false },
+					compaction: { enabled: true, keepRecentTokens: 1 },
+				},
+			});
+			harnesses.push(harness);
+
+			harness.setResponses([
+				fauxAssistantMessage("Context overflow error", {
+					stopReason: "error",
+					errorMessage: "prompt is too long: exceeded context window",
+				}),
+				fauxAssistantMessage("Recovered from overflow."),
+				fauxAssistantMessage("Handled queued follow-up in same recovered run."),
+			]);
+
+			const unsubscribe = harness.session.agent.subscribe((event) => {
+				if (event.type === "agent_start" && harness.session.getFollowUpMessages().length === 0) {
+					void harness.session.followUp("Queued user follow-up");
+				}
+			});
+			try {
+				await harness.session.prompt("Initial prompt causing overflow");
+				await harness.session.agent.waitForIdle();
+			} finally {
+				unsubscribe();
+			}
+
+			// Overflow recovery + queued user follow-up completes inside one continuation without splitting or setting Vinci start flags.
+			expect(observedStarts).toEqual([
+				{ autoContinuation: undefined, freshUserFollowUp: undefined },
+				{ autoContinuation: undefined, freshUserFollowUp: undefined },
+			]);
+			expect(observedEnds).toHaveLength(2);
+			expect(harness.session.agent.shouldDeferFollowUp?.([])).toBe(false);
+		} finally {
+			if (prevVinci === undefined) delete process.env.VINCI_CODE;
+			else process.env.VINCI_CODE = prevVinci;
+		}
 	});
 });

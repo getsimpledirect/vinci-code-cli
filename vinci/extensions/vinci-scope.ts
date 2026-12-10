@@ -852,8 +852,9 @@ export default function (pi: ExtensionAPI) {
     const input = event.input as { path?: unknown; file_path?: unknown; command?: unknown };
     const resultTruncated = toolResultIsTruncated(event);
     if (!event.isError && !resultTruncated && event.toolName === "read") {
-      const path = normalizedProjectPath(String(input.path ?? input.file_path ?? ""), ctx.cwd);
-      if (path && !INSTALLED_DEPENDENCY.test(path)) recordVinciSourceInspection(path, ctx.cwd);
+      const rawPath = String(input.path ?? input.file_path ?? "");
+      const path = normalizedProjectPath(rawPath, ctx.cwd);
+      if (path && !INSTALLED_DEPENDENCY.test(path)) recordVinciSourceInspection(rawPath, ctx.cwd);
     } else if (!event.isError && !resultTruncated && event.toolName === "bash") {
       const output = Array.isArray(event.content)
         ? event.content

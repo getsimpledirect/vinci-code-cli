@@ -633,6 +633,37 @@ try {
       unsubscribe();
     }
   });
+  await check("Capped length-continuation preserves action-cap marker so typed continue gets fresh budget", async () => {
+    const { session, faux, executed } = await fixture();
+    await bindInteractive(session, []);
+    faux.setResponses([
+      exhaust({ writes: 26 }),
+      fauxAssistantMessage("Partial closing answer.", { stopReason: "length" }),
+      fauxAssistantMessage("Continued closing text."),
+      fauxAssistantMessage([call("write", "fresh-continue-after-length")], { stopReason: "toolUse" }),
+      fauxAssistantMessage("Continue turn completed."),
+    ]);
+    let sentContinue = false;
+    let continuePromise;
+    const unsubscribe = session.agent.subscribe((event) => {
+      if (sentContinue || event.type !== "message_update" || event.assistantMessageEvent.type !== "text_delta") return;
+      if (!String(event.assistantMessageEvent.delta).includes("Continued")) return;
+      sentContinue = true;
+      continuePromise = session.prompt("continue", { source: "interactive", streamingBehavior: "followUp" });
+    });
+    try {
+      await session.prompt("Write 26 files first.");
+      await continuePromise;
+      await session.agent.waitForIdle();
+      assert.equal(sentContinue, true, "typed continue during length auto-continuation");
+      assert.equal(executed.includes("fresh-continue-after-length"), true,
+        "typed continue after length auto-continuation starts a fresh 25-action budget");
+    } finally {
+      unsubscribe();
+      session.dispose();
+    }
+  });
+
 } finally {
   rmSync(scratch, { recursive: true, force: true });
 }
