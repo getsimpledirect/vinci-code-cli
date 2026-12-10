@@ -855,12 +855,21 @@ export function shellTokens(command: string): ShellToken[] | undefined {
       continue;
     }
     if (character === "\n") {
+      const hadWord = wordStart !== -1 || (tokens.length > 0 && tokens[tokens.length - 1].kind === "word");
       finishWord(index);
-      tokens.push({ kind: "operator", value: ";", start: index, end: index + 1 });
+      if (hadWord) {
+        tokens.push({ kind: "operator", value: ";", start: index, end: index + 1 });
+      }
       continue;
     }
     if (/\s/.test(character)) {
       finishWord(index);
+      continue;
+    }
+    if (character === "#" && wordStart === -1) {
+      while (index + 1 < command.length && command[index + 1] !== "\n") {
+        index++;
+      }
       continue;
     }
     if (character === ";") {
@@ -1781,6 +1790,13 @@ function isPureSedFilterWords(words: readonly string[]): boolean {
   return expressions.every((expr) => !sedExpressionMayWriteOrExec(expr));
 }
 
+function matchesGnuLongOptionPrefix(word: string, fullFlag: string, minPrefixLen: number): boolean {
+  if (!word.startsWith("--")) return false;
+  const eq = word.indexOf("=");
+  const flag = eq === -1 ? word : word.slice(0, eq);
+  return flag.length >= minPrefixLen && fullFlag.startsWith(flag);
+}
+
 function isPureFilterStage(stage: string): boolean {
   const clean = unquoted(stage);
   if (!OUTPUT_FILTER_STAGE.test(clean)) return false;
@@ -1796,7 +1812,11 @@ function isPureFilterStage(stage: string): boolean {
   } else if (exe === "sort") {
     for (const word of words.slice(1)) {
       if (word === "--") break;
-      if (/^-[A-Za-z]*o/.test(word) || /^--output(?:=|$)/.test(word) || /^--compress-program(?:=|$)/.test(word)) {
+      if (
+        /^-[A-Za-z]*o/.test(word) ||
+        matchesGnuLongOptionPrefix(word, "--output", 3) ||
+        matchesGnuLongOptionPrefix(word, "--compress-program", 4)
+      ) {
         return false;
       }
     }
@@ -1824,7 +1844,9 @@ function isPureFilterStage(stage: string): boolean {
         return false;
       }
     }
-    if (words.slice(1).some((word) => /[<>|]|\bsystem\s*\(/.test(word))) return false;
+    if (words.slice(1).some((word) => /[<>|]|\bsystem\s*\(|@(?:include|load)\b/i.test(word))) {
+      return false;
+    }
   }
   return true;
 }

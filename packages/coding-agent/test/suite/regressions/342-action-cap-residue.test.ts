@@ -4049,7 +4049,8 @@ describe("PR #346 R28 regressions", () => {
 			expect(attempt?.reason, badCmd).toMatch(/limit of 25 actions/i);
 		}
 
-		// Positive controls: genuine direct & pure pipe-filtered higher-class verifiers retain upgrade allowance.
+		// Positive controls: exhaust finalVerificationUsed first with a non-upgrade static check so this proves
+		// genuine direct & pure pipe-filtered higher-class verifiers retain upgradeAllowance rather than finalVerificationUsed.
 		for (const okCmd of ["npm test", "npm test | tail -20", "bundle exec rspec 2>&1 | tail -60"]) {
 			resetVinciVerificationState();
 			const repo = createDisposableGitRepo();
@@ -4062,6 +4063,10 @@ describe("PR #346 R28 regressions", () => {
 				await f.call("edit", { path: `r28-ok-${i}.ts`, edits: [{ oldText: "a", newText: "b" }] });
 			}
 
+			// First post-cap direct static check spends the one-shot finalVerificationUsed allowance.
+			expect(await f.call("bash", { command: "tsc --noEmit" }), `${okCmd} static spend`).toBeUndefined();
+			await f.result("bash", { command: "tsc --noEmit" }, "", false);
+			// Second post-cap behavioral check MUST succeed strictly through upgradeAllowance (not finalVerificationUsed).
 			expect(await f.call("bash", { command: okCmd }), okCmd).toBeUndefined();
 		}
 	});
@@ -4253,5 +4258,145 @@ describe("PR #346 R28 regressions", () => {
 			await fOk.result("bash", { command: okReadCmd }, "export const owner = true;\n", false);
 			expect(pendingVinciSourceOwnershipPaths(), okReadCmd).toEqual([]);
 		}
+	});
+
+	it("(r32-F1/F2/F3/F4/F5) comment && chains, GNU sort/awk filters, pushd/popd, ANSI-C unicode/continued heredocs, and empty-arg undo mutation", async () => {
+		vi.stubEnv("VINCI_CODE", "1");
+		vi.stubEnv("VINCI_NO_TURNSTOP", "1");
+
+		// r32-F1: bash `# && verifier` comment text inside a `cd ...` / standalone command must NOT record a passing verification.
+		for (const commentCmd of ["cd . && # && npm test", "cd . # && tsc --noEmit", "echo ok # && npm test"]) {
+			resetVinciVerificationState();
+			const repo = createDisposableGitRepo();
+			tempDirs.push(repo);
+			const f = createLoopbreakFixture(repo, {
+				beforeExtensions: [verification as unknown as (pi: never) => void],
+			});
+			await f.start("Fix bug safely");
+			await f.call("bash", { command: commentCmd });
+			await f.result("bash", { command: commentCmd }, "ok\n", false);
+			expect(getVinciVerificationState().status, commentCmd).toBe("none");
+		}
+		// Control: leading comment followed by real verifier DOES pass without counting `\n` as `;` joiner.
+		{
+			resetVinciVerificationState();
+			const repo = createDisposableGitRepo();
+			tempDirs.push(repo);
+			const f = createLoopbreakFixture(repo, {
+				beforeExtensions: [verification as unknown as (pi: never) => void],
+			});
+			await f.start("Fix bug safely");
+			const realCommentFirst = "# run tests\nnpm test";
+			await f.call("bash", { command: realCommentFirst });
+			await f.result("bash", { command: realCommentFirst }, "12 passing\n", false);
+			expect(getVinciVerificationState().status).toBe("passed");
+		}
+
+		// r32-F2: sort --output abbreviations (--o/--out/--output) and GNU awk @include/@load cannot use post-cap verification allowance.
+		for (const badFilterCmd of [
+			"npm test | sort --o=/tmp/out.txt",
+			"npm test | sort --out /tmp/out.txt",
+			"npm test | sort --co=/tmp/comp.sh",
+			'npm test | awk \'@include "side.awk"\'',
+			'npm test | awk \'BEGIN { @load "filefuncs" }\'',
+		]) {
+			resetVinciVerificationState();
+			const repo = createDisposableGitRepo();
+			tempDirs.push(repo);
+			const f = createLoopbreakFixture(repo);
+			await f.start("Fix bug safely");
+			recordVinciVerification("tsc", true, "passed", false, "static", "tsc", false, repo);
+			for (let i = 1; i <= TURN_CALL_CEILING + 1; i++) {
+				await f.call("edit", { path: `r32-cap-${i}.ts`, edits: [{ oldText: "a", newText: "b" }] });
+			}
+			const attempt = (await f.call("bash", { command: badFilterCmd })) as
+				| { block?: boolean; vinciActionLimitStop?: unknown }
+				| undefined;
+			expect(attempt?.block, badFilterCmd).toBe(true);
+			expect(attempt?.vinciActionLimitStop, badFilterCmd).toBeDefined();
+		}
+
+		// r32-F3/F4: real /bin/bash execution & ownership checks for pushd/popd, $\\<newline>'...' heredoc, and \uXXXX /bin/bash parity
+		const repo = createDisposableGitRepo();
+		tempDirs.push(repo);
+		mkdirSync(join(repo, "sub"), { recursive: true });
+		writeFileSync(join(repo, "owner.ts"), "export const root = true;\n", "utf8");
+		writeFileSync(join(repo, "sub", "owner.ts"), "export const sub = true;\n", "utf8");
+		execFileSync("git", ["add", "owner.ts", "sub/owner.ts"], { cwd: repo, stdio: "ignore" });
+		execFileSync("git", ["commit", "-m", "add owner files"], { cwd: repo, stdio: "ignore" });
+
+		const runRealBash = (command: string): { output: string; isError: boolean } => {
+			try {
+				const out = execFileSync("/bin/bash", ["-c", command], {
+					cwd: repo,
+					encoding: "utf8",
+					stdio: ["ignore", "pipe", "pipe"],
+				});
+				return { output: out, isError: false };
+			} catch (err: any) {
+				return { output: String(err?.stdout ?? ""), isError: true };
+			}
+		};
+
+		for (const nonCreditCmd of [
+			"pushd sub >/dev/null && cat owner.ts",
+			"pushd sub >/dev/null && popd >/dev/null && cat missing.ts || true",
+			"cat <<$\\\n'#END'\n$\\\n'#END'\ncat owner.ts\n#END\n",
+		]) {
+			const fReal = createLoopbreakFixture(repo, {
+				beforeExtensions: [scope as unknown as (pi: never) => void],
+				extraCtx: { hasUI: false },
+			});
+			await fReal.start("Fix bug safely");
+			resetVinciSourceOwnership();
+			addVinciSourceOwnershipCandidates(["owner.ts"]);
+			const execRes = runRealBash(nonCreditCmd);
+			expect(await fReal.call("bash", { command: nonCreditCmd }), nonCreditCmd).toBeUndefined();
+			await fReal.result("bash", { command: nonCreditCmd }, execRes.output, execRes.isError);
+			expect(pendingVinciSourceOwnershipPaths(), nonCreditCmd).toEqual(["owner.ts"]);
+		}
+
+		// Differential \u0023END parity check against real /bin/bash: on Bash >= 4.2 `#END` closes whereas literal `\u0023END` closes only on Bash < 4.2.
+		const bashSupportsUnicode = runRealBash("printf '%s' $'\\u0041'").output === "A";
+		const unicodeMismatchCmd = bashSupportsUnicode
+			? "cat <<$'\\u0023END'\n\\u0023END\ncat owner.ts\n#END\n"
+			: "cat <<$'\\u0023END'\n#END\ncat owner.ts\n\\u0023END\n";
+		const fUniMismatch = createLoopbreakFixture(repo, {
+			beforeExtensions: [scope as unknown as (pi: never) => void],
+			extraCtx: { hasUI: false },
+		});
+		await fUniMismatch.start("Fix bug safely");
+		resetVinciSourceOwnership();
+		addVinciSourceOwnershipCandidates(["owner.ts"]);
+		const uniRes = runRealBash(unicodeMismatchCmd);
+		expect(await fUniMismatch.call("bash", { command: unicodeMismatchCmd })).toBeUndefined();
+		await fUniMismatch.result("bash", { command: unicodeMismatchCmd }, uniRes.output, uniRes.isError);
+		expect(pendingVinciSourceOwnershipPaths()).toEqual(["owner.ts"]);
+
+		// Positive control: `$\<nl>'#END'` closed by `#END` and trailing `cat owner.ts` DOES credit owner.ts
+		{
+			const okContCmd = "cat <<$\\\n'#END'\nhello\n#END\ncat owner.ts";
+			const fCont = createLoopbreakFixture(repo, {
+				beforeExtensions: [scope as unknown as (pi: never) => void],
+				extraCtx: { hasUI: false },
+			});
+			await fCont.start("Fix bug safely");
+			resetVinciSourceOwnership();
+			addVinciSourceOwnershipCandidates(["owner.ts"]);
+			const contRes = runRealBash(okContCmd);
+			expect(await fCont.call("bash", { command: okContCmd })).toBeUndefined();
+			await fCont.result("bash", { command: okContCmd }, contRes.output, contRes.isError);
+			expect(pendingVinciSourceOwnershipPaths()).toEqual([]);
+		}
+
+		// r32-F5: sed empty-arg -e '' -i and GNU awk --include / --inc inplace are flagged as mutating for /undo warnings.
+		expect(bashLooksMutating("sed -e '' -i owner.ts")).toBe(true);
+		expect(bashLooksMutating('sed -e "" -i owner.ts')).toBe(true);
+		expect(bashLooksMutating('sed --expression "" -i owner.ts')).toBe(true);
+		expect(bashLooksMutating("awk -i inplace '{print}' owner.ts")).toBe(true);
+		expect(bashLooksMutating("awk --include inplace '{print}' owner.ts")).toBe(true);
+		expect(bashLooksMutating("awk --inc inplace '{print}' owner.ts")).toBe(true);
+		expect(bashLooksMutating("sed -e 's/a/b/g' owner.ts")).toBe(false);
+		expect(bashLooksMutating("awk '{print}' owner.ts")).toBe(false);
 	});
 });

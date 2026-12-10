@@ -1,5 +1,6 @@
 /** Shared dependency-ownership state across isolated Vinci extension loaders. */
 import { Buffer } from "node:buffer";
+import { execFileSync } from "node:child_process";
 import { existsSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, posix, relative, resolve } from "node:path";
@@ -478,7 +479,26 @@ function readAnsiCEscapeBytes(
     }
     return { bytes: [0x5c, 0x78], nextIndex: slashIndex + 2 };
   }
-  if (next === "u" || next === "U") {
+let cachedSupportsAnsiCUnicodeEscapes: boolean | undefined;
+function supportsAnsiCUnicodeEscapes(): boolean {
+  if (cachedSupportsAnsiCUnicodeEscapes !== undefined) {
+    return cachedSupportsAnsiCUnicodeEscapes;
+  }
+  const shell = existsSync("/bin/bash") ? "/bin/bash" : "bash";
+  try {
+    const out = execFileSync(shell, ["-c", "printf '%s' $'\\u0041'"], {
+      encoding: "utf8",
+      timeout: 2000,
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    cachedSupportsAnsiCUnicodeEscapes = out === "A";
+  } catch {
+    cachedSupportsAnsiCUnicodeEscapes = false;
+  }
+  return cachedSupportsAnsiCUnicodeEscapes;
+}
+
+  if ((next === "u" || next === "U") && supportsAnsiCUnicodeEscapes()) {
     const limit = next === "u" ? 4 : 8;
     const match = new RegExp(`^[0-9a-fA-F]{1,${limit}}`).exec(text.slice(slashIndex + 2));
     if (match) {
@@ -514,6 +534,7 @@ function nextCodePointSlice(text: string, index: number): string {
 function parseShellTokens(segment: string): ParsedShellToken[] | undefined {
   const tokens: ParsedShellToken[] = [];
   let token = "";
+  let hasToken = false;
   let hasUnquotedGlob = false;
   let quote: "'" | '"' | null = null;
   for (let index = 0; index < segment.length; index++) {
@@ -535,6 +556,7 @@ function parseShellTokens(segment: string): ParsedShellToken[] | undefined {
       continue;
     }
     if (character === "$" && index + 1 < segment.length && segment[index + 1] === "'") {
+      hasToken = true;
       index += 2;
       const ansiBytes: number[] = [];
       let truncatedByNul = false;
@@ -558,32 +580,39 @@ function parseShellTokens(segment: string): ParsedShellToken[] | undefined {
       continue;
     }
     if (character === "$" && index + 1 < segment.length && segment[index + 1] === '"') {
+      hasToken = true;
       quote = '"';
       index++;
       continue;
     }
     if (character === "'" || character === '"') {
+      hasToken = true;
       quote = character;
       continue;
     }
     if (character === "\\" && index + 1 < segment.length) {
       const next = segment[++index];
-      if (next !== "\n") token += next;
+      if (next !== "\n") {
+        hasToken = true;
+        token += next;
+      }
       continue;
     }
     if (character === " " || character === "\t" || character === "\n") {
-      if (token) tokens.push({ word: token, hasUnquotedGlob });
+      if (hasToken) tokens.push({ word: token, hasUnquotedGlob });
       token = "";
+      hasToken = false;
       hasUnquotedGlob = false;
       continue;
     }
     if (character === "*" || character === "?" || character === "[") {
       hasUnquotedGlob = true;
     }
+    hasToken = true;
     token += character;
   }
   if (quote) return undefined;
-  if (token) tokens.push({ word: token, hasUnquotedGlob });
+  if (hasToken) tokens.push({ word: token, hasUnquotedGlob });
   return tokens;
 }
 
@@ -842,11 +871,12 @@ function parseHeredocOperator(
       continue;
     }
     const ch = command[cursor];
-    if (ch === "$" && cursor + 1 < command.length && command[cursor + 1] === "'") {
+    const afterDollar = ch === "$" ? nextUnescapedCharIndex(command, cursor + 1) : -1;
+    if (ch === "$" && afterDollar < command.length && command[afterDollar] === "'") {
       quoted = true;
       hasDelimiterToken = true;
-      operatorText += "$'";
-      cursor += 2;
+      operatorText += command.slice(cursor, afterDollar + 1);
+      cursor = afterDollar + 1;
       while (cursor < command.length && command[cursor] !== "'") {
         if (command[cursor] === "\\") {
           if (cursor + 1 >= command.length) return undefined;
@@ -869,9 +899,9 @@ function parseHeredocOperator(
       cursor++;
       continue;
     }
-    if (ch === "$" && cursor + 1 < command.length && command[cursor + 1] === '"') {
-      operatorText += "$";
-      cursor++;
+    if (ch === "$" && afterDollar < command.length && command[afterDollar] === '"') {
+      operatorText += command.slice(cursor, afterDollar);
+      cursor = afterDollar;
     }
     const active = command[cursor];
     if (active === "'" || active === '"') {
@@ -1304,6 +1334,8 @@ const COMPOUND_OPEN_KEYWORDS = new Set(["if", "while", "until", "for", "select",
 const COMPOUND_MID_KEYWORDS = new Set(["then", "elif", "else", "do", "in"]);
 const COMPOUND_CLOSE_KEYWORDS = new Set(["fi", "done", "esac"]);
 
+const DIRECTORY_BUILTIN_RE = /\b(?:cd|pushd|popd)(?:[ \t\n\r]|$)/;
+
 function completeShellInspectionPaths(
   command: string,
   cwd?: string,
@@ -1334,7 +1366,7 @@ function completeShellInspectionPaths(
       const firstWord = words?.[0] ?? "";
       if (COMPOUND_OPEN_KEYWORDS.has(firstWord)) {
         compoundDepth++;
-        if (/\bcd(?:[ \t\n\r]|$)/.test(segment)) {
+        if (DIRECTORY_BUILTIN_RE.test(segment)) {
           dirPrefix = null;
           compoundTouchedCd = true;
         }
@@ -1349,7 +1381,7 @@ function completeShellInspectionPaths(
         continue;
       }
       if (compoundDepth > 0 || COMPOUND_MID_KEYWORDS.has(firstWord) || firstWord === "!") {
-        if (/\bcd(?:[ \t\n\r]|$)/.test(segment)) {
+        if (DIRECTORY_BUILTIN_RE.test(segment)) {
           dirPrefix = null;
           compoundTouchedCd = true;
         }
@@ -1360,20 +1392,29 @@ function completeShellInspectionPaths(
         isLastStatement && !statement.background && !isOrConditional && !hasLaterOrInStatement;
 
       if (/[|<>`$(){}&]/.test(segment)) {
-        if (/\bcd(?:[ \t\n\r]|$)/.test(segment)) {
+        if (DIRECTORY_BUILTIN_RE.test(segment)) {
           dirPrefix = null;
           conditionalCd = isConditionalStatement;
         }
         continue;
       }
       if (!words || words.length === 0) {
-        if (/\bcd(?:[ \t\n\r]|$)/.test(segment)) {
+        if (DIRECTORY_BUILTIN_RE.test(segment)) {
           dirPrefix = null;
           conditionalCd = isConditionalStatement;
         }
         continue;
       }
-      if (words[0] === "cd") {
+      if (words[0] === "pushd" || words[0] === "popd") {
+        dirPrefix = null;
+        conditionalCd = true;
+        continue;
+      }
+      if (words[0] === "pushd" || words[0] === "popd") {
+      dirPrefix = null;
+      continue;
+    }
+    if (words[0] === "cd") {
         if (!isGuaranteedIfOuterExitsZero || hasUnquotedShellGlob(segment)) {
           dirPrefix = null;
           conditionalCd = isConditionalStatement || !isGuaranteedIfOuterExitsZero;
@@ -1418,6 +1459,10 @@ function shellReadInspectionPaths(
     const words = tokens?.map((entry) => entry.word);
     if (!words || words.length === 0) continue;
     if (words[0] === "exit" || words[0] === "return") break;
+    if (words[0] === "pushd" || words[0] === "popd") {
+      dirPrefix = null;
+      continue;
+    }
     if (words[0] === "cd") {
       dirPrefix = hasUnquotedShellGlob(segment) ? null : nextDirPrefixAfterCd(dirPrefix, words, cwd);
       continue;

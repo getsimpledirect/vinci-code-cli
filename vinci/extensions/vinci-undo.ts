@@ -212,6 +212,13 @@ function wrappedCommand(words: readonly string[]): string[] | undefined {
   return [];
 }
 
+function matchesUndoLongFlagPrefix(word: string, fullFlag: string, minPrefixLen: number): boolean {
+  if (!word.startsWith("--")) return false;
+  const eq = word.indexOf("=");
+  const flag = eq === -1 ? word : word.slice(0, eq);
+  return flag.length >= minPrefixLen && fullFlag.startsWith(flag);
+}
+
 function bashWordsLookMutating(words: string[], segment: string): boolean {
   if (!words.length) return false;
   const cmd = words[0].replace(/^.*\//, "");
@@ -230,19 +237,33 @@ function bashWordsLookMutating(words: string[], segment: string): boolean {
     for (let index = 1; index < words.length; index++) {
       const word = words[index];
       if (word === "--") break;
-      if (cmd === "sed" && (word === "-e" || word === "-f")) {
+      if (
+        cmd === "sed" &&
+        (/^-[^-]*[ef]$/.test(word) ||
+          (!word.includes("=") &&
+            (matchesUndoLongFlagPrefix(word, "--expression", 3) ||
+              matchesUndoLongFlagPrefix(word, "--file", 3))))
+      ) {
         index++;
         continue;
       }
-      if (cmd === "awk" && (word === "-f" || word === "-v")) {
+      if (
+        cmd === "awk" &&
+        (/^-[^-]*[fvFe]$/.test(word) ||
+          (!word.includes("=") &&
+            (matchesUndoLongFlagPrefix(word, "--file", 3) ||
+              matchesUndoLongFlagPrefix(word, "--assign", 3) ||
+              matchesUndoLongFlagPrefix(word, "--field-separator", 3) ||
+              matchesUndoLongFlagPrefix(word, "--source", 3))))
+      ) {
         index++;
         continue;
       }
       if (
         word === "-i" ||
         word.startsWith("-i") ||
-        word === "--in-place" ||
-        word.startsWith("--in-place=") ||
+        matchesUndoLongFlagPrefix(word, "--in-place", 5) ||
+        (cmd === "awk" && matchesUndoLongFlagPrefix(word, "--include", 5)) ||
         (cmd === "sed" && /^-[^-]*i/.test(word))
       ) {
         return true;
