@@ -1,5 +1,5 @@
 import { accessSync, constants, existsSync, statSync } from "node:fs";
-import { delimiter, join } from "node:path";
+import { delimiter, resolve } from "node:path";
 import { spawn, spawnSync } from "child_process";
 import { getBinDir } from "../config.ts";
 
@@ -25,7 +25,7 @@ function findExecutableOnPath(binaryName: string, pathEnv: string | undefined = 
 	if (!pathEnv) return null;
 	for (const dir of pathEnv.split(delimiter)) {
 		if (!dir) continue;
-		const candidate = join(dir, binaryName);
+		const candidate = resolve(dir, binaryName);
 		try {
 			if (!statSync(candidate).isFile()) continue;
 			accessSync(candidate, constants.X_OK);

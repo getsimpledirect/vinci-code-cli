@@ -895,7 +895,7 @@ function findExecutableOnPath(binaryName: string, pathEnv: string | undefined): 
   if (!pathEnv) return null;
   for (const dir of pathEnv.split(delimiter)) {
     if (!dir) continue;
-    const candidate = join(dir, binaryName);
+    const candidate = resolve(dir, binaryName);
     try {
       const st = statSync(candidate);
       if (!st.isFile()) continue;
@@ -1980,6 +1980,86 @@ function stripCompoundPrefixes(tokens: readonly ParsedShellToken[]): readonly Pa
   return idx === 0 ? tokens : tokens.slice(idx);
 }
 
+function splitCompoundCommandSlices(segment: string): string[] {
+  const chunks: string[] = [];
+  let start = 0;
+  let quote: "'" | '"' | null = null;
+  for (let i = 0; i < segment.length; i++) {
+    const ch = segment[i];
+    if (quote) {
+      if (ch === "\\" && quote === '"' && i + 1 < segment.length) {
+        i++;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "\\") {
+      if (i + 1 < segment.length) i++;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (
+      ch === ";" ||
+      ch === "&" ||
+      ch === "|" ||
+      ch === "{" ||
+      ch === "}" ||
+      ch === "(" ||
+      ch === ")" ||
+      ch === "\n" ||
+      ch === "!"
+    ) {
+      const piece = segment.slice(start, i).trim();
+      if (piece) chunks.push(piece);
+      start = i + 1;
+    }
+  }
+  const tail = segment.slice(start).trim();
+  if (tail) chunks.push(tail);
+  return chunks;
+}
+
+function rawSliceMutatesCommandLookupEnv(chunk: string): boolean {
+  const words = chunk
+    .split(/[ \t]+/)
+    .map((part) => part.replace(/['"\\]/g, ""))
+    .filter(Boolean);
+  let idx = 0;
+  while (idx < words.length && COMPOUND_LEADING_TOKENS.has(words[idx])) {
+    idx++;
+  }
+  while (idx < words.length) {
+    const w = words[idx];
+    if (w === "builtin") {
+      let next = idx + 1;
+      if (words[next] === "--") next++;
+      idx = next;
+      continue;
+    }
+    if (w === "command") {
+      let next = idx + 1;
+      while (words[next] === "-p") next++;
+      if (words[next] === "--") next++;
+      idx = next;
+      continue;
+    }
+    if (ENV_MUTATION_BUILTINS.has(w)) {
+      return words.slice(idx + 1).some((arg) => !arg.startsWith("-") && ENV_TAINT_NAME_RE.test(arg));
+    }
+    if (words[idx].includes("=") && ENV_TAINT_NAME_RE.test(words[idx])) {
+      idx++;
+      if (idx >= words.length) return true;
+      continue;
+    }
+    return false;
+  }
+  return false;
+}
+
 function segmentOrCompoundMutatesCommandLookupEnv(
   segment: string,
   rawTokens?: readonly ParsedShellToken[],
@@ -1989,10 +2069,17 @@ function segmentOrCompoundMutatesCommandLookupEnv(
     const stripped = stripCompoundPrefixes(rawTokens);
     if (stripped !== rawTokens && segmentMutatesCommandLookupEnv(stripped)) return true;
   }
-  if (!rawTokens || /[(){}\n]/.test(segment)) {
-    return /(?:^|[;|&({}\n!])\s*(?:(?:if|elif|else|then|while|until|do|time|\{|!)\s+)*(?:(?:export|declare|typeset|local|readonly|unset|builtin|command)(?:\s+-[A-Za-z0-9-]+)*\s+){0,4}(?:IFS|PATH|LD_[A-Za-z0-9_]*|DYLD_[A-Za-z0-9_]*|ENV|BASH_ENV)(?:=|\b)/.test(
-      segment,
-    );
+  if (!rawTokens || /[;|&(){}\n!]/.test(segment)) {
+    for (const chunk of splitCompoundCommandSlices(segment)) {
+      const chunkTokens = parseShellTokens(chunk);
+      if (chunkTokens && chunkTokens.length > 0) {
+        if (segmentMutatesCommandLookupEnv(chunkTokens)) return true;
+        const strippedChunk = stripCompoundPrefixes(chunkTokens);
+        if (strippedChunk !== chunkTokens && segmentMutatesCommandLookupEnv(strippedChunk)) return true;
+      } else if (rawSliceMutatesCommandLookupEnv(chunk)) {
+        return true;
+      }
+    }
   }
   return false;
 }

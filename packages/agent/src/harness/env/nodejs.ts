@@ -158,7 +158,7 @@ async function findExecutableOnPath(
 	if (!pathEnv) return null;
 	for (const dir of pathEnv.split(delimiter)) {
 		if (!dir) continue;
-		const candidate = join(dir, binaryName);
+		const candidate = resolve(dir, binaryName);
 		try {
 			const st = await stat(candidate);
 			if (!st.isFile()) continue;

@@ -1,5 +1,14 @@
 import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+	chmodSync,
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	realpathSync,
+	rmSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -4869,6 +4878,11 @@ describe("PR #346 R28 regressions", () => {
 			"{ command builtin export PATH=/tmp:$PATH; } && cat owner.ts",
 			"{ builtin export PATH=/tmp:$PATH; cat owner.ts; }",
 			"{ export PATH=/tmp:$PATH; cat owner.ts; }",
+			"{ echo ok; export PATH=/tmp:$PATH; cat owner.ts; }",
+			"{ echo ok; builtin builtin builtin builtin export PATH=/tmp:$PATH; cat owner.ts; }",
+			"{ builtin 'export' PATH=/tmp:$PATH; cat owner.ts; }",
+			'{ builtin "ex""port" PATH=/tmp:$PATH; cat owner.ts; }',
+			"{ builtin \\export PATH=/tmp:$PATH; cat owner.ts; }",
 			"if true; then { export PATH=/tmp:$PATH; }; fi; cat owner.ts",
 			"if true; then { export PATH=/tmp:$PATH; cat owner.ts; }; fi",
 		]) {
@@ -4904,6 +4918,18 @@ describe("PR #346 R28 regressions", () => {
 			expect(resolveDefaultProbeShell(["/nonexistent/bash"], "/bin/sh", bashWithoutWhichDir)).toBe(pathOnlyBash);
 			if (process.platform !== "win32") {
 				expect(getShellConfig().shell).toBe(pathOnlyBash);
+			}
+			// R42 F3: relative `.` on PATH resolves to absolute executable path rather than bare `bash`.
+			const prevCwd = process.cwd();
+			try {
+				process.chdir(bashWithoutWhichDir);
+				vi.stubEnv("PATH", ".");
+				expect(resolveDefaultProbeShell(["/nonexistent/bash"], "/bin/sh", ".")).toBe(realpathSync(pathOnlyBash));
+				if (process.platform !== "win32") {
+					expect(getShellConfig().shell).toBe(realpathSync(pathOnlyBash));
+				}
+			} finally {
+				process.chdir(prevCwd);
 			}
 		} finally {
 			setDefaultProbeBashPathsForTests(undefined);
