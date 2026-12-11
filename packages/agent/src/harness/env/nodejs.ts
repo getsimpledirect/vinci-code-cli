@@ -11,10 +11,11 @@ import {
 	readFile,
 	realpath,
 	rm,
+	stat,
 	writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { isAbsolute, join, resolve } from "node:path";
+import { delimiter, isAbsolute, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import {
 	type ExecutionEnv,
@@ -150,14 +151,36 @@ async function runCommand(
 	});
 }
 
+async function findExecutableOnPath(
+	binaryName: string,
+	pathEnv: string | undefined = process.env.PATH,
+): Promise<string | null> {
+	if (!pathEnv) return null;
+	for (const dir of pathEnv.split(delimiter)) {
+		if (!dir) continue;
+		const candidate = join(dir, binaryName);
+		try {
+			const st = await stat(candidate);
+			if (!st.isFile()) continue;
+			await access(candidate, constants.X_OK);
+			return candidate;
+		} catch {
+			// Ignore missing or non-executable entries
+		}
+	}
+	return null;
+}
+
 async function findBashOnPath(): Promise<string | null> {
 	const result =
 		process.platform === "win32"
 			? await runCommand("where", ["bash.exe"], 5000)
 			: await runCommand("which", ["bash"], 5000);
-	if (result.status !== 0 || !result.stdout) return null;
-	const firstMatch = result.stdout.trim().split(/\r?\n/)[0];
-	return firstMatch && (await pathExists(firstMatch)) ? firstMatch : null;
+	if (result.status === 0 && result.stdout) {
+		const firstMatch = result.stdout.trim().split(/\r?\n/)[0];
+		if (firstMatch && (await pathExists(firstMatch))) return firstMatch;
+	}
+	return process.platform === "win32" ? null : await findExecutableOnPath("bash");
 }
 
 interface ShellConfig {

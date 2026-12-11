@@ -158,6 +158,9 @@ try {
     check("xargs-wrapped mutations are classified as mutating", undo.bashLooksMutating("printf 'build\\n' | xargs rm -rf"));
     check("dollar command substitutions are classified as mutating", undo.bashLooksMutating("echo $(rm -rf build)"));
     check("backtick command substitutions are classified as mutating", undo.bashLooksMutating("echo `rm -rf build`"));
+    check("printf with plain variable expansion remains read-only", !undo.bashLooksMutating('printf "%s\\n" "${FILE}"'));
+    check("printf with line-continuation brace execution is classified as mutating", undo.bashLooksMutating('printf "%s\\n" "$\\\n{\\\n echo x; }"'));
+    check("printf with double-quoted command substitution syntax is classified as mutating", undo.bashLooksMutating('printf "%s\\n" "${ echo x; }"'));
 
     const ws = workspace();
     const ctx = makeCtx(ws);

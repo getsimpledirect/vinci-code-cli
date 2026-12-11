@@ -294,7 +294,8 @@ function bashTokensLookMutating(tokens: readonly ParsedShellToken[]): boolean {
           word === "-fprintf",
       );
   }
-  return !READ_ONLY_BASH.has(cmd);
+  if (!READ_ONLY_BASH.has(cmd)) return true;
+  return tokens.slice(1).some((token) => token.hasShellContext);
 }
 
 /**
@@ -307,7 +308,11 @@ function bashTokensLookMutating(tokens: readonly ParsedShellToken[]): boolean {
 export function bashLooksMutating(command: string): boolean {
   const text = command.trim();
   if (!text) return false;
-  if (/\$\(|`|\$\{[ \t\n|]/.test(text)) return true;
+  // Collapse only unescaped backslash-newline continuations (`\\` + newline stays intact).
+  const withoutContinuations = text.replace(/\\(\r?\n|[\s\S])/g, (match, escaped: string) =>
+    escaped === "\n" || escaped === "\r\n" ? "" : match,
+  );
+  if (/\$\(|`|\$\{[ \t\n|]/.test(withoutContinuations)) return true;
   // Output redirection writes files — except into /dev/null (also scrub fd dups like 2>&1).
   const scrubbed = text.replace(/[&\d]?>{1,2}\s*\/dev\/null/g, " ").replace(/\d?>&\d/g, " ");
   if (scrubbed.includes(">")) return true;

@@ -1990,7 +1990,7 @@ function segmentOrCompoundMutatesCommandLookupEnv(
     if (stripped !== rawTokens && segmentMutatesCommandLookupEnv(stripped)) return true;
   }
   if (!rawTokens || /[(){}\n]/.test(segment)) {
-    return /(?:^|[;|&({}\n!])\s*(?:(?:if|elif|else|then|while|until|do|time|\{)\s+)*(?:(?:export|declare|typeset|local|readonly|unset|builtin|command)(?:\s+-[A-Za-z-]+)*\s+)?(?:IFS|PATH|LD_[A-Za-z0-9_]*|DYLD_[A-Za-z0-9_]*|ENV|BASH_ENV)(?:=|\b)/.test(
+    return /(?:^|[;|&({}\n!])\s*(?:(?:if|elif|else|then|while|until|do|time|\{|!)\s+)*(?:(?:export|declare|typeset|local|readonly|unset|builtin|command)(?:\s+-[A-Za-z0-9-]+)*\s+){0,4}(?:IFS|PATH|LD_[A-Za-z0-9_]*|DYLD_[A-Za-z0-9_]*|ENV|BASH_ENV)(?:=|\b)/.test(
       segment,
     );
   }

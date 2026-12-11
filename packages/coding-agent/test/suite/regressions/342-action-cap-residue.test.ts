@@ -64,6 +64,7 @@ import { createReadTool } from "../../../src/core/tools/read.ts";
 import { ToolExecutionComponent } from "../../../src/modes/interactive/components/tool-execution.ts";
 import { InteractiveMode } from "../../../src/modes/interactive/interactive-mode.ts";
 import { initTheme, theme } from "../../../src/modes/interactive/theme/theme.ts";
+import { getShellConfig, setUnixDefaultBashPathForTests } from "../../../src/utils/shell.ts";
 import { createHarness, type Harness } from "../harness.ts";
 
 function stripAnsi(text: string): string {
@@ -4864,6 +4865,9 @@ describe("PR #346 R28 regressions", () => {
 			"if export PATH=/tmp:$PATH; then cat owner.ts; fi",
 			"if true; then export PATH=/tmp:$PATH; cat owner.ts; fi",
 			"{ export PATH=/tmp:$PATH; } && cat owner.ts",
+			"{ builtin export PATH=/tmp:$PATH; } && cat owner.ts",
+			"{ command builtin export PATH=/tmp:$PATH; } && cat owner.ts",
+			"{ builtin export PATH=/tmp:$PATH; cat owner.ts; }",
 			"{ export PATH=/tmp:$PATH; cat owner.ts; }",
 			"if true; then { export PATH=/tmp:$PATH; }; fi; cat owner.ts",
 			"if true; then { export PATH=/tmp:$PATH; cat owner.ts; }; fi",
@@ -4877,6 +4881,34 @@ describe("PR #346 R28 regressions", () => {
 			addVinciSourceOwnershipCandidates(["owner.ts"]);
 			await fComp.result("bash", { command: r38CompoundCmd }, "export const root = true;\n", false);
 			expect(pendingVinciSourceOwnershipPaths(), r38CompoundCmd).toEqual(["owner.ts"]);
+		}
+
+		// R41 F2: bashLooksMutating collapses unescaped line continuations and flags READ_ONLY_BASH builtins with shell-context args.
+		expect(bashLooksMutating(['printf "%s\\n" "', "$", '{FILE}"'].join(""))).toBe(false);
+		expect(bashLooksMutating(['printf "%s\\n" "', "$\\\\\n", '(literal)"'].join(""))).toBe(false);
+		expect(bashLooksMutating(['printf "%s\\n" "', "$", '{ echo x; }"'].join(""))).toBe(true);
+		expect(bashLooksMutating(['printf "%s\\n" "', "$\\\n{\\\n echo x; }", '"'].join(""))).toBe(true);
+		expect(bashLooksMutating(['printf "%s\\n" "', "$\\\n(touch x)", '"'].join(""))).toBe(true);
+		expect(bashLooksMutating(['echo "', "$", '{X:-$(touch x)}"'].join(""))).toBe(true);
+
+		// R41 F3: when /bin/bash is absent and PATH has `bash` without `which`, both resolveDefaultProbeShell and getShellConfig find `bash`.
+		const bashWithoutWhichDir = mkdtempSync(join(tmpdir(), "r41-bash-no-which-"));
+		tempDirs.push(bashWithoutWhichDir);
+		const pathOnlyBash = join(bashWithoutWhichDir, "bash");
+		writeFileSync(pathOnlyBash, "#!/bin/sh\nexit 0\n", "utf8");
+		chmodSync(pathOnlyBash, 0o755);
+		try {
+			setDefaultProbeBashPathsForTests(["/nonexistent/bash"]);
+			setUnixDefaultBashPathForTests("/nonexistent/bash");
+			vi.stubEnv("PATH", bashWithoutWhichDir);
+			expect(resolveDefaultProbeShell(["/nonexistent/bash"], "/bin/sh", bashWithoutWhichDir)).toBe(pathOnlyBash);
+			if (process.platform !== "win32") {
+				expect(getShellConfig().shell).toBe(pathOnlyBash);
+			}
+		} finally {
+			setDefaultProbeBashPathsForTests(undefined);
+			setUnixDefaultBashPathForTests(undefined);
+			vi.unstubAllEnvs();
 		}
 	});
 });

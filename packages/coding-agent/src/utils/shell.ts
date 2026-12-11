@@ -1,5 +1,5 @@
-import { existsSync } from "node:fs";
-import { delimiter } from "node:path";
+import { accessSync, constants, existsSync, statSync } from "node:fs";
+import { delimiter, join } from "node:path";
 import { spawn, spawnSync } from "child_process";
 import { getBinDir } from "../config.ts";
 
@@ -19,6 +19,22 @@ function isLegacyWslBashPath(path: string): boolean {
 
 function getBashShellConfig(shell: string): ShellConfig {
 	return isLegacyWslBashPath(shell) ? { shell, args: ["-s"], commandTransport: "stdin" } : { shell, args: ["-c"] };
+}
+
+function findExecutableOnPath(binaryName: string, pathEnv: string | undefined = process.env.PATH): string | null {
+	if (!pathEnv) return null;
+	for (const dir of pathEnv.split(delimiter)) {
+		if (!dir) continue;
+		const candidate = join(dir, binaryName);
+		try {
+			if (!statSync(candidate).isFile()) continue;
+			accessSync(candidate, constants.X_OK);
+			return candidate;
+		} catch {
+			// Ignore missing or non-executable entries
+		}
+	}
+	return null;
 }
 
 function findBashOnPath(): string | null {
@@ -42,7 +58,8 @@ function findBashOnPath(): string | null {
 		return null;
 	}
 
-	// Unix: Use 'which' and trust its output (handles Termux and special filesystems)
+	// Unix: Use 'which' and trust its output (handles Termux and special filesystems),
+	// then fall back to scanning PATH directly when `which` is absent or fails.
 	try {
 		const result = spawnSync("which", ["bash"], { encoding: "utf-8", timeout: 5000 });
 		if (result.status === 0 && result.stdout) {
@@ -54,7 +71,14 @@ function findBashOnPath(): string | null {
 	} catch {
 		// Ignore errors
 	}
-	return null;
+	return findExecutableOnPath("bash");
+}
+
+let unixDefaultBashPathOverride: string | undefined;
+
+/** Test-only override for the default `/bin/bash` probe path in `getShellConfig()`. */
+export function setUnixDefaultBashPathForTests(path?: string): void {
+	unixDefaultBashPathOverride = path;
 }
 
 /**
@@ -107,8 +131,9 @@ export function getShellConfig(customShellPath?: string): ShellConfig {
 	}
 
 	// Unix: try /bin/bash, then bash on PATH, then fallback to sh
-	if (existsSync("/bin/bash")) {
-		return getBashShellConfig("/bin/bash");
+	const defaultUnixBash = unixDefaultBashPathOverride ?? "/bin/bash";
+	if (existsSync(defaultUnixBash)) {
+		return getBashShellConfig(defaultUnixBash);
 	}
 
 	const bashOnPath = findBashOnPath();
