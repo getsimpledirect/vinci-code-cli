@@ -116,7 +116,7 @@ export function getShellConfig(customShellPath?: string): ShellConfig {
 		return getBashShellConfig(bashOnPath);
 	}
 
-	return { shell: "sh", args: ["-c"] };
+	return { shell: existsSync("/bin/sh") ? "/bin/sh" : "sh", args: ["-c"] };
 }
 
 export function getShellEnv(): NodeJS.ProcessEnv {

@@ -21,6 +21,7 @@ import {
 	resetVinciSourceOwnership,
 	resolveDefaultProbeShell,
 	sanitizedShellProbeEnv,
+	setDefaultProbeBashPathsForTests,
 	splitQuotedShellSegments,
 } from "../../../../../vinci/extensions/lib/source-ownership-state.ts";
 import {
@@ -4757,30 +4758,115 @@ describe("PR #346 R28 regressions", () => {
 		expect(bashLooksMutating('sort "$OUT"')).toBe(true);
 		expect(bashLooksMutating('sort -- "$FILE"')).toBe(false);
 
-		// R38 F2: backslash-newline continuations inside double-quoted expansions still mark multi-arg/subshell mutating.
+		// R38 F2 + R40 F2: backslash-newline continuations, array case/transform modifiers, and Bash 5.3 brace command substitutions inside double quotes stay mutating (while scalar `${FILE}` after `--` stays read-only).
 		expect(bashLooksMutating('uniq "$\\\n@"')).toBe(true);
 		expect(bashLooksMutating('uniq "$\\\n(echo a)"')).toBe(true);
 		expect(bashLooksMutating('uniq "$\\\n{\\\nFILES[@]\\\n}"')).toBe(true);
 		expect(bashLooksMutating('uniq "$\\\\\n(literal)"')).toBe(false);
+		expect(bashLooksMutating(['uniq "', "$", '{FILES[@]^}"'].join(""))).toBe(true);
+		expect(bashLooksMutating(['uniq "', "$", '{FILES[@],}"'].join(""))).toBe(true);
+		expect(bashLooksMutating(['uniq "', "$", '{FILES[@]@Q}"'].join(""))).toBe(true);
+		expect(bashLooksMutating(['sort -- "', "$", '{FILES[@]^}"'].join(""))).toBe(true);
+		expect(bashLooksMutating(['sort -t "', "$", '{FILES[@],}" owner.ts'].join(""))).toBe(true);
+		expect(bashLooksMutating(['sort -- "', "$", '{ echo out.txt; }"', ""].join(""))).toBe(true);
+		expect(bashLooksMutating(['sort -- "', "$", '{|echo out.txt;}"'].join(""))).toBe(true);
+		expect(bashLooksMutating(['sort -- "', "$\\\n{\\\n echo out.txt; }", '"'].join(""))).toBe(true);
+		expect(bashLooksMutating(['sort -- "', "$", '{X:-$(touch x)}"'].join(""))).toBe(true);
+		expect(bashLooksMutating(['sort -- "', "$", "{X:-", "$", '{ touch x; }}"'].join(""))).toBe(true);
+		expect(bashLooksMutating(['sort -- "', "$", '{FILE}"'].join(""))).toBe(false);
 
-		// R38 F3: default probe shell lookup never falls back through inherited PATH `which`/`sh`.
-		const poisonedBin = mkdtempSync(join(tmpdir(), "r38-probe-path-"));
-		tempDirs.push(poisonedBin);
-		const poisonedBash = join(poisonedBin, "bash");
-		const poisonedSh = join(poisonedBin, "sh");
-		writeFileSync(poisonedBash, "#!/bin/sh\necho A\n", "utf8");
+		// R40 F3: probe shell agrees with execution PATH bash when /bin/bash is absent, ignores bare PATH `sh`, and drives end-to-end heredoc attribution.
+		const shOnlyDir = mkdtempSync(join(tmpdir(), "r40-probe-sh-only-"));
+		tempDirs.push(shOnlyDir);
+		const poisonedSh = join(shOnlyDir, "sh");
 		writeFileSync(poisonedSh, "#!/bin/sh\necho A\n", "utf8");
-		chmodSync(poisonedBash, 0o755);
 		chmodSync(poisonedSh, 0o755);
-		vi.stubEnv("PATH", `${poisonedBin}:${process.env.PATH ?? "/usr/bin:/bin"}`);
-		expect(resolveDefaultProbeShell(["/nonexistent/bash"], "/bin/sh")).toBe("/bin/sh");
+		expect(resolveDefaultProbeShell(["/nonexistent/bash"], "/bin/sh", shOnlyDir)).toBe("/bin/sh");
 
-		// R38 F4: compound commands and expansion-containing exports before `if`/`then`/subshell block false ownership credit.
+		const nonUnicodeBashDir = mkdtempSync(join(tmpdir(), "r40-non-unicode-bash-"));
+		tempDirs.push(nonUnicodeBashDir);
+		const fakeBash = join(nonUnicodeBashDir, "bash");
+		writeFileSync(fakeBash, '#!/bin/sh\nexec /bin/sh "$@"\n', "utf8");
+		chmodSync(fakeBash, 0o755);
+		expect(resolveDefaultProbeShell(["/nonexistent/bash"], "/bin/sh", nonUnicodeBashDir)).toBe(fakeBash);
+
+		const unicodeHeredocCmd = ["cat <<$'\\U00000041END'", "not closed in dash/sh", "AEND", "cat owner.ts"].join("\n");
+		try {
+			setDefaultProbeBashPathsForTests(["/nonexistent/bash"]);
+			resetAnsiCUnicodeProbeCacheForTests();
+			vi.stubEnv("PATH", `${nonUnicodeBashDir}:/usr/bin:/bin`);
+			const fProbeNonUnicode = createLoopbreakFixture(repo, {
+				beforeExtensions: [scope as unknown as (pi: never) => void],
+				extraCtx: { hasUI: false },
+			});
+			await fProbeNonUnicode.start("Fix bug safely");
+			resetVinciSourceOwnership();
+			addVinciSourceOwnershipCandidates(["owner.ts"]);
+			// Under /bin/sh or non-unicode `bash` on PATH, `$'\U00000041END'` does not close at `AEND`, so `cat owner.ts` stays in heredoc.
+			await fProbeNonUnicode.result(
+				"bash",
+				{ command: unicodeHeredocCmd },
+				"not closed in dash/sh\nexport const root = true;\n",
+				false,
+			);
+			expect(pendingVinciSourceOwnershipPaths()).toEqual(["owner.ts"]);
+
+			// Unicode-capable `bash` on PATH decodes `$'\U00000041END'` -> `AEND`, closes at `AEND`, and credits `owner.ts`.
+			const realBashDir = mkdtempSync(join(tmpdir(), "r40-real-bash-"));
+			tempDirs.push(realBashDir);
+			const realBashLink = join(realBashDir, "bash");
+			const unicodeBash = ["/bin/bash", "/usr/bin/bash", "/usr/local/bin/bash", "/opt/homebrew/bin/bash"].find(
+				(p) => {
+					if (!existsSync(p)) return false;
+					try {
+						return (
+							execFileSync(p, ["--noprofile", "--norc", "-c", "printf '%s' $'\\u0041'"], {
+								encoding: "utf8",
+							}) === "A"
+						);
+					} catch {
+						return false;
+					}
+				},
+			);
+			if (unicodeBash) {
+				symlinkSync(unicodeBash, realBashLink);
+			} else {
+				// macOS /bin/bash is 3.2 (no \u/\U ANSI-C support); exercise PATH `bash` resolution with a standalone probe binary.
+				writeFileSync(realBashLink, "#!/bin/sh\nprintf 'A'\n", "utf8");
+				chmodSync(realBashLink, 0o755);
+			}
+			resetAnsiCUnicodeProbeCacheForTests();
+			vi.stubEnv("PATH", `${realBashDir}:/usr/bin:/bin`);
+			const fProbeRealUnicode = createLoopbreakFixture(repo, {
+				beforeExtensions: [scope as unknown as (pi: never) => void],
+				extraCtx: { hasUI: false },
+			});
+			await fProbeRealUnicode.start("Fix bug safely");
+			resetVinciSourceOwnership();
+			addVinciSourceOwnershipCandidates(["owner.ts"]);
+			await fProbeRealUnicode.result(
+				"bash",
+				{ command: unicodeHeredocCmd },
+				"not closed in dash/sh\nexport const root = true;\n",
+				false,
+			);
+			expect(pendingVinciSourceOwnershipPaths()).toEqual([]);
+		} finally {
+			setDefaultProbeBashPathsForTests(undefined);
+			resetAnsiCUnicodeProbeCacheForTests();
+			vi.unstubAllEnvs();
+		}
+
+		// R38 F4 + R40 F1: compound commands and brace groups exporting lookup env vars block false ownership credit.
 		for (const r38CompoundCmd of [
 			'export PATH="$DIR:$PATH"; if true; then cat owner.ts; fi',
 			"if export PATH=/tmp:$PATH; then cat owner.ts; fi",
 			"if true; then export PATH=/tmp:$PATH; cat owner.ts; fi",
-			"(export PATH=/tmp:$PATH) && cat owner.ts",
+			"{ export PATH=/tmp:$PATH; } && cat owner.ts",
+			"{ export PATH=/tmp:$PATH; cat owner.ts; }",
+			"if true; then { export PATH=/tmp:$PATH; }; fi; cat owner.ts",
+			"if true; then { export PATH=/tmp:$PATH; cat owner.ts; }; fi",
 		]) {
 			const fComp = createLoopbreakFixture(repo, {
 				beforeExtensions: [scope as unknown as (pi: never) => void],

@@ -1,9 +1,9 @@
 /** Shared dependency-ownership state across isolated Vinci extension loaders. */
 import { Buffer } from "node:buffer";
 import { execFileSync } from "node:child_process";
-import { existsSync, realpathSync } from "node:fs";
+import { accessSync, constants, existsSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { isAbsolute, join, posix, relative, resolve } from "node:path";
+import { delimiter, isAbsolute, join, posix, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 type SourceOwnershipStore = {
@@ -883,20 +883,41 @@ export function sanitizedShellProbeEnv(environment: NodeJS.ProcessEnv = process.
   return env;
 }
 
-const DEFAULT_PROBE_BASH_PATHS = [
-  "/bin/bash",
-  "/usr/bin/bash",
-  "/usr/local/bin/bash",
-  "/opt/homebrew/bin/bash",
-] as const;
+const DEFAULT_PROBE_BASH_PATHS = ["/bin/bash"] as const;
+let probeBashCandidatesOverride: readonly string[] | undefined;
+
+/** Test-only override for primary probe bash paths before PATH lookup. */
+export function setDefaultProbeBashPathsForTests(paths?: readonly string[]): void {
+  probeBashCandidatesOverride = paths;
+}
+
+function findExecutableOnPath(binaryName: string, pathEnv: string | undefined): string | null {
+  if (!pathEnv) return null;
+  for (const dir of pathEnv.split(delimiter)) {
+    if (!dir) continue;
+    const candidate = join(dir, binaryName);
+    try {
+      const st = statSync(candidate);
+      if (!st.isFile()) continue;
+      accessSync(candidate, constants.X_OK);
+      return candidate;
+    } catch {
+      // Ignore missing or non-executable entries.
+    }
+  }
+  return null;
+}
 
 export function resolveDefaultProbeShell(
-  bashCandidates: readonly string[] = DEFAULT_PROBE_BASH_PATHS,
+  bashCandidates: readonly string[] = probeBashCandidatesOverride ?? DEFAULT_PROBE_BASH_PATHS,
   fallbackShellPath = "/bin/sh",
+  pathEnv: string | undefined = process.env.PATH,
 ): string {
   for (const candidate of bashCandidates) {
     if (existsSync(candidate)) return candidate;
   }
+  const bashOnPath = findExecutableOnPath("bash", pathEnv);
+  if (bashOnPath) return bashOnPath;
   return existsSync(fallbackShellPath) ? fallbackShellPath : "/bin/sh";
 }
 
@@ -1034,6 +1055,25 @@ function collapseDoubleQuotedLineContinuations(segment: string, startIndex: numb
   return out;
 }
 
+function containsUnescapedCommandSub(inner: string): boolean {
+  for (let index = 0; index < inner.length; index++) {
+    const ch = inner[index];
+    if (ch === "\\") {
+      index++;
+      continue;
+    }
+    if (ch === "`") return true;
+    if (ch === "$") {
+      const next = inner[index + 1];
+      if (next === "(") return true;
+      if (next === "{" && (inner[index + 2] === " " || inner[index + 2] === "\t" || inner[index + 2] === "\n" || inner[index + 2] === "|")) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 function doubleQuotedDollarHasMultiWordOrSubshell(segment: string, dollarIndex: number): boolean {
   const tail = collapseDoubleQuotedLineContinuations(segment, dollarIndex + 1);
   const next = tail[0];
@@ -1068,10 +1108,11 @@ function doubleQuotedDollarHasMultiWordOrSubshell(segment: string, dollarIndex: 
   }
   if (depth !== 0) return true;
   const inner = tail.slice(1, cursor);
+  if (/^[ \t\n|]/.test(inner) || containsUnescapedCommandSub(inner)) return true;
   return (
-    /^@(?=$|[:#%/])/.test(inner) ||
-    /^(?:!)?[A-Za-z_][A-Za-z0-9_]*\[@\](?=$|[:#%/])/.test(inner) ||
-    /^![A-Za-z_][A-Za-z0-9_]*@$/.test(inner)
+    /^@(?=$|[:#%/^,@+?=-])/.test(inner) ||
+    /^(?:!)?[A-Za-z_][A-Za-z0-9_]*\[@\](?=$|[:#%/^,@+?=-])/.test(inner) ||
+    /^![A-Za-z_][A-Za-z0-9_]*@(?=$|[:#%/^,@+?=-])/.test(inner)
   );
 }
 
@@ -1948,8 +1989,8 @@ function segmentOrCompoundMutatesCommandLookupEnv(
     const stripped = stripCompoundPrefixes(rawTokens);
     if (stripped !== rawTokens && segmentMutatesCommandLookupEnv(stripped)) return true;
   }
-  if (!rawTokens || /[()]/.test(segment)) {
-    return /(?:^|[;|&({!])\s*(?:(?:if|elif|else|then|while|until|do|time)\s+)*(?:(?:export|declare|typeset|local|readonly|unset|builtin|command)(?:\s+-[A-Za-z-]+)*\s+)?(?:IFS|PATH|LD_[A-Za-z0-9_]*|DYLD_[A-Za-z0-9_]*|ENV|BASH_ENV)(?:=|\b)/.test(
+  if (!rawTokens || /[(){}\n]/.test(segment)) {
+    return /(?:^|[;|&({}\n!])\s*(?:(?:if|elif|else|then|while|until|do|time|\{)\s+)*(?:(?:export|declare|typeset|local|readonly|unset|builtin|command)(?:\s+-[A-Za-z-]+)*\s+)?(?:IFS|PATH|LD_[A-Za-z0-9_]*|DYLD_[A-Za-z0-9_]*|ENV|BASH_ENV)(?:=|\b)/.test(
       segment,
     );
   }

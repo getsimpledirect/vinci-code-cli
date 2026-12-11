@@ -307,7 +307,7 @@ function bashTokensLookMutating(tokens: readonly ParsedShellToken[]): boolean {
 export function bashLooksMutating(command: string): boolean {
   const text = command.trim();
   if (!text) return false;
-  if (/\$\(|`/.test(text)) return true;
+  if (/\$\(|`|\$\{[ \t\n|]/.test(text)) return true;
   // Output redirection writes files — except into /dev/null (also scrub fd dups like 2>&1).
   const scrubbed = text.replace(/[&\d]?>{1,2}\s*\/dev\/null/g, " ").replace(/\d?>&\d/g, " ");
   if (scrubbed.includes(">")) return true;
