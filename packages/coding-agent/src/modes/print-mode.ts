@@ -228,11 +228,13 @@ export function printModeExitCode({
 	lastMessage,
 	submitted,
 	headlessExitHint,
+	deferredCapAbort = false,
 }: {
 	mode: "text" | "json";
 	lastMessage: { role?: string; stopReason?: string; errorMessage?: string } | undefined;
 	submitted: string[];
 	headlessExitHint?: number;
+	deferredCapAbort?: boolean;
 }): { exitCode: number; emitText: boolean; message?: string } {
 	if (lastMessage?.role !== "assistant") {
 		const lastInput = (submitted[submitted.length - 1] ?? "").trim();
@@ -251,8 +253,16 @@ export function printModeExitCode({
 			message: "The run ended without a final answer (provider or stream failure).",
 		};
 	}
-	if (lastMessage.stopReason === "error" || lastMessage.stopReason === "aborted") {
-		return { exitCode: 1, emitText: false, message: lastMessage.errorMessage || `Request ${lastMessage.stopReason}` };
+	if (lastMessage.stopReason === "error") {
+		return { exitCode: 1, emitText: false, message: lastMessage.errorMessage || "Request error" };
+	}
+	if (lastMessage.stopReason === "aborted") {
+		return {
+			// [vinci] Ordinary aborts override exit hint 3 with operational failure 1; only a deferred cap turnstop preserves blocked exit 3.
+			exitCode: deferredCapAbort && headlessExitHint === 3 ? 3 : 1,
+			emitText: false,
+			message: lastMessage.errorMessage || "Request aborted",
+		};
 	}
 	if (lastMessage.stopReason === "length") {
 		return {
@@ -279,6 +289,7 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntime, options: Pr
 	let signalExitCode: number | undefined;
 	let printRunId: string | undefined;
 	let headlessHintApplied = false;
+	let deferredCapAbort = false;
 	let finalAssistantTimestamp: number | undefined;
 	const signalCleanupHandlers: Array<() => void> = [];
 	const timeoutMs = printModePrestreamTimeoutMs();
@@ -527,18 +538,21 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntime, options: Pr
 			// ONE decision, shared by both modes. Keeping this inline is how `--mode json` drifted to
 			// always-0 while text mode was fixed; printModeExitCode is unit-tested for both modes.
 			const headlessExitHint = session.extensionRunner?.getHeadlessExitHint();
+			deferredCapAbort = session.extensionRunner?.isDeferredCapAbort?.() ?? false;
 			const decision = printModeExitCode({
 				mode,
 				lastMessage,
 				submitted,
 				headlessExitHint,
+				deferredCapAbort,
 			});
 			headlessHintApplied =
 				lastMessage?.role === "assistant" &&
-				lastMessage.stopReason === "stop" &&
 				typeof headlessExitHint === "number" &&
 				headlessExitHint > 0 &&
-				decision.exitCode === headlessExitHint;
+				decision.exitCode === headlessExitHint &&
+				(lastMessage.stopReason === "stop" ||
+					(deferredCapAbort && lastMessage.stopReason === "aborted" && headlessExitHint === 3));
 			finalAssistantTimestamp = lastMessage?.role === "assistant" ? lastMessage.timestamp : undefined;
 			if (decision.message) console.error(decision.message);
 			exitCode = decision.exitCode;
@@ -555,6 +569,7 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntime, options: Pr
 	} catch (error: unknown) {
 		console.error(error instanceof Error ? error.message : String(error));
 		headlessHintApplied = false;
+		deferredCapAbort = false;
 		exitCode = 1;
 	} finally {
 		cancelPrestreamWatchdog();
@@ -577,7 +592,8 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntime, options: Pr
 		const sameAssistant =
 			lastEntry?.type === "message" &&
 			lastEntry.message.role === "assistant" &&
-			lastEntry.message.stopReason === "stop" &&
+			(lastEntry.message.stopReason === "stop" ||
+				(deferredCapAbort && lastEntry.message.stopReason === "aborted")) &&
 			lastEntry.message.timestamp === finalAssistantTimestamp;
 		const stopEntry = reversedEntries.find(
 			(entry) =>

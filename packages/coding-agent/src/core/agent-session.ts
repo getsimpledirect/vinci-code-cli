@@ -25,7 +25,7 @@ import type {
 	PrepareNextTurnContext,
 	ThinkingLevel,
 } from "@earendil-works/pi-agent-core";
-import type { AssistantMessage, ImageContent, Message, Model, TextContent } from "@earendil-works/pi-ai/compat";
+import type { AssistantMessage, ImageContent, Model, TextContent } from "@earendil-works/pi-ai/compat";
 import {
 	clampThinkingLevel,
 	cleanupSessionResources,
@@ -285,6 +285,7 @@ interface DeferredNestedPrompt {
 	text?: string;
 	images?: ImageContent[];
 	streamingBehavior?: "steer" | "followUp";
+	source?: InputSource;
 	cancelled?: boolean;
 	consumed?: boolean;
 }
@@ -336,8 +337,18 @@ export class AgentSession {
 
 	/** Tracks pending steering messages for UI display. Removed when delivered. */
 	private _steeringMessages: string[] = [];
+	/** Parallel origins for pending steering messages so delivery identifies user vs extension inputs. */
+	private _steeringSources: InputSource[] = [];
+	/** Exact message object references matching _steeringMessages/_steeringSources to avoid identical-text collisions. */
+	private _steeringObjects: AgentMessage[] = [];
 	/** Tracks pending follow-up messages for UI display. Removed when delivered. */
 	private _followUpMessages: string[] = [];
+	/** Parallel origins for pending follow-up messages so delivery identifies user vs extension inputs. */
+	private _followUpSources: InputSource[] = [];
+	/** Exact message object references matching _followUpMessages/_followUpSources to avoid identical-text collisions. */
+	private _followUpObjects: AgentMessage[] = [];
+	/** Exact input origin (and whether message_start must emit it) for direct _runAgentPrompt messages. */
+	private _directPromptSources = new WeakMap<AgentMessage, { source: InputSource; emitOnMessageStart: boolean }>();
 	/** A capped prompt owns its pending fresh continue until the prompt settles. */
 	private _vinciPrompt?: { followUp?: VinciFreshFollowUp };
 	private _vinciActionLimitStop?: VinciActionLimitStop;
@@ -656,20 +667,23 @@ export class AgentSession {
 
 		// When a user message starts, check if it's from either queue and remove it BEFORE emitting
 		// This ensures the UI sees the updated queue state
+		let queuedInputSource: InputSource | undefined;
 		if (event.type === "message_start" && event.message.role === "user") {
 			this._overflowRecoveryAttempted = false;
-			const messageText = this._getUserMessageText(event.message);
-			if (messageText) {
-				// Check steering queue first
-				const steeringIndex = this._steeringMessages.indexOf(messageText);
-				if (steeringIndex !== -1) {
-					this._steeringMessages.splice(steeringIndex, 1);
+			const isDirectPrompt = this._directPromptSources.has(event.message);
+			if (!isDirectPrompt) {
+				const steeringObjIndex = this._steeringObjects.indexOf(event.message);
+				if (steeringObjIndex !== -1) {
+					this._steeringMessages.splice(steeringObjIndex, 1);
+					queuedInputSource = this._steeringSources.splice(steeringObjIndex, 1)[0];
+					this._steeringObjects.splice(steeringObjIndex, 1);
 					this._emitQueueUpdate();
 				} else {
-					// Check follow-up queue
-					const followUpIndex = this._followUpMessages.indexOf(messageText);
-					if (followUpIndex !== -1) {
-						this._followUpMessages.splice(followUpIndex, 1);
+					const followUpObjIndex = this._followUpObjects.indexOf(event.message);
+					if (followUpObjIndex !== -1) {
+						this._followUpMessages.splice(followUpObjIndex, 1);
+						queuedInputSource = this._followUpSources.splice(followUpObjIndex, 1)[0];
+						this._followUpObjects.splice(followUpObjIndex, 1);
 						this._emitQueueUpdate();
 					}
 				}
@@ -678,7 +692,7 @@ export class AgentSession {
 
 		try {
 			// Emit to extensions first, then notify session listeners.
-			await this._emitExtensionEvent(event);
+			await this._emitExtensionEvent(event, queuedInputSource);
 			this._emit(event.type === "agent_end" ? { ...event, willRetry: this._willRetryAfterAgentEnd(event) } : event);
 		} finally {
 			// Print/JSON listeners read the marker during agent_end delivery.
@@ -834,15 +848,6 @@ export class AgentSession {
 		return false;
 	}
 
-	/** Extract text content from a message */
-	private _getUserMessageText(message: Message): string {
-		if (message.role !== "user") return "";
-		const content = message.content;
-		if (typeof content === "string") return content;
-		const textBlocks = content.filter((c) => c.type === "text");
-		return textBlocks.map((c) => (c as TextContent).text).join("");
-	}
-
 	/** Find the last assistant message in agent state (including aborted ones) */
 	private _findLastAssistantMessage(): AssistantMessage | undefined {
 		const messages = this.agent.state.messages;
@@ -872,7 +877,7 @@ export class AgentSession {
 	}
 
 	/** Emit extension events based on agent events */
-	private async _emitExtensionEvent(event: AgentEvent): Promise<void> {
+	private async _emitExtensionEvent(event: AgentEvent, queuedInputSource?: InputSource): Promise<void> {
 		if (event.type === "agent_start") {
 			this._turnIndex = 0;
 			this._vinciActionLimitStop = undefined;
@@ -932,9 +937,17 @@ export class AgentSession {
 			await this._extensionRunner.emit(extensionEvent);
 			this._turnIndex++;
 		} else if (event.type === "message_start") {
+			let effectiveInputSource = queuedInputSource;
+			if (effectiveInputSource === undefined && event.message.role === "user") {
+				const directEntry = this._directPromptSources.get(event.message);
+				if (directEntry?.emitOnMessageStart) {
+					effectiveInputSource = directEntry.source;
+				}
+			}
 			const extensionEvent: MessageStartEvent = {
 				type: "message_start",
 				message: event.message,
+				...(effectiveInputSource !== undefined ? { inputSource: effectiveInputSource } : {}),
 			};
 			await this._extensionRunner.emit(extensionEvent);
 		} else if (event.type === "message_update") {
@@ -1308,10 +1321,21 @@ export class AgentSession {
 		return false;
 	}
 
-	private async _runAgentPrompt(messages: AgentMessage | AgentMessage[]): Promise<void> {
+	private async _runAgentPrompt(
+		messages: AgentMessage | AgentMessage[],
+		source?: InputSource,
+		emitNonExtensionSource = false,
+	): Promise<void> {
 		const prompt: { followUp?: VinciFreshFollowUp } = {};
 		const replacedFollowUp = this._vinciPrompt?.followUp;
 		this._vinciPrompt = prompt;
+		const resolvedDirectSource: InputSource = source ?? "interactive";
+		const emitOnMessageStart = resolvedDirectSource === "extension" || emitNonExtensionSource;
+		for (const msg of Array.isArray(messages) ? messages : [messages]) {
+			if (msg.role === "user") {
+				this._directPromptSources.set(msg, { source: resolvedDirectSource, emitOnMessageStart });
+			}
+		}
 		let followUp: VinciFreshFollowUp | undefined;
 		try {
 			if (replacedFollowUp) this._emitQueueUpdate();
@@ -1589,6 +1613,7 @@ export class AgentSession {
 					ready: false,
 					text,
 					streamingBehavior: options.streamingBehavior,
+					source: options.source ?? "interactive",
 					cancelled: false,
 					consumed: false,
 				};
@@ -1885,9 +1910,9 @@ export class AgentSession {
 			if (entry.cancelled || entry.consumed || !entry.ready || entry.text === undefined) continue;
 			entry.consumed = true;
 			if (entry.streamingBehavior === "followUp") {
-				this._queueFollowUpSync(entry.text, entry.images);
+				this._queueFollowUpSync(entry.text, entry.images, entry.source ?? "interactive");
 			} else {
-				this._queueSteerSync(entry.text, entry.images);
+				this._queueSteerSync(entry.text, entry.images, entry.source ?? "interactive");
 			}
 		}
 	}
@@ -1897,6 +1922,8 @@ export class AgentSession {
 		preflightState: PromptPreflightState | undefined,
 		restoreActive: PromptPreflightState | undefined,
 		nestedStartIndex: number,
+		source?: InputSource,
+		promoted = false,
 	): Promise<void> {
 		// Clear _activePromptPreflight before starting the agent loop so synchronous/microtask
 		// agent_end handlers never observe this completed preflight as active, and queue all
@@ -1904,7 +1931,7 @@ export class AgentSession {
 		if (preflightState && this._activePromptPreflight === preflightState) {
 			this._activePromptPreflight = restoreActive;
 		}
-		const runPromise = this._runAgentPrompt(messages);
+		const runPromise = this._runAgentPrompt(messages, source, promoted);
 		runPromise.catch(() => {});
 		this._queueNestedSync(preflightState, nestedStartIndex);
 		return runPromise;
@@ -1912,7 +1939,7 @@ export class AgentSession {
 
 	private async _prepareFirstReadyNested(
 		preflightState: PromptPreflightState | undefined,
-	): Promise<{ firstIdx: number; messages: AgentMessage[] } | undefined> {
+	): Promise<{ firstIdx: number; messages: AgentMessage[]; source: InputSource } | undefined> {
 		if (!preflightState || preflightState.nested.length === 0) {
 			return undefined;
 		}
@@ -1926,7 +1953,7 @@ export class AgentSession {
 		first.consumed = true;
 		this._emitQueueUpdate();
 		const messages = await this._preparePromptMessages(first.text!, first.images);
-		return { firstIdx, messages };
+		return { firstIdx, messages, source: first.source ?? "interactive" };
 	}
 
 	private async _executePromptBody(
@@ -1939,7 +1966,7 @@ export class AgentSession {
 		heldEntry?: HeldPreflightPrompt,
 	): Promise<{ runPromise?: Promise<void>; caughtError?: { error: unknown } }> {
 		let messages: AgentMessage[] | undefined;
-		let promoted: { firstIdx: number; messages: AgentMessage[] } | undefined;
+		let promoted: { firstIdx: number; messages: AgentMessage[]; source: InputSource } | undefined;
 		let wasHandled = false;
 		let wasQueued = false;
 
@@ -1976,9 +2003,9 @@ export class AgentSession {
 					this._removeHeldPreflightPrompt(heldEntry, false);
 				}
 				if (options.streamingBehavior === "followUp") {
-					this._queueFollowUpSync(resolved.text, resolved.images);
+					this._queueFollowUpSync(resolved.text, resolved.images, options.source ?? "interactive");
 				} else {
-					this._queueSteerSync(resolved.text, resolved.images);
+					this._queueSteerSync(resolved.text, resolved.images, options.source ?? "interactive");
 				}
 				preflightResult?.(true);
 				wasQueued = true;
@@ -2003,6 +2030,8 @@ export class AgentSession {
 							preflightState,
 							restoreActive,
 							fallbackPromoted.firstIdx + 1,
+							fallbackPromoted.source,
+							true,
 						);
 						return { runPromise, caughtError: { error } };
 					}
@@ -2027,6 +2056,8 @@ export class AgentSession {
 					preflightState,
 					restoreActive,
 					promoted.firstIdx + 1,
+					promoted.source,
+					true,
 				),
 			};
 		}
@@ -2039,7 +2070,7 @@ export class AgentSession {
 		}
 
 		return {
-			runPromise: this._launchRunAndDrainNested(messages, preflightState, restoreActive, 0),
+			runPromise: this._launchRunAndDrainNested(messages, preflightState, restoreActive, 0, options?.source),
 		};
 	}
 
@@ -2115,7 +2146,7 @@ export class AgentSession {
 	 * @param images Optional image attachments to include with the message
 	 * @throws Error if text is an extension command
 	 */
-	async steer(text: string, images?: ImageContent[]): Promise<void> {
+	async steer(text: string, images?: ImageContent[], source: InputSource = "interactive"): Promise<void> {
 		// Check for extension commands (cannot be queued)
 		if (text.startsWith("/")) {
 			this._throwIfExtensionCommand(text);
@@ -2123,7 +2154,7 @@ export class AgentSession {
 
 		if (!this.isStreaming && (this._heldRetryAgentEndMessages || this._heldRetryAgentEndRelease)) {
 			await this._settleIdleHeldRetry("new-input");
-			await this.prompt(text, { images, streamingBehavior: "steer" });
+			await this.prompt(text, { images, streamingBehavior: "steer", source });
 			return;
 		}
 
@@ -2131,7 +2162,7 @@ export class AgentSession {
 		let expandedText = this._expandSkillCommand(text);
 		expandedText = expandPromptTemplate(expandedText, [...this.promptTemplates]);
 
-		await this._queueSteer(expandedText, images);
+		await this._queueSteer(expandedText, images, source);
 	}
 
 	/**
@@ -2141,7 +2172,7 @@ export class AgentSession {
 	 * @param images Optional image attachments to include with the message
 	 * @throws Error if text is an extension command
 	 */
-	async followUp(text: string, images?: ImageContent[]): Promise<void> {
+	async followUp(text: string, images?: ImageContent[], source: InputSource = "interactive"): Promise<void> {
 		// Check for extension commands (cannot be queued)
 		if (text.startsWith("/")) {
 			this._throwIfExtensionCommand(text);
@@ -2149,7 +2180,7 @@ export class AgentSession {
 
 		if (!this.isStreaming && (this._heldRetryAgentEndMessages || this._heldRetryAgentEndRelease)) {
 			await this._settleIdleHeldRetry("new-input");
-			await this.prompt(text, { images, streamingBehavior: "followUp" });
+			await this.prompt(text, { images, streamingBehavior: "followUp", source });
 			return;
 		}
 
@@ -2157,49 +2188,63 @@ export class AgentSession {
 		let expandedText = this._expandSkillCommand(text);
 		expandedText = expandPromptTemplate(expandedText, [...this.promptTemplates]);
 
-		await this._queueFollowUp(expandedText, images);
+		await this._queueFollowUp(expandedText, images, source);
 	}
 
 	/**
 	 * Internal: Queue a steering message (already expanded, no extension command check).
 	 */
-	private _queueSteerSync(text: string, images?: ImageContent[]): void {
-		this._steeringMessages.push(text);
-		this._emitQueueUpdate();
+	private _queueSteerSync(text: string, images?: ImageContent[], source: InputSource = "interactive"): void {
 		const content: (TextContent | ImageContent)[] = [{ type: "text", text }];
 		if (images) {
 			content.push(...images);
 		}
-		this.agent.steer({
+		const message: AgentMessage = {
 			role: "user",
 			content,
 			timestamp: Date.now(),
-		});
+		};
+		this._steeringMessages.push(text);
+		this._steeringSources.push(source);
+		this._steeringObjects.push(message);
+		this._emitQueueUpdate();
+		this.agent.steer(message);
 	}
 
-	private async _queueSteer(text: string, images?: ImageContent[]): Promise<void> {
-		this._queueSteerSync(text, images);
+	private async _queueSteer(
+		text: string,
+		images?: ImageContent[],
+		source: InputSource = "interactive",
+	): Promise<void> {
+		this._queueSteerSync(text, images, source);
 	}
 
 	/**
 	 * Internal: Queue a follow-up message (already expanded, no extension command check).
 	 */
-	private _queueFollowUpSync(text: string, images?: ImageContent[]): void {
-		this._followUpMessages.push(text);
-		this._emitQueueUpdate();
+	private _queueFollowUpSync(text: string, images?: ImageContent[], source: InputSource = "interactive"): void {
 		const content: (TextContent | ImageContent)[] = [{ type: "text", text }];
 		if (images) {
 			content.push(...images);
 		}
-		this.agent.followUp({
+		const message: AgentMessage = {
 			role: "user",
 			content,
 			timestamp: Date.now(),
-		});
+		};
+		this._followUpMessages.push(text);
+		this._followUpSources.push(source);
+		this._followUpObjects.push(message);
+		this._emitQueueUpdate();
+		this.agent.followUp(message);
 	}
 
-	private async _queueFollowUp(text: string, images?: ImageContent[]): Promise<void> {
-		this._queueFollowUpSync(text, images);
+	private async _queueFollowUp(
+		text: string,
+		images?: ImageContent[],
+		source: InputSource = "interactive",
+	): Promise<void> {
+		this._queueFollowUpSync(text, images, source);
 	}
 
 	/**
@@ -2331,7 +2376,11 @@ export class AgentSession {
 				: [...this.getFollowUpMessages()];
 		if (!keepVinciFreshFollowUps && this._vinciPrompt) this._vinciPrompt.followUp = undefined;
 		this._steeringMessages = [];
+		this._steeringSources = [];
+		this._steeringObjects = [];
 		this._followUpMessages = [];
+		this._followUpSources = [];
+		this._followUpObjects = [];
 		for (const state of this._preflightStack) {
 			for (const entry of state.nested) {
 				if (!entry.consumed) {

@@ -531,6 +531,38 @@ describe("ExtensionRunner", () => {
 			expect(ctx.mode).toBe("tui");
 			expect(ctx.hasUI).toBe(true);
 		});
+
+		it("preserves default context action fallbacks when bindCore receives partial contextActions", async () => {
+			const result = await discoverAndLoadExtensions([], tempDir, tempDir);
+			const runner = new ExtensionRunner(result.extensions, result.runtime, tempDir, sessionManager, modelRegistry);
+			runner.bindCore(extensionActions, {
+				getModel: () => undefined,
+				getSignal: () => undefined,
+			} as unknown as ExtensionContextActions);
+
+			const ctx = runner.createContext();
+			expect(ctx.hasPendingMessages()).toBe(false);
+			expect(ctx.pendingMessageCount()).toBe(0);
+			expect(ctx.isIdle()).toBe(true);
+			expect(ctx.isProjectTrusted()).toBe(true);
+			expect(() => ctx.abort()).not.toThrow();
+
+			const countOnlyRunner = new ExtensionRunner(
+				result.extensions,
+				result.runtime,
+				tempDir,
+				sessionManager,
+				modelRegistry,
+			);
+			countOnlyRunner.bindCore(extensionActions, {
+				getModel: () => undefined,
+				getSignal: () => undefined,
+				pendingMessageCount: () => 2,
+			} as unknown as ExtensionContextActions);
+			const countOnlyCtx = countOnlyRunner.createContext();
+			expect(countOnlyCtx.pendingMessageCount()).toBe(2);
+			expect(countOnlyCtx.hasPendingMessages()).toBe(true);
+		});
 	});
 
 	describe("error handling", () => {
