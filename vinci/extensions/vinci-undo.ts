@@ -32,6 +32,16 @@ import { spawnSync } from "node:child_process";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { persistVinciVerificationState } from "./lib/control.ts";
+import {
+  isPureSedInvocation,
+  isPureSortInvocation,
+  isPureUniqOperands,
+  matchesGnuLongOptionPrefix,
+  parseShellTokens,
+  type ParsedShellToken,
+  readOnlyGitSubcommand,
+  splitQuotedShellSegments,
+} from "./lib/source-ownership-state.ts";
 import { recordVinciMutation, vinciCheckWarrantedPath } from "./lib/verification-state.ts";
 
 // A restored file that no longer parses is a sign the backup captured a mid-edit / interrupted state, so
@@ -171,8 +181,6 @@ const READ_ONLY_BASH = new Set([
   "uname",
   "tree",
   "diff",
-  "sort",
-  "uniq",
   "cut",
   "basename",
   "dirname",
@@ -193,40 +201,101 @@ const WRAPPER_OPTIONS_WITH_VALUES: Readonly<Record<string, ReadonlySet<string>>>
   xargs: new Set(["-a", "--arg-file", "-d", "--delimiter", "-E", "--eof", "-I", "--replace", "-L", "--max-lines", "-n", "--max-args", "-P", "--max-procs", "-s", "--max-chars"]),
 };
 
-function wrappedCommand(words: readonly string[]): string[] | undefined {
-  const wrapper = words[0]?.replace(/^.*\//, "");
+function wrappedCommandTokens(tokens: readonly ParsedShellToken[]): ParsedShellToken[] | undefined {
+  const wrapper = tokens[0]?.word.replace(/^.*\//, "");
   if (!wrapper || !BASH_WRAPPERS.has(wrapper)) return undefined;
   const optionsWithValues = WRAPPER_OPTIONS_WITH_VALUES[wrapper];
-  for (let index = 1; index < words.length; index++) {
-    const word = words[index];
-    if (wrapper === "env" && /^[A-Za-z_][A-Za-z0-9_]*=/.test(word)) continue;
-    if (word === "--") return words.slice(index + 1);
+  for (let index = 1; index < tokens.length; index++) {
+    const word = tokens[index]!.word;
+    if (wrapper === "env" && tokens[index]!.isAssignment) continue;
+    if (word === "--") return tokens.slice(index + 1);
     if (optionsWithValues.has(word)) {
       index++;
       continue;
     }
     if (word.startsWith("-")) continue;
-    return words.slice(index);
+    return tokens.slice(index);
   }
   return [];
 }
 
-function bashWordsLookMutating(words: string[], segment: string): boolean {
-  if (!words.length) return false;
-  const cmd = words[0].replace(/^.*\//, "");
-  const nested = wrappedCommand(words);
+function bashTokensLookMutating(tokens: readonly ParsedShellToken[]): boolean {
+  if (!tokens.length) return false;
+  const words = tokens.map((entry) => entry.word);
+  const cmd = words[0]!.replace(/^.*\//, "");
+  const nested = wrappedCommandTokens(tokens);
   if (nested) {
-    if (bashWordsLookMutating(nested, nested.join(" "))) return true;
+    if (bashTokensLookMutating(nested)) return true;
     // env without a nested mutation was already classified read-only. The other wrappers were
     // conservatively mutating before wrapper recursion and must not be loosened by this hardening.
     return cmd !== "env";
   }
-  if (cmd === "git") return !GIT_READ_ONLY.has(words[1] ?? "");
-  if (cmd === "sed" || cmd === "awk") {
-    return /(^|\s)(-i\S*|--in-place)/.test(segment);
+  if (cmd === "git") {
+    const subcommand = readOnlyGitSubcommand(words);
+    return !subcommand || !GIT_READ_ONLY.has(subcommand);
   }
-  if (cmd === "find") return /-delete|-exec/.test(segment);
-  return !READ_ONLY_BASH.has(cmd);
+  if (cmd === "sed") {
+    return !isPureSedInvocation(words, { strictFlags: false });
+  }
+  const operandTokens = tokens.map((token) => ({
+    value: token.word,
+    hasShellGlobOrContext: token.hasShellContext || token.hasUnquotedGlob,
+    hasShellExpansion: Boolean(token.hasShellExpansion),
+  }));
+  if (cmd === "sort") {
+    return !isPureSortInvocation(operandTokens);
+  }
+  if (cmd === "uniq") {
+    return !isPureUniqOperands(operandTokens);
+  }
+  if (cmd === "awk") {
+    for (let index = 1; index < words.length; index++) {
+      const word = words[index];
+      if (word === "--") break;
+      if (matchesGnuLongOptionPrefix(word, "--include", 5)) return true;
+      if (word.startsWith("--")) {
+        if (
+          !word.includes("=") &&
+          (matchesGnuLongOptionPrefix(word, "--file", 3) ||
+            matchesGnuLongOptionPrefix(word, "--assign", 3) ||
+            matchesGnuLongOptionPrefix(word, "--field-separator", 3) ||
+            matchesGnuLongOptionPrefix(word, "--source", 3))
+        ) {
+          index++;
+        }
+        continue;
+      }
+      if (word.startsWith("-") && word.length > 1) {
+        for (let charIdx = 1; charIdx < word.length; charIdx++) {
+          const opt = word[charIdx];
+          if (opt === "i") return true;
+          if (opt === "f" || opt === "v" || opt === "F" || opt === "e") {
+            if (charIdx === word.length - 1) index++;
+            break;
+          }
+        }
+      }
+    }
+    return false;
+  }
+  if (cmd === "find") {
+    return words
+      .slice(1)
+      .some(
+        (word) =>
+          word === "-delete" ||
+          word === "-exec" ||
+          word === "-execdir" ||
+          word === "-ok" ||
+          word === "-okdir" ||
+          word === "-fls" ||
+          word === "-fprint" ||
+          word === "-fprint0" ||
+          word === "-fprintf",
+      );
+  }
+  if (!READ_ONLY_BASH.has(cmd)) return true;
+  return tokens.slice(1).some((token) => token.hasShellContext);
 }
 
 /**
@@ -239,18 +308,29 @@ function bashWordsLookMutating(words: string[], segment: string): boolean {
 export function bashLooksMutating(command: string): boolean {
   const text = command.trim();
   if (!text) return false;
-  if (/\$\(|`/.test(text)) return true;
+  // Collapse only unescaped backslash-newline continuations (`\\` + newline stays intact).
+  const withoutContinuations = text.replace(/\\(\r?\n|[\s\S])/g, (match, escaped: string) =>
+    escaped === "\n" || escaped === "\r\n" ? "" : match,
+  );
+  if (/\$\(|`|\$\{[ \t\n|]/.test(withoutContinuations)) return true;
   // Output redirection writes files — except into /dev/null (also scrub fd dups like 2>&1).
   const scrubbed = text.replace(/[&\d]?>{1,2}\s*\/dev\/null/g, " ").replace(/\d?>&\d/g, " ");
   if (scrubbed.includes(">")) return true;
   if (/\btee\b/.test(scrubbed)) return true;
-  for (const segment of scrubbed.split(/&&|\|\||;|\|/)) {
-    const words = segment
-      .trim()
-      .split(/\s+/)
-      .filter((word) => word && !/^[A-Za-z_][A-Za-z0-9_]*=/.test(word)); // skip env-var prefixes
-    if (!words.length) continue;
-    if (bashWordsLookMutating(words, segment)) return true;
+  const segments = splitQuotedShellSegments(scrubbed);
+  if (!segments) return true;
+  for (const rawSegment of segments) {
+    const segment = rawSegment.trim();
+    if (!segment) continue;
+    const tokens = parseShellTokens(segment);
+    if (!tokens) return true;
+    let start = 0;
+    while (start < tokens.length && tokens[start]!.isAssignment) {
+      start++;
+    }
+    const effectiveTokens = start === 0 ? tokens : tokens.slice(start);
+    if (!effectiveTokens.length) continue;
+    if (bashTokensLookMutating(effectiveTokens)) return true;
   }
   return false;
 }

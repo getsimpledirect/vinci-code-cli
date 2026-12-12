@@ -1041,6 +1041,7 @@ await emit("input", {
 });
 await emit("message_start", {
   type: "message_start",
+  inputSource: "interactive",
   message: {
     role: "user",
     content: [{ type: "text", text: "Stop here and explain the failure" }],
@@ -4995,7 +4996,11 @@ process.stdout.write("  verification deviation check: findings, empty/error, and
       await emitWithContext("input", { type: "input", text, source: "interactive", streamingBehavior: "steer" }, { ...context, cwd: digestRepo });
       await emitWithContext(
         "message_start",
-        { type: "message_start", message: { role: "user", content: [{ type: "text", text }], timestamp: Date.now() } },
+        {
+          type: "message_start",
+          inputSource: "interactive",
+          message: { role: "user", content: [{ type: "text", text }], timestamp: Date.now() },
+        },
         { ...context, cwd: digestRepo },
       );
     };

@@ -265,21 +265,23 @@ async function capturePrint(session, mode) {
   }
 }
 
-async function retryAtActionCap(mode) {
-  const { session, faux } = await fixture();
+async function retryAtActionCap(mode, { textOnlyRetry = false } = {}) {
+  const { session, faux, executed } = await fixture();
   session.settingsManager.setRetryEnabled(true);
   const retryWrites = Array.from({ length: 26 }, (_, index) => call("write", `retry-write-${index + 1}`));
   faux.setResponses([
     exhaust(),
     fauxAssistantMessage([], { stopReason: "error", errorMessage: "503 Service Unavailable" }),
-    fauxAssistantMessage(retryWrites, { stopReason: "toolUse" }),
+    ...(textOnlyRetry ? [] : [fauxAssistantMessage(retryWrites, { stopReason: "toolUse" })]),
     fauxAssistantMessage(closing),
   ]);
   const result = await capturePrint(session, mode);
   assert.deepEqual(result.ends.map(({ willRetry, limit }) => [willRetry, limit]), [[true, 25], [false, 25]],
     "the provider error will retry with the cap set and the retry also ends capped");
+  assert.equal(executed.filter((id) => /^write-/.test(id)).length, 25, "the initial attempt stops at 25 writes");
+  assert.equal(executed.filter((id) => /^retry-write-/.test(id)).length, 0, "an ordinary provider retry never resets the action budget");
   assert.equal(result.exitCode, 0, "the provider retry completes with a final answer");
-  return result;
+  return { ...result, executed };
 }
 
 let failures = 0;
@@ -492,17 +494,17 @@ try {
         // Exercise the real read-only shell hook with escalation disabled and no shell execution.
         runner.createContext = () => Object.defineProperty(createContext(), "model", { value: undefined });
         const blocks = [];
-        for (let i = 1; i <= 7; i++) {
+        for (let i = 1; i <= 5; i++) {
           const result = await runner.emitToolCall({
             type: "tool_call", toolName: "bash", toolCallId: `status-${i}`, input: { command: "git status" },
           });
           blocks.push(result?.reason);
         }
+        const actionCapReason =
+          "Vinci reached the limit of 25 actions allowed in one turn before finishing. Type continue to start a fresh turn on the same task.";
         assert.deepEqual(blocks, [undefined, undefined,
-          "Vinci paused a repeated action to try another approach.",
-          "Vinci paused a repeated action and reconsidered it.",
-          ...Array(3).fill("Vinci stopped a repeated action before it could run again."),
-        ], "three firm fixation blocks follow the first action-cap block");
+          ...Array(3).fill(actionCapReason),
+        ], "three post-cap repeat blocks follow the first action-cap block with the authoritative cap reason");
         const signal = session.agent.signal;
         fire();
         assert.equal(signal.aborted, true, "the repeat block's timer aborts the original run");
@@ -555,6 +557,56 @@ try {
       "the final capped agent_end carries vinciActionLimit");
   });
 
+  await check("N1b text-only retry preserves action-cap diagnostics on terminal agent_end", async () => {
+    for (const mode of ["text", "json"]) {
+      const { stdout, stderr, ends: [retryEnd, finalEnd] } = await retryAtActionCap(mode, { textOnlyRetry: true });
+      assert.doesNotMatch(stderr.slice(retryEnd.stderrOffset, finalEnd.stderrOffset).join(""), /Vinci stopped at the limit/,
+        `${mode} text-only retry: stderr has no cap line on willRetry agent_end`);
+      assert.equal(stderr.slice(finalEnd.stderrOffset).join(""), `${capLine}\n`,
+        `${mode} text-only retry: stderr emits cap line on terminal agent_end`);
+      if (mode === "json") {
+        const ends = jsonEvents(stdout).filter((event) => event.type === "agent_end");
+        assert.deepEqual(ends.map((event) => event.willRetry), [true, false]);
+        assert.equal(Object.hasOwn(ends[0], "vinciActionLimit"), false);
+        assert.deepEqual(ends[1].vinciActionLimit, { limit: 25, resumeCommand });
+      }
+    }
+  });
+
+  await check("N2 extension streaming steer during auto-continuation does not steal budget from deferred user follow-up", async () => {
+    const { session, faux, executed } = await fixture();
+    const firstTurnWrites = Array.from({ length: 25 }, (_, i) => call("write", `turn1-write-${i + 1}`));
+    faux.setResponses([
+      fauxAssistantMessage(firstTurnWrites, { stopReason: "toolUse" }),
+      fauxAssistantMessage("Partial answer truncated at length.", { stopReason: "length" }),
+      fauxAssistantMessage("Continuing carefully."),
+      fauxAssistantMessage("Auto-continuation handled extension steer."),
+      fauxAssistantMessage([call("write", "fresh-followup-write-1")], { stopReason: "toolUse" }),
+      fauxAssistantMessage("Fresh user follow-up succeeded."),
+    ]);
+    let sentQueued = false;
+    let queuedPromises;
+    const unsubscribe = session.agent.subscribe((event) => {
+      if (sentQueued || event.type !== "message_update" || event.assistantMessageEvent.type !== "text_delta") return;
+      if (!String(event.assistantMessageEvent.delta).includes("Continuing")) return;
+      sentQueued = true;
+      queuedPromises = Promise.all([
+        session.prompt("Complete the next user request.", { source: "interactive", streamingBehavior: "followUp" }),
+        session.prompt("Extension mid-run guidance.", { source: "extension", streamingBehavior: "steer" }),
+      ]);
+    });
+    try {
+      await session.prompt("Write 25 files first.");
+      await queuedPromises;
+      await session.agent.waitForIdle();
+      assert.equal(sentQueued, true, "auto-continuation test queued followUp and extension steer during streaming");
+      assert.equal(executed.includes("fresh-followup-write-1"), true, "deferred user follow-up gets a fresh 25-action budget");
+    } finally {
+      unsubscribe();
+      session.dispose();
+    }
+  });
+
   await check("M5 print keeps a streaming continue in the capped run", async () => {
     const { session, faux } = await fixture();
     faux.setResponses([exhaust(), fauxAssistantMessage(closing), fauxAssistantMessage("Continue was handled.")]);
@@ -581,6 +633,167 @@ try {
       unsubscribe();
     }
   });
+  await check("Capped length-continuation preserves action-cap marker so typed continue gets fresh budget", async () => {
+    const { session, faux, executed } = await fixture();
+    await bindInteractive(session, []);
+    faux.setResponses([
+      exhaust({ writes: 26 }),
+      fauxAssistantMessage("Partial closing answer.", { stopReason: "length" }),
+      fauxAssistantMessage("Continued closing text."),
+      fauxAssistantMessage([call("write", "fresh-continue-after-length")], { stopReason: "toolUse" }),
+      fauxAssistantMessage("Continue turn completed."),
+    ]);
+    let sentContinue = false;
+    let continuePromise;
+    const unsubscribe = session.agent.subscribe((event) => {
+      if (sentContinue || event.type !== "message_update" || event.assistantMessageEvent.type !== "text_delta") return;
+      if (!String(event.assistantMessageEvent.delta).includes("Continued")) return;
+      sentContinue = true;
+      continuePromise = session.prompt("continue", { source: "interactive", streamingBehavior: "followUp" });
+    });
+    try {
+      await session.prompt("Write 26 files first.");
+      await continuePromise;
+      await session.agent.waitForIdle();
+      assert.equal(sentContinue, true, "typed continue during length auto-continuation");
+      assert.equal(executed.includes("fresh-continue-after-length"), true,
+        "typed continue after length auto-continuation starts a fresh 25-action budget");
+    } finally {
+      unsubscribe();
+      session.dispose();
+    }
+  });
+
+  await check("R21 F3 queued continue during Run 1 survives deferred turnstop in length auto-continuation", async () => {
+    const { session, faux, executed } = await fixture();
+    await bindInteractive(session, []);
+    const result = await withDeferredTurnstop(async (fireTurnstop) => {
+      faux.setResponses([
+        exhaust({ writes: 26 }),
+        fauxAssistantMessage("Partial closing answer.", { stopReason: "length" }),
+        fauxAssistantMessage(
+          [call("write", "blocked-b1"), call("write", "blocked-b2"), call("write", "blocked-b3")],
+          { stopReason: "toolUse" },
+        ),
+        fauxAssistantMessage("Continued length answer hitting turnstop."),
+        fauxAssistantMessage([call("write", "fresh-after-length-turnstop")], { stopReason: "toolUse" }),
+        fauxAssistantMessage("Continue turn completed after length turnstop."),
+      ]);
+      let queuedInRun1 = false;
+      let firedInRun2 = false;
+      let abortedSignal;
+      let continuePromise;
+      const unsubscribe = session.agent.subscribe((event) => {
+        if (event.type !== "message_update" || event.assistantMessageEvent.type !== "text_delta") return;
+        const delta = String(event.assistantMessageEvent.delta);
+        if (!queuedInRun1 && delta.includes("Partial")) {
+          queuedInRun1 = true;
+          continuePromise = session.prompt("continue", { source: "interactive", streamingBehavior: "followUp" });
+        } else if (!firedInRun2 && delta.includes("Continued")) {
+          firedInRun2 = true;
+          abortedSignal = session.agent.signal;
+          fireTurnstop();
+        }
+      });
+      try {
+        await session.prompt("Write 26 files first.");
+        await continuePromise;
+        await session.agent.waitForIdle();
+        return { queuedInRun1, firedInRun2, abortedSignal };
+      } finally {
+        unsubscribe();
+        session.dispose();
+      }
+    });
+    assert.equal(result.queuedInRun1, true, "queued continue during original capped run");
+    assert.equal(result.firedInRun2, true, "deferred turnstop fired inside length auto-continuation");
+    assert.equal(result.abortedSignal?.aborted, true, "deferred turnstop aborted auto-continuation run");
+    assert.equal(executed.includes("fresh-after-length-turnstop"), true,
+      "queued continue from Run 1 still executes with a fresh 25-action budget");
+  });
+
+  await check("R22 F3 queued continue survives two deferred turnstops across Run 1 and Run 2 auto-continuation", async () => {
+    const { session, faux, executed } = await fixture();
+    await bindInteractive(session, []);
+    const result = await withDeferredTurnstop(async (fireTurnstop) => {
+      faux.setResponses([
+        exhaust({ writes: 29 }),
+        fauxAssistantMessage("Partial closing answer.", { stopReason: "length" }),
+        fauxAssistantMessage(
+          [call("write", "blocked-b1"), call("write", "blocked-b2")],
+          { stopReason: "toolUse" },
+        ),
+        fauxAssistantMessage("Continued length answer hitting second turnstop."),
+        fauxAssistantMessage([call("write", "fresh-after-two-turnstops")], { stopReason: "toolUse" }),
+        fauxAssistantMessage("Continue turn completed after two deferred turnstops."),
+      ]);
+      let queuedInRun1 = false;
+      let firedInRun1 = false;
+      let firedInRun2 = false;
+      let abortedRun1Signal;
+      let abortedRun2Signal;
+      let continuePromise;
+      const unsubscribe = session.agent.subscribe((event) => {
+        if (event.type !== "message_update" || event.assistantMessageEvent.type !== "text_delta") return;
+        const delta = String(event.assistantMessageEvent.delta);
+        if (!queuedInRun1 && delta.includes("Partial")) {
+          queuedInRun1 = true;
+          continuePromise = session.prompt("continue", { source: "interactive", streamingBehavior: "followUp" });
+          firedInRun1 = true;
+          abortedRun1Signal = session.agent.signal;
+          fireTurnstop();
+        } else if (!firedInRun2 && delta.includes("Continued")) {
+          firedInRun2 = true;
+          abortedRun2Signal = session.agent.signal;
+          fireTurnstop();
+        }
+      });
+      try {
+        await session.prompt("Write 26 files first.");
+        await continuePromise;
+        await session.agent.waitForIdle();
+        return { queuedInRun1, firedInRun1, firedInRun2, abortedRun1Signal, abortedRun2Signal };
+      } finally {
+        unsubscribe();
+        session.dispose();
+      }
+    });
+    assert.equal(result.queuedInRun1, true, "queued continue during Run 1");
+    assert.equal(result.firedInRun1, true, "first deferred turnstop fired in Run 1");
+    assert.equal(result.firedInRun2, true, "second deferred turnstop fired in Run 2");
+    assert.equal(result.abortedRun1Signal?.aborted, true, "Run 1 signal aborted by deferred turnstop");
+    assert.equal(result.abortedRun2Signal?.aborted, true, "Run 2 signal aborted by deferred turnstop");
+    assert.equal(executed.includes("fresh-after-two-turnstops"), true,
+      "queued continue still executes with fresh budget when two deferred turnstops fire across Run 1 + Run 2");
+  });
+
+  await check("R23 F4 print and JSON exit 3 when deferred cap turnstop aborts final stream", async () => {
+    for (const mode of ["text", "json"]) {
+      const result = await withDeferredTurnstop(async (fireTurnstop) => {
+        const { session, faux } = await fixture({ withReceipt: true });
+        faux.setResponses([
+          exhaust({ writes: 29 }),
+          fauxAssistantMessage("Partial closing answer before deferred abort."),
+        ]);
+        let fired = false;
+        const unsubscribe = session.agent.subscribe((event) => {
+          if (!fired && event.type === "message_update" && event.assistantMessageEvent.type === "text_delta") {
+            fired = true;
+            fireTurnstop();
+          }
+        });
+        try {
+          const captured = await capturePrint(session, mode);
+          return { ...captured, fired };
+        } finally {
+          unsubscribe();
+        }
+      });
+      assert.equal(result.fired, true, `${mode}: deferred turnstop fired during closing answer`);
+      assert.equal(result.exitCode, 3, `${mode}: deferred cap abort returns exit 3`);
+    }
+  });
+
 } finally {
   rmSync(scratch, { recursive: true, force: true });
 }

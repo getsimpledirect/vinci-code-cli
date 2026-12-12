@@ -841,13 +841,67 @@ export default function (pi: ExtensionAPI) {
     return undefined;
   });
 
+  function toolResultIsTruncated(event: {
+    details?: unknown;
+  }): boolean {
+    const details = event.details as { truncation?: { truncated?: boolean; firstLineExceedsLimit?: boolean } } | undefined;
+    return Boolean(details?.truncation?.truncated || details?.truncation?.firstLineExceedsLimit);
+  }
+
+  function readHasEmptyLimitOrPaginationNoticeOnly(
+    input: { limit?: unknown },
+    content: unknown,
+  ): boolean {
+    if (typeof input.limit === "number" && (!Number.isFinite(input.limit) || Math.floor(input.limit) < 1)) {
+      return true;
+    }
+    if (!Array.isArray(content) || content.length === 0) return false;
+    return content.every(
+      (part) =>
+        typeof part === "object" &&
+        part !== null &&
+        (part as { type?: unknown }).type === "text" &&
+        typeof (part as { text?: unknown }).text === "string" &&
+        /^\s*\[\d+(?:\.\d+)? more lines in file\. Use offset=\d+(?:\.\d+)? to continue\.\]\s*$/.test((part as { text: string }).text),
+    );
+  }
+
   pi.on("tool_result", async (event, ctx) => {
-    const input = event.input as { path?: unknown; file_path?: unknown; command?: unknown };
-    if (!event.isError && event.toolName === "read") {
-      const path = normalizedProjectPath(String(input.path ?? input.file_path ?? ""), ctx.cwd);
-      if (path && !INSTALLED_DEPENDENCY.test(path)) recordVinciSourceInspection(path);
-    } else if (!event.isError && event.toolName === "bash") {
-      recordVinciSourceShellInspection(String(input.command ?? ""));
+    const input = event.input as { path?: unknown; file_path?: unknown; command?: unknown; limit?: unknown };
+    const resultTruncated = toolResultIsTruncated(event);
+    if (
+      !event.isError &&
+      !resultTruncated &&
+      event.toolName === "read" &&
+      !readHasEmptyLimitOrPaginationNoticeOnly(input, event.content)
+    ) {
+      const rawPath = String(input.path ?? input.file_path ?? "");
+      const readTarget = rawPath.replace(/[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g, " ").replace(/^@/, "");
+      const path = normalizedProjectPath(readTarget, ctx.cwd);
+      if (path && !INSTALLED_DEPENDENCY.test(path)) recordVinciSourceInspection(rawPath, ctx.cwd);
+    } else if (!event.isError && !resultTruncated && event.toolName === "bash") {
+      const output = Array.isArray(event.content)
+        ? event.content
+            .filter((part): part is { type: "text"; text: string } => part.type === "text" && typeof part.text === "string")
+            .map((part) => part.text)
+            .join("\n")
+        : "";
+      const detailsRecord = event.details as
+        | {
+            hasStdout?: unknown;
+            execution?: { hasStdout?: unknown; nonOriginalReasons?: unknown };
+          }
+        | undefined;
+      const rawHasStdout =
+        typeof detailsRecord?.hasStdout === "boolean" ? detailsRecord.hasStdout : detailsRecord?.execution?.hasStdout;
+      const hasStdout = typeof rawHasStdout === "boolean" ? rawHasStdout : undefined;
+      const customShellUsed = Array.isArray(detailsRecord?.execution?.nonOriginalReasons)
+        ? detailsRecord.execution.nonOriginalReasons.includes("shellPath")
+        : false;
+      recordVinciSourceShellInspection(String(input.command ?? ""), ctx.cwd, output, {
+        hasStdout,
+        customShellUsed,
+      });
     }
 
     if (dependencyGuidanceSent || event.isError) return undefined;
@@ -864,7 +918,7 @@ export default function (pi: ExtensionAPI) {
       ? await trackedDependencyReferences(pi, ctx, dependency)
       : { sourcePaths: [], text: "" };
     dependencyName = dependency;
-    addVinciSourceOwnershipCandidates(references.sourcePaths);
+    addVinciSourceOwnershipCandidates(references.sourcePaths, ctx.cwd);
     return {
       content: [
         ...event.content,

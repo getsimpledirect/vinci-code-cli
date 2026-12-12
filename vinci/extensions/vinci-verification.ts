@@ -46,6 +46,7 @@ import {
   recordVinciVerification,
   recordVinciVerificationAttempt,
   recordVinciVerificationRecovery,
+  resetVinciVerificationRecovery,
   resetVinciMutationDigestObservation,
   resetVinciVerificationState,
   restoreVinciVerificationState,
@@ -62,7 +63,7 @@ import {
   type VinciVerificationClass,
   type VinciVerificationState,
 } from "./lib/verification-state.ts";
-import { isReplayableChainCommand } from "./lib/verification-contract.ts";
+import { chainHasSourcedSegment, isReplayableChainCommand } from "./lib/verification-contract.ts";
 import { setVinciContinuationPending } from "./lib/ui-state.ts";
 import {
   setVinciVerificationDisabledForSession,
@@ -73,6 +74,11 @@ export { vinciVerificationDisabled };
 import { redactSecrets } from "./lib/secrets.ts";
 import { recordVinciTaskCall } from "./lib/usage-accumulator.ts";
 import { currentRequestForbidsEdits } from "./lib/grader.ts";
+import {
+  isPureSedInvocation,
+  isPureSortInvocation,
+  isPureUniqOperands,
+} from "./lib/source-ownership-state.ts";
 import { bashLooksMutating } from "./vinci-undo.ts";
 
 // ── Deviation check v2: model-graded completion claims vs. actual diff ──────────────────────────
@@ -854,12 +860,21 @@ export function shellTokens(command: string): ShellToken[] | undefined {
       continue;
     }
     if (character === "\n") {
+      const hadWord = wordStart !== -1 || (tokens.length > 0 && tokens[tokens.length - 1].kind === "word");
       finishWord(index);
-      tokens.push({ kind: "operator", value: ";", start: index, end: index + 1 });
+      if (hadWord) {
+        tokens.push({ kind: "operator", value: ";", start: index, end: index + 1 });
+      }
       continue;
     }
     if (/\s/.test(character)) {
       finishWord(index);
+      continue;
+    }
+    if (character === "#" && wordStart === -1) {
+      while (index + 1 < command.length && command[index + 1] !== "\n") {
+        index++;
+      }
       continue;
     }
     if (character === ";") {
@@ -1483,7 +1498,46 @@ export function hasNonCdContext(command: string): boolean {
 // must be genuinely inert — move around, set a variable, drop a test cache. An allowlist, not a
 // blocklist, because the cost of admitting one state-changing command here is a false "verified".
 export const BENIGN_PREPARATION =
-  /^\s*(?:cd(?=\s|$)|pushd(?=\s|$)|popd(?=\s|$)|export\s|unset\s|source\s|\.\s|[A-Za-z_][A-Za-z0-9_]*=|go\s+clean(?=\s|$)|(?:npm|pnpm|yarn|bun)\s+run\s+clean(?=\s|$)|cargo\s+clean(?=\s|$)|make\s+clean(?=\s|$))/;
+  /^\s*(?:cd(?=\s|$)|pushd(?=\s|$)|popd(?=\s|$)|export\s|unset\s|go\s+clean(?=\s|$)|(?:npm|pnpm|yarn|bun)\s+run\s+clean(?=\s|$)|cargo\s+clean(?=\s|$)|make\s+clean(?=\s|$))/;
+
+export function isBenignPreparationSegment(segment: string): boolean {
+  if (/\$\(|`|<\(|>\(/.test(segment)) return false;
+  const clean = unquoted(segment);
+  if (/[<>]/.test(clean)) return false;
+  const tokens = shellTokens(segment);
+  if (!tokens || tokens.length === 0 || tokens.some((token) => token.kind === "operator")) return false;
+  const wordTokens = tokens.filter((token): token is ShellWordToken => token.kind === "word");
+  const words = wordTokens.map((token) => token.value);
+  if (words.length === 0) return false;
+  if (wordTokens.every((token) => /^[A-Za-z_][A-Za-z0-9_]*=/.test(token.raw))) {
+    return !wordTokens.some((token) => token.hasShellContext);
+  }
+  if (words[0] === "export") {
+    return (
+      words.length >= 2 &&
+      !wordTokens.some((token) => token.hasShellContext) &&
+      words.slice(1).every((word) => /^[A-Za-z_][A-Za-z0-9_]*(?:=|$)/.test(word))
+    );
+  }
+  if (words[0] === "unset") {
+    return (
+      words.length >= 2 &&
+      !wordTokens.some((token) => token.hasShellContext) &&
+      words.slice(1).every((word) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(word))
+    );
+  }
+  const head = words[0];
+  if (head === "cd" || head === "pushd" || head === "popd") {
+    return BENIGN_PREPARATION.test(clean);
+  }
+  if (head === "go" || head === "cargo" || head === "make") {
+    return words[1] === "clean" && BENIGN_PREPARATION.test(clean);
+  }
+  if (head === "npm" || head === "pnpm" || head === "yarn" || head === "bun") {
+    return words[1] === "run" && words[2] === "clean" && BENIGN_PREPARATION.test(clean);
+  }
+  return false;
+}
 
 export function isExitCodeFaithfulChain(command: string): boolean {
   const { body } = workingDirectoryCommand(command);
@@ -1492,7 +1546,7 @@ export function isExitCodeFaithfulChain(command: string): boolean {
   const segments = shellSegments(body);
   const last = segments[segments.length - 1];
   if (!last || !isVerificationCommand(last)) return false;
-  return segments.slice(0, -1).every((segment) => BENIGN_PREPARATION.test(unquoted(segment)));
+  return segments.slice(0, -1).every(isBenignPreparationSegment);
 }
 
 export function isDirectVerificationCommand(command: string): boolean {
@@ -1529,7 +1583,49 @@ function isPureFilterStage(stage: string): boolean {
   const clean = unquoted(stage);
   if (!OUTPUT_FILTER_STAGE.test(clean)) return false;
   if (/[<>]/.test(clean)) return false; // no input/output redirection to a file
-  if (/^\s*sed\b/.test(clean) && /\s-i\b|--in-place\b/.test(clean)) return false; // no sed in-place edit
+  const tokens = shellTokens(stage);
+  if (!tokens || tokens.some((token) => token.kind === "operator")) return false;
+  const wordTokens = tokens.filter((token): token is ShellWordToken => token.kind === "word");
+  const words = wordTokens.map((token) => token.value);
+  const exe = executableName(words[0] ?? "");
+  const purityOperands = wordTokens.map((token) => ({
+    value: token.value,
+    hasShellGlobOrContext: token.hasShellContext,
+  }));
+  if (exe === "sed") {
+    return isPureSedInvocation(words, { strictFlags: true });
+  } else if (exe === "sort") {
+    return isPureSortInvocation(purityOperands);
+  } else if (exe === "awk") {
+    for (let index = 1; index < words.length; index++) {
+      const word = words[index];
+      if (word === "--") break;
+      if (word === "-F" || word === "-v" || word === "--field-separator" || word === "--assign") {
+        if (++index >= words.length) return false;
+        continue;
+      }
+      if (
+        word.startsWith("-F") ||
+        word.startsWith("-v") ||
+        word.startsWith("--field-separator=") ||
+        word.startsWith("--assign=") ||
+        word === "--posix" ||
+        word === "--traditional" ||
+        word === "--re-interval" ||
+        word === "--sandbox"
+      ) {
+        continue;
+      }
+      if (word.startsWith("-") && word !== "-") {
+        return false;
+      }
+    }
+    if (words.slice(1).some((word) => /[<>|]|\bsystem\s*\(|@(?:include|load)\b/i.test(word))) {
+      return false;
+    }
+  } else if (exe === "uniq") {
+    return isPureUniqOperands(purityOperands);
+  }
   return true;
 }
 export function isPipeFilteredDirectVerifier(command: string): boolean {
@@ -2202,7 +2298,31 @@ export default function (pi: ExtensionAPI) {
   // post-edit code (review round — mirrors the gate arm's revision equality).
   let adHocHarnessRevision = -1;
   let verificationWorkingUi: ExtensionContext["ui"] | undefined;
-  const queuedUserInputs: string[] = [];
+  const queuedUserInputs: Array<{ text: string; wasStopped: boolean }> = [];
+  const applyUserPromptVerificationBoundary = async (text: string, cwd: string, wasStopped: boolean) => {
+    clearVerificationWorking();
+    continueAfterTurn = false;
+    const stateBeforeInput = getVinciVerificationState();
+    const exhaustedRecovery =
+      stateBeforeInput.variant === "normal" && stateBeforeInput.recoveryAttempts >= MAX_RECOVERY_ATTEMPTS;
+    // "continue" after a kill+resume or stop is a CONTINUATION, not a new task: resetting here
+    // would discard pending verifier evidence while keeping spent budgets. A genuinely new prompt
+    // still resets everything.
+    if (
+      !CONTINUEISH_INPUT.test(text) &&
+      !STATUS_QUESTION_INPUT.test(text)
+    ) {
+      // A new/amended task: held steps from the previous task must not leak into this one's handoff.
+      clearVinciConfirmationGate();
+      clearVinciFactDisclaimer();
+      resetVinciVerificationState();
+      persistVerificationState();
+    } else if ((wasStopped || exhaustedRecovery) && CONTINUEISH_INPUT.test(text)) {
+      resetVinciVerificationRecovery();
+      persistVerificationState();
+    }
+    await captureTurnMutationBaseline(cwd);
+  };
   const showVerificationWorking = (ctx: ExtensionContext, message = VERIFICATION_WORKING_MESSAGE) => {
     if (!ctx.hasUI) return;
     verificationWorkingUi = ctx.ui;
@@ -2544,44 +2664,33 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.on("input", async (event, ctx) => {
-    if (event.source !== "extension") clearVinciAutomationStop();
+    const wasStopped = getVinciAutomationStop().stopped;
     if (event.streamingBehavior && event.source !== "extension" && event.text.trim()) {
-      queuedUserInputs.push(event.text);
+      queuedUserInputs.push({ text: event.text, wasStopped });
       return;
     }
     if (!event.streamingBehavior && event.source !== "extension") {
-      clearVerificationWorking();
-      continueAfterTurn = false;
-      // "continue" after a kill+resume is a CONTINUATION, not a new task: resetting here wiped the
-      // state session_start just restored, defeating the resume fix in its most common flow (found
-      // live 2026-07-16, day7 kill+resume test). A genuinely new prompt still resets everything.
-      if (
-        !CONTINUEISH_INPUT.test(event.text ?? "") &&
-        !STATUS_QUESTION_INPUT.test(event.text ?? "")
-      ) {
-        // A new/amended task: held steps from the previous task must not leak into this one's handoff.
-        clearVinciConfirmationGate();
-        clearVinciFactDisclaimer();
-        resetVinciVerificationState();
-        persistVerificationState();
-      }
-      await captureTurnMutationBaseline(ctx.cwd);
+      queuedUserInputs.length = 0;
+      clearVinciAutomationStop();
+      await applyUserPromptVerificationBoundary(event.text ?? "", ctx.cwd, wasStopped);
+      return;
+    }
+    if (event.source === "extension" && !event.streamingBehavior && !ctx.hasPendingMessages?.()) {
+      queuedUserInputs.length = 0;
     }
   });
 
   pi.on("message_start", async (event, ctx) => {
-    if (event.message.role !== "user" || queuedUserInputs.length === 0) return;
+    if (event.message.role !== "user") return;
+    const inputSource = (event as { inputSource?: string }).inputSource;
+    if (inputSource === undefined || inputSource === "extension") return;
     const text = userMessageText(event.message.content);
-    const index = queuedUserInputs.indexOf(text);
-    if (index === -1) return;
-    queuedUserInputs.splice(index, 1);
-    continueAfterTurn = false;
+    if (!text.trim()) return;
+    const index = queuedUserInputs.findIndex((queued) => queued.text === text);
+    const queued = index !== -1 ? queuedUserInputs.splice(index, 1)[0] : undefined;
+    const wasStopped = Boolean(queued?.wasStopped) || getVinciAutomationStop().stopped;
     clearVinciAutomationStop();
-    clearVinciConfirmationGate();
-    clearVinciFactDisclaimer();
-    resetVinciVerificationState();
-    persistVerificationState();
-    await captureTurnMutationBaseline(ctx.cwd);
+    await applyUserPromptVerificationBoundary(text, ctx.cwd, wasStopped);
   });
 
   pi.on("tool_call", async (event, ctx) => {
@@ -2680,6 +2789,7 @@ export default function (pi: ExtensionAPI) {
       const current = getVinciVerificationState();
       if (current.variant !== "normal") return false;
       if (current.status !== "failed" && current.status !== "stale") return false;
+      if (chainHasSourcedSegment(command)) return false;
       const identity = current.requiredCommandKey || current.commandKey || "";
       return (
         Boolean(identity) &&
@@ -2727,6 +2837,7 @@ export default function (pi: ExtensionAPI) {
     const identityMatchesLatch =
       Boolean(latchedIdentity) &&
       !unattributable &&
+      !chainHasSourcedSegment(command) &&
       (() => {
         const current = getVinciVerificationState();
         return current.variant !== "normal" ||
@@ -3139,6 +3250,12 @@ export default function (pi: ExtensionAPI) {
     } catch (error) {
       clearVerificationWorking();
       throw error;
+    }
+  });
+
+  pi.on("agent_end", async (event, ctx) => {
+    if (!event.willRetry && !ctx.hasPendingMessages()) {
+      queuedUserInputs.length = 0;
     }
   });
 }

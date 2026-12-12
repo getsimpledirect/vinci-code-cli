@@ -107,6 +107,9 @@ export function gatherTask(ctx: ExtensionContext): string {
 	return taskFromBranch(ctx.sessionManager.getBranch() as ReadonlyArray<{ type?: string; message?: { role?: string; content?: unknown } }>);
 }
 
+const CONTINUEISH_PROMPT =
+	/^\s*(?:(?:ok(?:ay)?|yes|yeah|yep|sure)[,\s]+)?(?:continue|keep going|go on|carry on|resume|finish(?:\s+it)?)[\s.!…]*$/i;
+
 /** Explicit current-user constraint only; a plan, reviewer, quote or earlier request cannot set it. */
 export function currentRequestForbidsEdits(ctx: ExtensionContext): boolean {
 	const branch = ctx.sessionManager.getBranch();
@@ -119,8 +122,9 @@ export function currentRequestForbidsEdits(ctx: ExtensionContext): boolean {
 			.replace(/```[\s\S]*?(?:```|$)|~~~[\s\S]*?(?:~~~|$)/g, " ")
 			.replace(/^\s*>.*$/gm, " ")
 			.replace(/`[^`\n]*(?:`|$)|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|“[^”]*”|‘[^’]*’/g, " ");
+		if (CONTINUEISH_PROMPT.test(text) || CONTINUEISH_PROMPT.test(prose)) continue;
 		// These explicit declarations are supported, not a general natural-language intent classifier.
-		return /(?:^|[.!?;]\s+)This is a read-only (?:verification|review|assessment) request\s*[:,.]/i.test(prose) &&
+		return /(?:^|\n|[.!?;])\s*This is a read-only (?:verification|review|assessment) request\s*[:,.]/i.test(prose) &&
 			/\b(?:do|must) not edit(?:, write, stage, commit, restore, or remove)? any project files?\b/i.test(prose);
 	}
 	return false;

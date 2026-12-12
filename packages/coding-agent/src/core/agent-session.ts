@@ -25,7 +25,7 @@ import type {
 	PrepareNextTurnContext,
 	ThinkingLevel,
 } from "@earendil-works/pi-agent-core";
-import type { AssistantMessage, ImageContent, Message, Model, TextContent } from "@earendil-works/pi-ai/compat";
+import type { AssistantMessage, ImageContent, Model, TextContent } from "@earendil-works/pi-ai/compat";
 import {
 	clampThinkingLevel,
 	cleanupSessionResources,
@@ -285,6 +285,7 @@ interface DeferredNestedPrompt {
 	text?: string;
 	images?: ImageContent[];
 	streamingBehavior?: "steer" | "followUp";
+	source?: InputSource;
 	cancelled?: boolean;
 	consumed?: boolean;
 }
@@ -305,12 +306,24 @@ interface VinciActionLimitStop {
 	limit?: number;
 	continuePattern: RegExp;
 	turnstopSignal?: AbortSignal;
+	turnstopSignals?: Set<AbortSignal>;
+}
+
+function isTurnstopSignal(stop: VinciActionLimitStop | undefined, signal: AbortSignal | undefined): boolean {
+	return Boolean(signal && stop && (stop.turnstopSignals?.has(signal) || stop.turnstopSignal === signal));
+}
+
+function hasAnyTurnstopSignal(stop: VinciActionLimitStop | undefined): boolean {
+	return Boolean(
+		stop && ((stop.turnstopSignals && stop.turnstopSignals.size > 0) || stop.turnstopSignal !== undefined),
+	);
 }
 
 interface VinciFreshFollowUp {
 	text: string;
 	options: PromptOptions;
-	signal: AbortSignal;
+	signal?: AbortSignal;
+	signals?: Set<AbortSignal>;
 	stop: VinciActionLimitStop;
 }
 
@@ -336,11 +349,26 @@ export class AgentSession {
 
 	/** Tracks pending steering messages for UI display. Removed when delivered. */
 	private _steeringMessages: string[] = [];
+	/** Parallel origins for pending steering messages so delivery identifies user vs extension inputs. */
+	private _steeringSources: InputSource[] = [];
+	/** Exact message object references matching _steeringMessages/_steeringSources to avoid identical-text collisions. */
+	private _steeringObjects: AgentMessage[] = [];
 	/** Tracks pending follow-up messages for UI display. Removed when delivered. */
 	private _followUpMessages: string[] = [];
-	/** A capped prompt owns its pending fresh continue until the prompt settles. */
-	private _vinciPrompt?: { followUp?: VinciFreshFollowUp };
+	/** Parallel origins for pending follow-up messages so delivery identifies user vs extension inputs. */
+	private _followUpSources: InputSource[] = [];
+	/** Exact message object references matching _followUpMessages/_followUpSources to avoid identical-text collisions. */
+	private _followUpObjects: AgentMessage[] = [];
+	/** Exact input origin (and whether message_start must emit it) for direct _runAgentPrompt messages. */
+	private _directPromptSources = new WeakMap<AgentMessage, { source: InputSource; emitOnMessageStart: boolean }>();
+	/** A capped prompt owns its pending fresh continue, active signals, and cap stop until the prompt settles. */
+	private _vinciPrompt?: {
+		followUp?: VinciFreshFollowUp;
+		actionLimitStop?: VinciActionLimitStop;
+		signals?: Set<AbortSignal>;
+	};
 	private _vinciActionLimitStop?: VinciActionLimitStop;
+	private _nextAgentStartFreshUserFollowUp = false;
 	/** Messages queued to be included with the next user prompt as context ("asides"). */
 	private _pendingNextTurnMessages: CustomMessage[] = [];
 	/** FIFO gate serializing prompt preflight in submission order without holding across LLM streaming (#188). */
@@ -440,6 +468,7 @@ export class AgentSession {
 		this._unsubscribeAgent = this.agent.subscribe(this._handleAgentEvent);
 		this._installAgentToolHooks();
 		this._installAgentNextTurnRefresh();
+		this._installAgentFollowUpDeferral();
 
 		this._buildRuntime({
 			activeToolNames: this._initialActiveToolNames,
@@ -514,7 +543,10 @@ export class AgentSession {
 					toolCallId: toolCall.id,
 					input: args as Record<string, unknown>,
 				})) as (ToolCallEventResult & { vinciActionLimitStop?: VinciActionLimitStop }) | undefined;
-				if (result?.block && result.vinciActionLimitStop) this._vinciActionLimitStop = result.vinciActionLimitStop;
+				if (result?.block && result.vinciActionLimitStop) {
+					this._vinciActionLimitStop = result.vinciActionLimitStop;
+					if (this._vinciPrompt) this._vinciPrompt.actionLimitStop = result.vinciActionLimitStop;
+				}
 				return result;
 			} catch (err) {
 				if (err instanceof Error) {
@@ -656,33 +688,42 @@ export class AgentSession {
 
 		// When a user message starts, check if it's from either queue and remove it BEFORE emitting
 		// This ensures the UI sees the updated queue state
+		let queuedInputSource: InputSource | undefined;
 		if (event.type === "message_start" && event.message.role === "user") {
 			this._overflowRecoveryAttempted = false;
-			const messageText = this._getUserMessageText(event.message);
-			if (messageText) {
-				// Check steering queue first
-				const steeringIndex = this._steeringMessages.indexOf(messageText);
-				if (steeringIndex !== -1) {
-					this._steeringMessages.splice(steeringIndex, 1);
+			const isDirectPrompt = this._directPromptSources.has(event.message);
+			if (!isDirectPrompt) {
+				const steeringObjIndex = this._steeringObjects.indexOf(event.message);
+				if (steeringObjIndex !== -1) {
+					this._steeringMessages.splice(steeringObjIndex, 1);
+					queuedInputSource = this._steeringSources.splice(steeringObjIndex, 1)[0];
+					this._steeringObjects.splice(steeringObjIndex, 1);
 					this._emitQueueUpdate();
 				} else {
-					// Check follow-up queue
-					const followUpIndex = this._followUpMessages.indexOf(messageText);
-					if (followUpIndex !== -1) {
-						this._followUpMessages.splice(followUpIndex, 1);
+					const followUpObjIndex = this._followUpObjects.indexOf(event.message);
+					if (followUpObjIndex !== -1) {
+						this._followUpMessages.splice(followUpObjIndex, 1);
+						queuedInputSource = this._followUpSources.splice(followUpObjIndex, 1)[0];
+						this._followUpObjects.splice(followUpObjIndex, 1);
 						this._emitQueueUpdate();
 					}
 				}
 			}
 		}
 
+		let agentEndWillRetry = false;
 		try {
 			// Emit to extensions first, then notify session listeners.
-			await this._emitExtensionEvent(event);
-			this._emit(event.type === "agent_end" ? { ...event, willRetry: this._willRetryAfterAgentEnd(event) } : event);
+			await this._emitExtensionEvent(event, queuedInputSource);
+			if (event.type === "agent_end") {
+				agentEndWillRetry = this._willRetryAfterAgentEnd(event);
+				this._emit({ ...event, willRetry: agentEndWillRetry });
+			} else {
+				this._emit(event);
+			}
 		} finally {
-			// Print/JSON listeners read the marker during agent_end delivery.
-			if (event.type === "agent_end") this._vinciActionLimitStop = undefined;
+			// Print/JSON listeners read the marker during terminal agent_end delivery; keep across retries.
+			if (event.type === "agent_end" && !agentEndWillRetry) this._vinciActionLimitStop = undefined;
 		}
 
 		// Handle session persistence
@@ -834,15 +875,6 @@ export class AgentSession {
 		return false;
 	}
 
-	/** Extract text content from a message */
-	private _getUserMessageText(message: Message): string {
-		if (message.role !== "user") return "";
-		const content = message.content;
-		if (typeof content === "string") return content;
-		const textBlocks = content.filter((c) => c.type === "text");
-		return textBlocks.map((c) => (c as TextContent).text).join("");
-	}
-
 	/** Find the last assistant message in agent state (including aborted ones) */
 	private _findLastAssistantMessage(): AssistantMessage | undefined {
 		const messages = this.agent.state.messages;
@@ -872,17 +904,27 @@ export class AgentSession {
 	}
 
 	/** Emit extension events based on agent events */
-	private async _emitExtensionEvent(event: AgentEvent): Promise<void> {
+	private async _emitExtensionEvent(event: AgentEvent, queuedInputSource?: InputSource): Promise<void> {
 		if (event.type === "agent_start") {
 			this._turnIndex = 0;
-			this._vinciActionLimitStop = undefined;
+			if (this._retryAttempt === 0 && !this._vinciAutoContinuation) {
+				this._vinciActionLimitStop = undefined;
+			}
 			// [vinci] A custom turn sent with newRequest starts a separate request (#170).
 			const newRequest = this._nextAgentStartNewRequest;
 			this._nextAgentStartNewRequest = false;
+			const freshUserFollowUp = this._nextAgentStartFreshUserFollowUp;
+			this._nextAgentStartFreshUserFollowUp = false;
+			if (this._vinciPrompt && !freshUserFollowUp && this.agent.signal) {
+				this._vinciPrompt.signals ??= new Set();
+				this._vinciPrompt.signals.add(this.agent.signal);
+			}
 			await this._extensionRunner.emit({
 				type: "agent_start",
 				continuesRetry: this._retryAttempt > 0,
+				...(this._vinciAutoContinuation ? { autoContinuation: true } : {}),
 				...(newRequest ? { newRequest: true } : {}),
+				...(freshUserFollowUp ? { freshUserFollowUp: true } : {}),
 			});
 		} else if (event.type === "agent_end") {
 			// Surface the pending auto-retry so extensions do not record a terminal outcome
@@ -932,9 +974,17 @@ export class AgentSession {
 			await this._extensionRunner.emit(extensionEvent);
 			this._turnIndex++;
 		} else if (event.type === "message_start") {
+			let effectiveInputSource = queuedInputSource;
+			if (effectiveInputSource === undefined && event.message.role === "user") {
+				const directEntry = this._directPromptSources.get(event.message);
+				if (directEntry?.emitOnMessageStart) {
+					effectiveInputSource = directEntry.source;
+				}
+			}
 			const extensionEvent: MessageStartEvent = {
 				type: "message_start",
 				message: event.message,
+				...(effectiveInputSource !== undefined ? { inputSource: effectiveInputSource } : {}),
 			};
 			await this._extensionRunner.emit(extensionEvent);
 		} else if (event.type === "message_update") {
@@ -1286,6 +1336,96 @@ export class AgentSession {
 
 	// [vinci] Set when a THRESHOLD compaction ends a turn; consumed by the auto-continue loop below.
 	private _vinciThresholdCompacted = false;
+	private _vinciAutoContinuation = false;
+	private _vinciOverflowRetry = false;
+
+	private static readonly _continueishQueuedPrompt =
+		/^\s*(?:(?:ok(?:ay)?|yes|yeah|yep|sure)[,\s]+)?(?:continue|keep going|go on|carry on|resume|finish(?:\s+it)?)[\s.!…]*$/i;
+
+	private _isUserQueuedPrompt(
+		message: AgentMessage,
+		objects: AgentMessage[],
+		sources: InputSource[],
+		messages: string[],
+	): boolean {
+		const idx = objects.indexOf(message);
+		if (idx === -1) return false;
+		if (sources[idx] === "extension") return false;
+		// Queued "continue"-style prompts (streamingBehavior followUp/steer or RPC continue)
+		// must not clear an active auto-continuation action budget (N1b/N5).
+		return !AgentSession._continueishQueuedPrompt.test(messages[idx] ?? "");
+	}
+
+	private _installAgentFollowUpDeferral(): void {
+		this.agent.shouldDeferFollowUp = (nextFollowUps) =>
+			process.env.VINCI_CODE === "1" &&
+			this._vinciAutoContinuation &&
+			nextFollowUps.some((msg) =>
+				this._isUserQueuedPrompt(msg, this._followUpObjects, this._followUpSources, this._followUpMessages),
+			);
+	}
+
+	private _willRunUserPromptNext(): boolean {
+		const lastMessage = this.agent.state.messages[this.agent.state.messages.length - 1];
+		if (lastMessage?.role !== "assistant") {
+			return false;
+		}
+		const nextSteering = this.agent.peekNextSteeringMessages();
+		if (nextSteering.length > 0) {
+			return nextSteering.some((msg) =>
+				this._isUserQueuedPrompt(msg, this._steeringObjects, this._steeringSources, this._steeringMessages),
+			);
+		}
+		const nextFollowUp = this.agent.peekNextFollowUpMessages();
+		return nextFollowUp.some((msg) =>
+			this._isUserQueuedPrompt(msg, this._followUpObjects, this._followUpSources, this._followUpMessages),
+		);
+	}
+
+	private _nextContinuationAutoState(continuation: "retry" | "overflow" | "queued", currentlyAuto: boolean): boolean {
+		if (process.env.VINCI_CODE !== "1") return false;
+		if (continuation === "retry") return currentlyAuto;
+		if (continuation === "overflow") return true;
+		return !this._willRunUserPromptNext();
+	}
+
+	private async _runWithAutoContinuationMarker(run: () => Promise<void>, autoContinuation: boolean): Promise<void> {
+		if (!autoContinuation) {
+			await run();
+			return;
+		}
+		this._vinciAutoContinuation = true;
+		try {
+			await run();
+		} finally {
+			this._vinciAutoContinuation = false;
+		}
+	}
+
+	private async _drainPostRunContinuations(initialAuto: boolean): Promise<void> {
+		let inAuto = initialAuto;
+		while (true) {
+			const continuation = await this._handlePostAgentRunKind();
+			if (!continuation) break;
+			const nextAuto = this._nextContinuationAutoState(continuation, inAuto);
+			this._nextAgentStartFreshUserFollowUp =
+				process.env.VINCI_CODE === "1" && continuation === "queued" && !nextAuto;
+			if (this._nextAgentStartFreshUserFollowUp && this._vinciPrompt) {
+				this._vinciPrompt.actionLimitStop = undefined;
+			}
+			inAuto = nextAuto;
+			try {
+				await this._runWithAutoContinuationMarker(() => this.agent.continue(), inAuto);
+			} finally {
+				this._nextAgentStartFreshUserFollowUp = false;
+			}
+		}
+	}
+
+	private async _runVinciAutoContinuation(message: AgentMessage): Promise<void> {
+		await this._runWithAutoContinuationMarker(() => this.agent.prompt(message), true);
+		await this._drainPostRunContinuations(true);
+	}
 
 	/**
 	 * [vinci] Did the current turn actually change files (call the edit or write tool)? Scans back to
@@ -1308,18 +1448,33 @@ export class AgentSession {
 		return false;
 	}
 
-	private async _runAgentPrompt(messages: AgentMessage | AgentMessage[]): Promise<void> {
-		const prompt: { followUp?: VinciFreshFollowUp } = {};
+	private async _runAgentPrompt(
+		messages: AgentMessage | AgentMessage[],
+		source?: InputSource,
+		emitNonExtensionSource = false,
+	): Promise<void> {
+		const prompt: {
+			followUp?: VinciFreshFollowUp;
+			actionLimitStop?: VinciActionLimitStop;
+			signals: Set<AbortSignal>;
+		} = {
+			signals: new Set(),
+		};
 		const replacedFollowUp = this._vinciPrompt?.followUp;
 		this._vinciPrompt = prompt;
+		const resolvedDirectSource: InputSource = source ?? "interactive";
+		const emitOnMessageStart = resolvedDirectSource === "extension" || emitNonExtensionSource;
+		for (const msg of Array.isArray(messages) ? messages : [messages]) {
+			if (msg.role === "user") {
+				this._directPromptSources.set(msg, { source: resolvedDirectSource, emitOnMessageStart });
+			}
+		}
 		let followUp: VinciFreshFollowUp | undefined;
 		try {
 			if (replacedFollowUp) this._emitQueueUpdate();
 			this._vinciThresholdCompacted = false; // [vinci] fresh per user turn
 			await this.agent.prompt(messages);
-			while (await this._handlePostAgentRun()) {
-				await this.agent.continue();
-			}
+			await this._drainPostRunContinuations(false);
 			// [vinci] Auto-continue after a threshold compaction ended the turn mid-task, so the user
 			// doesn't have to type "continue". SAFE BY CONSTRUCTION: only runs when a threshold
 			// compaction was flagged this turn (otherwise this block is a no-op → identical to
@@ -1342,10 +1497,7 @@ export class AgentSession {
 					while (this._vinciThresholdCompacted && autoContinues < 3) {
 						this._vinciThresholdCompacted = false;
 						autoContinues++;
-						await this.agent.prompt(vinciAutoNudge("continue"));
-						while (await this._handlePostAgentRun()) {
-							await this.agent.continue();
-						}
+						await this._runVinciAutoContinuation(vinciAutoNudge("continue"));
 					}
 					// [vinci] Finish a length-cut reply: when the turn ended because the reply hit the
 					// output-token limit (stopReason "length") on a TEXT answer (a cut mid-tool-call isn't
@@ -1362,14 +1514,11 @@ export class AgentSession {
 						if (!last || last.stopReason !== "length") break;
 						if (last.content.some((c) => c.type === "toolCall")) break;
 						lengthContinues++;
-						await this.agent.prompt(
+						await this._runVinciAutoContinuation(
 							vinciAutoNudge(
 								"Your previous reply was cut off by the reply-length limit. Continue EXACTLY where it stopped — do not repeat anything you already wrote, do not call tools, and do not restate the plan. Just write the rest of the answer, and keep it tight.",
 							),
 						);
-						while (await this._handlePostAgentRun()) {
-							await this.agent.continue();
-						}
 					}
 				}
 
@@ -1438,7 +1587,7 @@ export class AgentSession {
 						if (verdict !== "needs-work") break; // ships / risky / none → claim stands
 
 						verifyReprompts++;
-						await this.agent.prompt(
+						await this._runVinciAutoContinuation(
 							vinciAutoNudge(
 								"You told the user the work is done, but an INDEPENDENT review of your ACTUAL uncommitted " +
 									"changes found concrete problems. Do not claim it's finished yet. Address only the demonstrated " +
@@ -1451,9 +1600,6 @@ export class AgentSession {
 									findings,
 							),
 						);
-						while (await this._handlePostAgentRun()) {
-							await this.agent.continue();
-						}
 					}
 				}
 			}
@@ -1462,16 +1608,18 @@ export class AgentSession {
 			if (this._vinciPrompt === prompt) {
 				followUp = prompt.followUp;
 				this._vinciPrompt = undefined;
+				this._vinciActionLimitStop = undefined;
 				if (followUp) this._emitQueueUpdate();
 			}
 			this._flushPendingBashMessages();
 		}
-		if (followUp && (!followUp.signal.aborted || followUp.stop.turnstopSignal === followUp.signal)) {
+		const activeSignals = prompt.signals ?? followUp?.signals ?? (followUp?.signal ? [followUp.signal] : []);
+		if (followUp && [...activeSignals].every((s) => !s.aborted || isTurnstopSignal(followUp.stop, s))) {
 			await this.prompt(followUp.text, followUp.options);
 		}
 	}
 
-	private async _handlePostAgentRun(): Promise<boolean> {
+	private async _handlePostAgentRunKind(): Promise<"retry" | "overflow" | "queued" | false> {
 		const msg = this._lastAssistantMessage;
 		this._lastAssistantMessage = undefined;
 		if (!msg) {
@@ -1490,7 +1638,7 @@ export class AgentSession {
 			const generation = this._retryGeneration;
 			const willRetry = await this._prepareRetry(msg);
 			if (generation !== this._retryGeneration) return false;
-			if (willRetry) return true;
+			if (willRetry) return "retry";
 		}
 		// Any path that declines the pending retry (retries disabled during the wait, budget
 		// re-checked, cancellation) must still give extensions one terminal agent_end.
@@ -1506,13 +1654,16 @@ export class AgentSession {
 			this._retryAttempt = 0;
 		}
 
+		this._vinciOverflowRetry = false;
 		if (await this._checkCompaction(msg)) {
-			return true;
+			const isOverflow = this._vinciOverflowRetry;
+			this._vinciOverflowRetry = false;
+			return isOverflow ? "overflow" : "queued";
 		}
 
 		// The agent loop drains both queues before emitting agent_end. Any messages
 		// here were queued by agent_end extension handlers and need a continuation.
-		return this.agent.hasQueuedMessages();
+		return this.agent.hasQueuedMessages() ? "queued" : false;
 	}
 
 	/**
@@ -1544,7 +1695,7 @@ export class AgentSession {
 		}
 
 		const cappedPrompt = this._vinciPrompt;
-		const actionLimitStop = this._vinciActionLimitStop;
+		const actionLimitStop = this._vinciActionLimitStop ?? cappedPrompt?.actionLimitStop;
 		// Once a continue is queued, also recognize a repeat request with an appended instruction.
 		const continueText = cappedPrompt?.followUp ? (text.split(/\s+and\s+/i, 1)[0] ?? text) : text;
 		if (
@@ -1564,10 +1715,13 @@ export class AgentSession {
 					"warning",
 				);
 			} else if (signal && !signal.aborted) {
+				cappedPrompt.signals ??= new Set();
+				cappedPrompt.signals.add(signal);
 				cappedPrompt.followUp = {
 					text,
 					options: { expandPromptTemplates, images: options.images },
 					signal,
+					signals: cappedPrompt.signals,
 					stop: actionLimitStop,
 				};
 				this._emitQueueUpdate();
@@ -1589,6 +1743,7 @@ export class AgentSession {
 					ready: false,
 					text,
 					streamingBehavior: options.streamingBehavior,
+					source: options.source ?? "interactive",
 					cancelled: false,
 					consumed: false,
 				};
@@ -1885,9 +2040,9 @@ export class AgentSession {
 			if (entry.cancelled || entry.consumed || !entry.ready || entry.text === undefined) continue;
 			entry.consumed = true;
 			if (entry.streamingBehavior === "followUp") {
-				this._queueFollowUpSync(entry.text, entry.images);
+				this._queueFollowUpSync(entry.text, entry.images, entry.source ?? "interactive");
 			} else {
-				this._queueSteerSync(entry.text, entry.images);
+				this._queueSteerSync(entry.text, entry.images, entry.source ?? "interactive");
 			}
 		}
 	}
@@ -1897,6 +2052,8 @@ export class AgentSession {
 		preflightState: PromptPreflightState | undefined,
 		restoreActive: PromptPreflightState | undefined,
 		nestedStartIndex: number,
+		source?: InputSource,
+		promoted = false,
 	): Promise<void> {
 		// Clear _activePromptPreflight before starting the agent loop so synchronous/microtask
 		// agent_end handlers never observe this completed preflight as active, and queue all
@@ -1904,7 +2061,7 @@ export class AgentSession {
 		if (preflightState && this._activePromptPreflight === preflightState) {
 			this._activePromptPreflight = restoreActive;
 		}
-		const runPromise = this._runAgentPrompt(messages);
+		const runPromise = this._runAgentPrompt(messages, source, promoted);
 		runPromise.catch(() => {});
 		this._queueNestedSync(preflightState, nestedStartIndex);
 		return runPromise;
@@ -1912,7 +2069,7 @@ export class AgentSession {
 
 	private async _prepareFirstReadyNested(
 		preflightState: PromptPreflightState | undefined,
-	): Promise<{ firstIdx: number; messages: AgentMessage[] } | undefined> {
+	): Promise<{ firstIdx: number; messages: AgentMessage[]; source: InputSource } | undefined> {
 		if (!preflightState || preflightState.nested.length === 0) {
 			return undefined;
 		}
@@ -1926,7 +2083,7 @@ export class AgentSession {
 		first.consumed = true;
 		this._emitQueueUpdate();
 		const messages = await this._preparePromptMessages(first.text!, first.images);
-		return { firstIdx, messages };
+		return { firstIdx, messages, source: first.source ?? "interactive" };
 	}
 
 	private async _executePromptBody(
@@ -1939,7 +2096,7 @@ export class AgentSession {
 		heldEntry?: HeldPreflightPrompt,
 	): Promise<{ runPromise?: Promise<void>; caughtError?: { error: unknown } }> {
 		let messages: AgentMessage[] | undefined;
-		let promoted: { firstIdx: number; messages: AgentMessage[] } | undefined;
+		let promoted: { firstIdx: number; messages: AgentMessage[]; source: InputSource } | undefined;
 		let wasHandled = false;
 		let wasQueued = false;
 
@@ -1976,9 +2133,9 @@ export class AgentSession {
 					this._removeHeldPreflightPrompt(heldEntry, false);
 				}
 				if (options.streamingBehavior === "followUp") {
-					this._queueFollowUpSync(resolved.text, resolved.images);
+					this._queueFollowUpSync(resolved.text, resolved.images, options.source ?? "interactive");
 				} else {
-					this._queueSteerSync(resolved.text, resolved.images);
+					this._queueSteerSync(resolved.text, resolved.images, options.source ?? "interactive");
 				}
 				preflightResult?.(true);
 				wasQueued = true;
@@ -2003,6 +2160,8 @@ export class AgentSession {
 							preflightState,
 							restoreActive,
 							fallbackPromoted.firstIdx + 1,
+							fallbackPromoted.source,
+							true,
 						);
 						return { runPromise, caughtError: { error } };
 					}
@@ -2027,6 +2186,8 @@ export class AgentSession {
 					preflightState,
 					restoreActive,
 					promoted.firstIdx + 1,
+					promoted.source,
+					true,
 				),
 			};
 		}
@@ -2039,7 +2200,7 @@ export class AgentSession {
 		}
 
 		return {
-			runPromise: this._launchRunAndDrainNested(messages, preflightState, restoreActive, 0),
+			runPromise: this._launchRunAndDrainNested(messages, preflightState, restoreActive, 0, options?.source),
 		};
 	}
 
@@ -2115,7 +2276,7 @@ export class AgentSession {
 	 * @param images Optional image attachments to include with the message
 	 * @throws Error if text is an extension command
 	 */
-	async steer(text: string, images?: ImageContent[]): Promise<void> {
+	async steer(text: string, images?: ImageContent[], source: InputSource = "interactive"): Promise<void> {
 		// Check for extension commands (cannot be queued)
 		if (text.startsWith("/")) {
 			this._throwIfExtensionCommand(text);
@@ -2123,7 +2284,7 @@ export class AgentSession {
 
 		if (!this.isStreaming && (this._heldRetryAgentEndMessages || this._heldRetryAgentEndRelease)) {
 			await this._settleIdleHeldRetry("new-input");
-			await this.prompt(text, { images, streamingBehavior: "steer" });
+			await this.prompt(text, { images, streamingBehavior: "steer", source });
 			return;
 		}
 
@@ -2131,7 +2292,7 @@ export class AgentSession {
 		let expandedText = this._expandSkillCommand(text);
 		expandedText = expandPromptTemplate(expandedText, [...this.promptTemplates]);
 
-		await this._queueSteer(expandedText, images);
+		await this._queueSteer(expandedText, images, source);
 	}
 
 	/**
@@ -2141,7 +2302,7 @@ export class AgentSession {
 	 * @param images Optional image attachments to include with the message
 	 * @throws Error if text is an extension command
 	 */
-	async followUp(text: string, images?: ImageContent[]): Promise<void> {
+	async followUp(text: string, images?: ImageContent[], source: InputSource = "interactive"): Promise<void> {
 		// Check for extension commands (cannot be queued)
 		if (text.startsWith("/")) {
 			this._throwIfExtensionCommand(text);
@@ -2149,7 +2310,7 @@ export class AgentSession {
 
 		if (!this.isStreaming && (this._heldRetryAgentEndMessages || this._heldRetryAgentEndRelease)) {
 			await this._settleIdleHeldRetry("new-input");
-			await this.prompt(text, { images, streamingBehavior: "followUp" });
+			await this.prompt(text, { images, streamingBehavior: "followUp", source });
 			return;
 		}
 
@@ -2157,49 +2318,63 @@ export class AgentSession {
 		let expandedText = this._expandSkillCommand(text);
 		expandedText = expandPromptTemplate(expandedText, [...this.promptTemplates]);
 
-		await this._queueFollowUp(expandedText, images);
+		await this._queueFollowUp(expandedText, images, source);
 	}
 
 	/**
 	 * Internal: Queue a steering message (already expanded, no extension command check).
 	 */
-	private _queueSteerSync(text: string, images?: ImageContent[]): void {
-		this._steeringMessages.push(text);
-		this._emitQueueUpdate();
+	private _queueSteerSync(text: string, images?: ImageContent[], source: InputSource = "interactive"): void {
 		const content: (TextContent | ImageContent)[] = [{ type: "text", text }];
 		if (images) {
 			content.push(...images);
 		}
-		this.agent.steer({
+		const message: AgentMessage = {
 			role: "user",
 			content,
 			timestamp: Date.now(),
-		});
+		};
+		this._steeringMessages.push(text);
+		this._steeringSources.push(source);
+		this._steeringObjects.push(message);
+		this._emitQueueUpdate();
+		this.agent.steer(message);
 	}
 
-	private async _queueSteer(text: string, images?: ImageContent[]): Promise<void> {
-		this._queueSteerSync(text, images);
+	private async _queueSteer(
+		text: string,
+		images?: ImageContent[],
+		source: InputSource = "interactive",
+	): Promise<void> {
+		this._queueSteerSync(text, images, source);
 	}
 
 	/**
 	 * Internal: Queue a follow-up message (already expanded, no extension command check).
 	 */
-	private _queueFollowUpSync(text: string, images?: ImageContent[]): void {
-		this._followUpMessages.push(text);
-		this._emitQueueUpdate();
+	private _queueFollowUpSync(text: string, images?: ImageContent[], source: InputSource = "interactive"): void {
 		const content: (TextContent | ImageContent)[] = [{ type: "text", text }];
 		if (images) {
 			content.push(...images);
 		}
-		this.agent.followUp({
+		const message: AgentMessage = {
 			role: "user",
 			content,
 			timestamp: Date.now(),
-		});
+		};
+		this._followUpMessages.push(text);
+		this._followUpSources.push(source);
+		this._followUpObjects.push(message);
+		this._emitQueueUpdate();
+		this.agent.followUp(message);
 	}
 
-	private async _queueFollowUp(text: string, images?: ImageContent[]): Promise<void> {
-		this._queueFollowUpSync(text, images);
+	private async _queueFollowUp(
+		text: string,
+		images?: ImageContent[],
+		source: InputSource = "interactive",
+	): Promise<void> {
+		this._queueFollowUpSync(text, images, source);
 	}
 
 	/**
@@ -2331,7 +2506,11 @@ export class AgentSession {
 				: [...this.getFollowUpMessages()];
 		if (!keepVinciFreshFollowUps && this._vinciPrompt) this._vinciPrompt.followUp = undefined;
 		this._steeringMessages = [];
+		this._steeringSources = [];
+		this._steeringObjects = [];
 		this._followUpMessages = [];
+		this._followUpSources = [];
+		this._followUpObjects = [];
 		for (const state of this._preflightStack) {
 			for (const entry of state.nested) {
 				if (!entry.consumed) {
@@ -3035,6 +3214,7 @@ export class AgentSession {
 				if (lastMsg?.role === "assistant" && (lastMsg as AssistantMessage).stopReason === "error") {
 					this.agent.state.messages = messages.slice(0, -1);
 				}
+				this._vinciOverflowRetry = reason === "overflow";
 				return true;
 			}
 
@@ -3268,12 +3448,19 @@ export class AgentSession {
 				abort: () => {
 					if (this._extensionAbortHandler) {
 						const signal = this.agent.signal;
-						const followUp = this._vinciPrompt?.followUp;
+						const vinciPrompt = this._vinciPrompt;
+						const followUp = vinciPrompt?.followUp;
+						const stop = followUp?.stop;
+						const promptSignals =
+							vinciPrompt?.signals ?? followUp?.signals ?? new Set(followUp?.signal ? [followUp.signal] : []);
 						const keepFollowUp =
-							!!signal &&
-							!signal.aborted &&
-							followUp?.signal === signal &&
-							followUp.stop.turnstopSignal === signal;
+							!!vinciPrompt &&
+							!!followUp &&
+							hasAnyTurnstopSignal(stop) &&
+							(!signal
+								? [...promptSignals].some((s) => isTurnstopSignal(stop, s))
+								: isTurnstopSignal(stop, signal) && promptSignals.has(signal)) &&
+							[...promptSignals].every((s) => !s.aborted || isTurnstopSignal(stop, s));
 						this._extensionAbortHandler(keepFollowUp);
 						return;
 					}

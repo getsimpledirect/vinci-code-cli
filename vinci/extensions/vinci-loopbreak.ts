@@ -29,11 +29,13 @@
  * fixation ladder actually escalates.
  */
 import { execFileSync } from "node:child_process";
-import { relative, resolve } from "node:path";
+import { realpathSync } from "node:fs";
+import { isAbsolute, relative, resolve } from "node:path";
 import { classifyCompletionResult, complete, type UserMessage } from "@earendil-works/pi-ai/compat";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { canonicalVinciClass } from "./lib/vinci-class.ts";
-import { clearVinciAutomationStop, requestVinciAutomationStop, sendVinciControl } from "./lib/control.ts";
+import { clearVinciAutomationStop, getVinciAutomationStop, requestVinciAutomationStop, sendVinciControl } from "./lib/control.ts";
+import { currentRequestForbidsEdits } from "./lib/grader.ts";
 import {
   clearVinciHardStop,
   recordFinalizationRefusal,
@@ -42,7 +44,13 @@ import {
   vinciTaskIdOf,
 } from "./lib/hard-stop.ts";
 import { isVinciFinalizationCommand, isVinciUnattended } from "./lib/unattended.ts";
-import { isPendingVinciSourceOwnershipInspection } from "./lib/source-ownership-state.ts";
+import {
+  isPendingVinciSourceOwnershipInspection,
+  isReadOnlySedScript,
+  pendingVinciSourceOwnershipPaths,
+  readOnlyGitSubcommand,
+} from "./lib/source-ownership-state.ts";
+import { bashLooksMutating } from "./vinci-undo.ts";
 import { getVinciUiState } from "./lib/ui-state.ts";
 import {
   installVinciUsageAccumulator,
@@ -59,14 +67,14 @@ import {
   vinciVerificationMutationRevision,
 } from "./lib/verification-state.ts";
 import {
-  BENIGN_PREPARATION,
   classifyVerificationCommand,
   contextualVerificationKey,
+  isBenignPreparationSegment,
   isDirectVerificationCommand,
+  isPipeFilteredDirectVerifier,
   isVerificationCommand,
   shellTokens,
   undoVinciVerificationToolCall,
-  unquoted,
 } from "./vinci-verification.ts";
 import {
   assertSuccessfulVinciCompletion,
@@ -163,6 +171,56 @@ export type VerificationReservationDecision = {
  * increment, the refusal controls) at their usual sites; the compound check asks the same question
  * about the direct command it would name.
  */
+function hasDoubleQuotedShellExpansion(raw: string): boolean {
+  let quote: "'" | '"' | null = null;
+  for (let index = 0; index < raw.length; index++) {
+    const ch = raw[index];
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === "\\") {
+        if (index + 1 < raw.length) index++;
+        continue;
+      }
+      if (ch === "$" || ch === "`") return true;
+      if (ch === '"') quote = null;
+      continue;
+    }
+    if (ch === "\\") {
+      if (index + 1 < raw.length) index++;
+      continue;
+    }
+    if (ch === "'" || ch === '"') quote = ch;
+  }
+  return false;
+}
+
+function hasUnsafeDirectShellSyntax(command: string): boolean {
+  if (/<<|\$\(|`|<\(|>\(|\r|\n/.test(command)) return true;
+  if (hasUnquotedCharacter(command, "(){}")) return true;
+  const tokens = shellTokens(command);
+  if (!tokens) return true;
+  for (const token of tokens) {
+    if (token.kind !== "word" || !token.hasShellContext) continue;
+    if (/^[12]?>&[12]$/.test(token.raw) && !token.quoted) continue;
+    if (
+      hasUnquotedCharacter(token.raw, "<>$~`(){}*?[") ||
+      (token.quoted && hasDoubleQuotedShellExpansion(token.raw)) ||
+      /^\s/.test(token.raw)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function eligibleUpgradeBashVerifier(command: string): boolean {
+  if (!isDirectVerificationCommand(command) && !isPipeFilteredDirectVerifier(command)) return false;
+  return !hasUnsafeDirectShellSyntax(command);
+}
+
 export function verificationReservationDecision({
   tool,
   input,
@@ -203,9 +261,12 @@ export function verificationReservationDecision({
     ((recordedIdentity && commandIdentity === recordedIdentity) ||
       (requiredIdentity && commandIdentity === requiredIdentity)),
   );
+  const eligibleUpgradeTarget =
+    tool === "rerun_check" || (tool === "bash" && eligibleUpgradeBashVerifier(command));
   const higherClassCheck =
     verificationState.variant === "normal" &&
     !contextualIdentityMatch &&
+    eligibleUpgradeTarget &&
     Boolean(checkClass && recordedCommand) &&
     vinciVerificationClassRank(checkClass) >
       vinciVerificationClassRank(vinciVerificationCheckClass(verificationState));
@@ -350,7 +411,7 @@ export function compoundCheckShape(command: string): CompoundShape | undefined {
   if (checks.length !== 1) return undefined;
   const checkIndex = checks[0];
   if (joiners.slice(0, checkIndex).some((joiner) => joiner.value !== "&&")) return undefined;
-  if (!segmentTexts.slice(0, checkIndex).every((segment) => BENIGN_PREPARATION.test(unquoted(segment)))) return undefined;
+  if (!segmentTexts.slice(0, checkIndex).every(isBenignPreparationSegment)) return undefined;
   if (vinciCompoundCheckTestSeam.fault === "derive") throw new Error("injected compound-check derive fault");
   const after = joiners[checkIndex];
   const direct = text.slice(0, after?.start ?? text.length).trim();
@@ -445,9 +506,130 @@ const MENTOR_SYSTEM =
   "actual fix, command, or code, specific to what you see — not generic advice. 2–4 sentences. If that " +
   "last piece genuinely isn't worth the effort, tell it to skip that piece and finish the rest.";
 
+function countLoopbreakBackslashes(text: string, pos: number): number {
+  let count = 0;
+  for (let i = pos - 1; i >= 0 && text[i] === "\\"; i--) {
+    count++;
+  }
+  return count;
+}
+
+function isLoopbreakShellCommentStart(text: string, index: number): boolean {
+  let prev = index - 1;
+  while (prev >= 0 && text[prev] === "\n" && countLoopbreakBackslashes(text, prev) % 2 === 1) {
+    prev -= 2;
+  }
+  if (prev < 0) return true;
+  const ch = text[prev];
+  if (!/[ \t\n;|&(){}]/.test(ch)) return false;
+  return countLoopbreakBackslashes(text, prev) % 2 === 0;
+}
+
+// Collapse unquoted inter-token shell whitespace while preserving whitespace inside single quotes,
+// double quotes, ANSI-C $'...' quotes, and backslash escapes so distinct filenames (e.g. 'a  b.ts'
+// vs 'a b.ts') never collide in the repeat or failed-read guards.
+function normalizeShellWhitespace(command: string): string {
+  let out = "";
+  let quote: "'" | '"' | "ansi" | null = null;
+  let pendingSpace = false;
+  let afterNewline = false;
+  for (let index = 0; index < command.length; index++) {
+    const ch = command[index];
+    if (quote === "'") {
+      out += ch;
+      afterNewline = false;
+      if (ch === "'") quote = null;
+      continue;
+    }
+    if (quote === "ansi") {
+      if (ch === "\\" && index + 1 < command.length) {
+        out += ch + command[++index];
+        afterNewline = false;
+        continue;
+      }
+      out += ch;
+      afterNewline = false;
+      if (ch === "'") quote = null;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === "\\" && index + 1 < command.length) {
+        out += ch + command[++index];
+        afterNewline = false;
+        continue;
+      }
+      out += ch;
+      afterNewline = false;
+      if (ch === '"') quote = null;
+      continue;
+    }
+    if (ch === "\\" && index + 1 < command.length) {
+      if (pendingSpace && out.length > 0 && !afterNewline) out += " ";
+      pendingSpace = false;
+      out += ch + command[++index];
+      afterNewline = false;
+      continue;
+    }
+    if (ch === "$" && command[index + 1] === "'") {
+      if (pendingSpace && out.length > 0 && !afterNewline) out += " ";
+      pendingSpace = false;
+      quote = "ansi";
+      out += "$'";
+      afterNewline = false;
+      index++;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      if (pendingSpace && out.length > 0 && !afterNewline) out += " ";
+      pendingSpace = false;
+      quote = ch;
+      out += ch;
+      afterNewline = false;
+      continue;
+    }
+    if (ch === "#" && isLoopbreakShellCommentStart(command, index)) {
+      if (pendingSpace && out.length > 0 && !afterNewline) out += " ";
+      pendingSpace = false;
+      out += ch;
+      while (index + 1 < command.length && command[index + 1] !== "\n") {
+        out += command[++index];
+      }
+      afterNewline = false;
+      continue;
+    }
+    if (ch === "\n") {
+      pendingSpace = false;
+      if (out.length > 0 && !afterNewline) out += "\n";
+      afterNewline = true;
+      continue;
+    }
+    if (ch === " " || ch === "\t") {
+      pendingSpace = true;
+      continue;
+    }
+    if (pendingSpace && out.length > 0 && !afterNewline) out += " ";
+    pendingSpace = false;
+    out += ch;
+    afterNewline = false;
+  }
+  return out;
+}
+
 // Normalize a call so trivial whitespace tweaks don't dodge the detector, but real argument changes
-// still read as a different call.
+// (including whitespace inside quoted shell arguments) still read as a different call.
 function callKey(toolName: string, input: unknown): string {
+  if (toolName === "bash" && input && typeof input === "object" && !Array.isArray(input)) {
+    const record = input as Record<string, unknown>;
+    const normalizedInput =
+      typeof record.command === "string"
+        ? { ...record, command: normalizeShellWhitespace(record.command) }
+        : record;
+    try {
+      return `${toolName} ${JSON.stringify(normalizedInput)}`;
+    } catch {
+      return `${toolName} ${String(input)}`;
+    }
+  }
   let s: string;
   try {
     s = JSON.stringify(input ?? {});
@@ -463,27 +645,38 @@ function readOnlyShellSegments(command: string): string[] | undefined {
   let start = 0;
   for (let index = 0; index < command.length; index++) {
     const character = command[index];
-    if (character === "\\") {
-      index++;
+    if (quote === "'") {
+      if (character === "'") quote = null;
       continue;
     }
-    if (quote) {
-      if (quote === '"' && (character === "`" || (character === "$" && command[index + 1] === "("))) {
+    if (quote === '"') {
+      if (character === "\\") {
+        if (index + 1 >= command.length) return undefined;
+        if ('$`"\\'.includes(command[index + 1])) index++;
+        continue;
+      }
+      if (character === "`" || character === "$") {
         return undefined;
       }
-      if (character === quote) quote = null;
+      if (character === '"') quote = null;
+      continue;
+    }
+    if (character === "\\") {
+      if (index + 1 >= command.length) return undefined;
+      index++;
       continue;
     }
     if (character === "'" || character === '"') {
       quote = character;
       continue;
     }
-    if (character === "`" || character === "<" || character === ">" || character === "\n") return undefined;
-    if (character === "$" && command[index + 1] === "(") return undefined;
+    if (character === "`" || character === "$" || character === "<" || character === ">" || character === "\n") {
+      return undefined;
+    }
     if (character === "|" || (character === "&" && command[index + 1] !== "&")) return undefined;
     if (character === ";") return undefined;
     if (character === "&" && command[index + 1] === "&") {
-      const segment = command.slice(start, index).trim();
+      const segment = command.slice(start, index).replace(/^[ \t\n]+|[ \t\n]+$/g, "");
       if (!segment) return undefined;
       segments.push(segment);
       index++;
@@ -491,7 +684,7 @@ function readOnlyShellSegments(command: string): string[] | undefined {
     }
   }
   if (quote) return undefined;
-  const segment = command.slice(start).trim();
+  const segment = command.slice(start).replace(/^[ \t\n]+|[ \t\n]+$/g, "");
   if (!segment) return undefined;
   segments.push(segment);
   return segments;
@@ -505,8 +698,9 @@ function shellWords(command: string): string[] | undefined {
     const character = command[index];
     if (quote) {
       if (character === quote) quote = null;
-      else if (character === "\\" && quote === '"' && index + 1 < command.length) token += command[++index];
-      else token += character;
+      else if (character === "\\" && quote === '"' && index + 1 < command.length && '$`"\\'.includes(command[index + 1])) {
+        token += command[++index];
+      } else token += character;
       continue;
     }
     if (character === "'" || character === '"') {
@@ -517,7 +711,7 @@ function shellWords(command: string): string[] | undefined {
       token += command[++index];
       continue;
     }
-    if (/\s/.test(character)) {
+    if (character === " " || character === "\t" || character === "\n") {
       if (token) words.push(token);
       token = "";
       continue;
@@ -581,70 +775,133 @@ function trackedPaths(cwd: string): ReadonlySet<string> {
   return paths;
 }
 
-function isTrackedFile(cwd: string, path: string): boolean {
-  if (!path || path === "-" || /[*?\[\]{}]/.test(path)) return false;
-  const absolute = resolve(cwd, path);
-  const repoPath = relative(cwd, absolute);
-  if (!repoPath || repoPath.startsWith("..")) return false;
-  return trackedPaths(cwd).has(absolute);
+function realPathOrSelf(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    return path;
+  }
 }
 
-function readOnlyGitSubcommand(words: readonly string[]): string | undefined {
-  // Configuration and textconv/ext-diff options can execute helpers/hooks even under read-only
-  // subcommands; any of them disqualifies the whole command from read-only classing (round-12).
-  if (words.some((w) => w === "-c" || w === "--textconv" || w === "--ext-diff" || w.startsWith("-O"))) {
-    return undefined;
-  }
-  let index = 1;
-  while (index < words.length) {
+function isTrackedFile(cwd: string, path: string): boolean {
+  if (!path || path === "-" || /[*?\[\]{}]/.test(path)) return false;
+  const canonicalCwd = realPathOrSelf(cwd);
+  const absolute = resolve(canonicalCwd, path);
+  const repoPath = relative(canonicalCwd, absolute);
+  if (!repoPath || repoPath.startsWith("..")) return false;
+  return trackedPaths(canonicalCwd).has(absolute);
+}
+
+function isReadOnlySedCommand(words: readonly string[], cwd: string): boolean {
+  let quiet = false;
+  let endOfOptions = false;
+  const scripts: string[] = [];
+  const operands: string[] = [];
+  for (let index = 1; index < words.length; index++) {
     const word = words[index];
-    if (word === "--no-pager") {
-      index++;
+    if (endOfOptions) {
+      operands.push(word);
       continue;
     }
-    if (word === "-C" || word === "--git-dir" || word === "--work-tree") {
-      if (!words[index + 1]) return undefined;
-      index += 2;
+    if (word === "--") {
+      endOfOptions = true;
       continue;
     }
-    if (word.startsWith("--git-dir=") || word.startsWith("--work-tree=")) {
-      if (!word.slice(word.indexOf("=") + 1)) return undefined;
-      index++;
+    if (word === "-n" || word === "--quiet" || word === "--silent") {
+      quiet = true;
       continue;
     }
-    if (word.startsWith("-")) return undefined;
-    return word;
+    if (word === "-E" || word === "-r" || word === "--regexp-extended" || word === "-u" || word === "--unbuffered") {
+      continue;
+    }
+    if (word === "-e") {
+      const expr = words[++index];
+      if (!expr) return false;
+      scripts.push(expr);
+      continue;
+    }
+    if (word.startsWith("--expression=")) {
+      const expr = word.slice("--expression=".length);
+      if (!expr) return false;
+      scripts.push(expr);
+      continue;
+    }
+    if (/^-[nEru]+$/.test(word)) {
+      if (word.includes("n")) quiet = true;
+      continue;
+    }
+    if (word.startsWith("-")) return false;
+    operands.push(word);
   }
-  return undefined;
+  if (!quiet) return false;
+  if (scripts.length === 0) {
+    const first = operands.shift();
+    if (!first) return false;
+    scripts.push(first);
+  }
+  if (operands.length === 0) return false;
+  if (!scripts.every((script) => isReadOnlySedScript(script))) return false;
+  return operands.every((path) => isTrackedFile(cwd, path));
 }
 
 function isReadOnlyShellCommand(command: string, cwd: string): boolean {
   const segments = readOnlyShellSegments(command);
   if (!segments) return false;
-  return segments.every((segment) => {
+  const canonicalRoot = realPathOrSelf(cwd);
+  let effectiveCwd = canonicalRoot;
+  for (let index = 0; index < segments.length; index++) {
+    const segment = segments[index];
     const words = shellWords(segment);
     if (!words || words.length === 0) return false;
     const executable = words[0];
+    if (executable === "cd") {
+      if (index === segments.length - 1) return false;
+      const target =
+        words.length === 2 && !words[1].startsWith("-")
+          ? words[1]
+          : words.length === 3 && words[1] === "--" && words[2] !== "-"
+            ? words[2]
+            : "";
+      if (!target) return false;
+      const nextCwd = realPathOrSelf(resolve(effectiveCwd, target));
+      const rel = relative(canonicalRoot, nextCwd);
+      if (rel.startsWith("..") || isAbsolute(rel)) return false;
+      effectiveCwd = nextCwd;
+      continue;
+    }
     if (executable === "git") {
       const subcommand = readOnlyGitSubcommand(words);
-      return (
-        (subcommand === "status" ||
-          subcommand === "diff" ||
-          subcommand === "log" ||
-          subcommand === "show" ||
-          subcommand === "rev-parse") &&
-        !words.some((word) => /^--(?:output|ext-diff)(?:=|$)/.test(word))
-      );
+      if (
+        !(
+          (subcommand === "status" ||
+            subcommand === "diff" ||
+            subcommand === "log" ||
+            subcommand === "show" ||
+            subcommand === "rev-parse") &&
+          !words.some((word) => /^--(?:output|ext-diff)(?:=|$)/.test(word))
+        )
+      ) {
+        return false;
+      }
+      continue;
     }
-    if (executable === "pwd") return words.length === 1 || (words.length === 2 && /^-[LP]$/.test(words[1]));
-    if (executable === "ls") return true;
-    if (executable === "echo") return true;
+    if (executable === "pwd") {
+      if (!(words.length === 1 || (words.length === 2 && /^-[LP]$/.test(words[1])))) return false;
+      continue;
+    }
+    if (executable === "ls" || executable === "echo") continue;
     if (executable === "cat" || executable === "head" || executable === "tail" || executable === "wc") {
       const operands = trackedReadOperands(words);
-      return operands.length > 0 && operands.every((path) => isTrackedFile(cwd, path));
+      if (!(operands.length > 0 && operands.every((path) => isTrackedFile(effectiveCwd, path)))) return false;
+      continue;
+    }
+    if (executable === "sed") {
+      if (!isReadOnlySedCommand(words, effectiveCwd)) return false;
+      continue;
     }
     return false;
-  });
+  }
+  return true;
 }
 
 const clip = (v: unknown, n: number): string => {
@@ -841,6 +1098,7 @@ interface ActionLimitStop {
   limit?: number;
   continuePattern: RegExp;
   turnstopSignal?: AbortSignal;
+  turnstopSignals?: Set<AbortSignal>;
 }
 
 export default function (pi: ExtensionAPI) {
@@ -848,6 +1106,9 @@ export default function (pi: ExtensionAPI) {
   let calls = 0; // total tool calls this user-turn
   let actionCalls = 0; // calls subject to the absolute ceiling; source navigation does not spend it
   let actionLimitStop: ActionLimitStop | undefined;
+  let actionLimitReason = "";
+  let limitStopLatched = false;
+  let limitStopSteerSent = false;
   let readOnlyNavigationCalls = 0; // read-only shell calls; bounded by READ_ONLY_NAVIGATION_CEILING
   let interventions = 0; // loops broken this turn (escalates the response)
   let readOnlyStreak = 0; // reads/searches since the last edit/write (catches varied exploration spirals)
@@ -855,6 +1116,7 @@ export default function (pi: ExtensionAPI) {
   let readOnlyFailStreak = 0; // failing read-only shell commands in a row; they never feed errorStreak
   let hardBlocks = 0; // firm blocks issued this turn (arms the opt-in deferred turn-stop)
   let stopScheduled = false; // the deferred turn-stop fires at most once per turn
+  let turnEpoch = 0; // increments on each non-carried turn so an older timer never aborts a newer turn
   let carryRepeats = false; // non-interactive continuations keep budget and fixation state across turns
   let silentRounds = 0; // consecutive tool rounds with no narration (drives the talk-more nudge)
   let narrationNudges = 0; // nudges sent this turn (capped — remind, don't nag)
@@ -874,9 +1136,11 @@ export default function (pi: ExtensionAPI) {
   let compoundStreakBlocks = 0;
   vinciCompoundCheckTestSeam.actionCalls = () => actionCalls;
   let task = ""; // the user's current request (for escalation context)
+  let continueWithPriorMutation = false; // typed continue after a cap preserves prior mutation context
   const seen = new Map<string, number>(); // normalized call -> repeats since the last edit/write
   const lastResultSig = new Map<string, string>(); // normalized call -> its last RESULT text (result-aware fixation)
   const failedMutationCalls = new Set<string>(); // a byte-identical failed edit/write cannot succeed on retry
+  const failedReadOnlyShellCalls = new Set<string>(); // an unchanged failed read-only shell command cannot succeed on retry
   const recent: Step[] = []; // rolling (call, result) history for escalation context
 
   pi.on("session_start", async (_event, ctx) => {
@@ -888,12 +1152,26 @@ export default function (pi: ExtensionAPI) {
   // EXCEPTION: streaming continuations and extension-owned recovery turns carry their cumulative
   // budget and convergence state over. Otherwise an automatic verification retry
   // can silently buy another full tool budget after the original turn has already exhausted it.
-  pi.on("agent_start", async () => {
+  pi.on("agent_start", async (event) => {
     stopScheduled = false;
+    limitStopSteerSent = false;
+    const startEvent = event as {
+      autoContinuation?: unknown;
+      continuesRetry?: unknown;
+      freshUserFollowUp?: unknown;
+    } | undefined;
+    if (startEvent?.freshUserFollowUp === true) {
+      carryRepeats = false;
+    } else if (startEvent?.autoContinuation === true || startEvent?.continuesRetry === true) {
+      carryRepeats = true;
+    }
     if (!carryRepeats) {
+      turnEpoch += 1;
       calls = 0;
       actionCalls = 0;
       actionLimitStop = undefined;
+      actionLimitReason = "";
+      limitStopLatched = false;
       readOnlyNavigationCalls = 0;
       interventions = 0;
       readOnlyStreak = 0;
@@ -907,7 +1185,8 @@ export default function (pi: ExtensionAPI) {
       ownershipSteerCall = 0;
       mutationRunwaySteerSent = false;
       preMutationVerificationUsed = false;
-      mutationSucceeded = false;
+      mutationSucceeded = continueWithPriorMutation;
+      continueWithPriorMutation = false;
       postMutationInspections = 0;
       finalVerificationUsed = false;
       fixationAdvisorExemption = false;
@@ -923,16 +1202,32 @@ export default function (pi: ExtensionAPI) {
       seen.clear();
       lastResultSig.clear();
       failedMutationCalls.clear();
+      failedReadOnlyShellCalls.clear();
     }
     carryRepeats = false;
+  });
+
+  pi.on("turn_start", async () => {
+    limitStopSteerSent = false;
   });
 
   // Capture the user's request (before agent processing) so a stronger teammate knows the goal.
   // A typed interactive continuation gets a fresh turn, but keeps the real task — "continue" as
   // escalation context would tell a stronger teammate nothing. Other continuations keep the budget.
   pi.on("input", async (event, ctx) => {
+    limitStopSteerSent = false;
+    // A streaming steer (interactive or extension) or streaming extension message runs inside the
+    // currently active run without spawning its own agent_start; never let it clobber carryRepeats
+    // or `task` for a deferred follow-up turn.
+    if (
+      event.streamingBehavior === "steer" ||
+      (event.source === "extension" && Boolean(event.streamingBehavior))
+    ) {
+      return;
+    }
     if (typeof event.text !== "string") {
       carryRepeats = true;
+      continueWithPriorMutation = false;
       return;
     }
     const text = event.text.trim();
@@ -946,11 +1241,46 @@ export default function (pi: ExtensionAPI) {
     // Read-only bash calls never touch `calls`, so recovery inputs mid-navigation must also see
     // the navigation counter or they reset the turn and re-grant the whole budget (round-12 P0).
     const continueish = CONTINUEISH.test(text);
+    const grantsFreshTurn = typedContinueGrantsFreshTurn(event);
     carryRepeats =
-      (continueish && !typedContinueGrantsFreshTurn(event)) ||
+      (continueish && !grantsFreshTurn) ||
       (event.source === "extension" && (calls > 0 || readOnlyNavigationCalls > 0));
+    if (continueish && grantsFreshTurn) {
+      const vs = getVinciVerificationState();
+      continueWithPriorMutation = vs.variant === "normal" && vs.mutationRevision > 0;
+    } else if (!carryRepeats) {
+      continueWithPriorMutation = false;
+    }
     if (!continueish && !carryRepeats) task = text;
   });
+
+  function scheduleDeferredTurnStop(ctx: ExtensionContext): void {
+    if (!TURNSTOP || stopScheduled) return;
+    stopScheduled = true;
+    // Read current cap state when the timer runs so a deferred stop armed before a cap still
+    // attaches the active signal marker and preserves any queued `continue`.
+    const scheduledSignal = ctx.signal;
+    const scheduledEpoch = turnEpoch;
+    setTimeout(() => {
+      try {
+        if (scheduledEpoch !== turnEpoch) return;
+        if (scheduledSignal && ctx.signal !== scheduledSignal) return;
+        const cappedStop = actionLimitStop;
+        const activeSignal = ctx.signal ?? scheduledSignal;
+        if (cappedStop && activeSignal?.aborted) return;
+        const signal = cappedStop && canTypeFreshTurnContinue(ctx) ? activeSignal : undefined;
+        if (cappedStop && signal) {
+          cappedStop.turnstopSignal = signal;
+          cappedStop.turnstopSignals ??= new Set();
+          cappedStop.turnstopSignals.add(signal);
+        }
+        if (cappedStop) ctx.declareDeferredCapAbort?.();
+        ctx.abort();
+      } catch {
+        /* best-effort — the caller already stopped or capped this turn */
+      }
+    }, 200);
+  }
 
   // ── Invalid-call coach ─────────────────────────────────────────────────────────────────────────
   // Pi VALIDATES tool arguments BEFORE any tool_call hook runs, so an invalid call never reaches the
@@ -1007,19 +1337,12 @@ export default function (pi: ExtensionAPI) {
     // model keeps re-sending, or a context groove it can't escape). Nothing can BLOCK an invalid
     // call (they never reach tool_call hooks), so END THE TURN — deferred, validated safe.
     if (TURNSTOP && invalidCount >= 6 && !stopScheduled) {
-      stopScheduled = true;
       if (ctx.hasUI) {
         ctx.ui.notify("Vinci can't get this change through — ending the turn so you can redirect it.", "warning");
       }
-      setTimeout(() => {
-        try {
-          ctx.abort();
-        } catch {
-          /* best-effort */
-        }
-      }, 200);
+      scheduleDeferredTurnStop(ctx);
     }
-    if (invalidCount >= 4) {
+    if (invalidCount >= 4 && !limitStopLatched) {
       requestVinciAutomationStop(`Vinci repeated an invalid ${tool} call ${invalidCount} times.`);
     }
     const example =
@@ -1066,40 +1389,43 @@ export default function (pi: ExtensionAPI) {
     reason: string,
     humanReason: string,
     toolResult = "Vinci stopped a repeated action before it could run again.",
+    options: { suppressRepeatControl?: boolean; authoritativeLimitStop?: boolean; upgradeLimitStop?: boolean } = {},
   ): { block: true; reason: string } {
-    if (ctx.hasUI && hardBlocks === 0) ctx.ui.notify(note, "warning");
-    requestVinciAutomationStop(humanReason);
-    sendVinciControl(pi, "vinci-loop-stop", reason);
+    const { suppressRepeatControl = false, authoritativeLimitStop = false, upgradeLimitStop = false } = options;
+    const promoteLimitStop = (authoritativeLimitStop && !limitStopLatched) || upgradeLimitStop;
+    if (authoritativeLimitStop) fixationAdvisorExemption = false;
+    if (promoteLimitStop) limitStopLatched = true;
+    if (ctx.hasUI && (hardBlocks === 0 || promoteLimitStop)) ctx.ui.notify(note, "warning");
+    if (promoteLimitStop || !getVinciAutomationStop().stopped || (hardBlocks === 0 && !limitStopLatched)) {
+      requestVinciAutomationStop(humanReason);
+    }
+    if (!suppressRepeatControl && !(authoritativeLimitStop && limitStopSteerSent)) {
+      if (authoritativeLimitStop) limitStopSteerSent = true;
+      sendVinciControl(pi, "vinci-loop-stop", reason);
+    }
     hardBlocks += 1;
     // The first three blocks deliver increasingly explicit stop-and-report guidance. A fourth tool
     // attempt means the guidance was ignored three times, so end the turn before it reaches the
     // public-corpus call ceiling or a wall-clock timeout.
-    if (TURNSTOP && hardBlocks >= 4 && !stopScheduled) {
-      stopScheduled = true;
-      // The delayed abort must not interrupt a queued continue that has already started.
-      const cappedStop = actionLimitStop;
-      const stopCappedRun = cappedStop !== undefined && canTypeFreshTurnContinue(ctx);
-      const signal = stopCappedRun ? ctx.signal : undefined;
-      setTimeout(() => {
-        try {
-          if (stopCappedRun && (ctx.signal !== signal || signal?.aborted)) return;
-          if (cappedStop && signal) cappedStop.turnstopSignal = signal;
-          ctx.abort();
-        } catch {
-          /* best-effort — the block already capped this call */
-        }
-      }, 200);
+    if (hardBlocks >= 4) {
+      scheduleDeferredTurnStop(ctx);
     }
     return { block: true, reason: toolResult };
   }
 
   function blockNavigationLimit(ctx: ExtensionContext) {
+    fixationAdvisorExemption = false;
     actionLimitStop ??= { continuePattern: CONTINUEISH };
+    const reason = actionLimitReason || navigationLimitStopReason(ctx);
+    if (!actionLimitReason) actionLimitReason = reason;
+    const hasActionLimit = actionLimitStop.limit !== undefined;
     const blocked = firmBlock(
       ctx,
-      NAVIGATION_LIMIT_NOTE,
-      `${STOP_AND_REPORT}\n\n(Read-only call ${readOnlyNavigationCalls} this turn — over the navigation limit. Write your answer as plain text now.)`,
-      navigationLimitStopReason(ctx),
+      hasActionLimit ? ACTION_LIMIT_NOTE : NAVIGATION_LIMIT_NOTE,
+      `${STOP_AND_REPORT}\n\n(${hasActionLimit ? `Action ${actionCalls} this turn — over the limit` : `Read-only call ${readOnlyNavigationCalls} this turn — over the navigation limit`}. Write your answer as plain text now.)`,
+      reason,
+      reason,
+      { authoritativeLimitStop: true },
     );
     return { ...blocked, vinciActionLimitStop: actionLimitStop };
   }
@@ -1168,17 +1494,20 @@ export default function (pi: ExtensionAPI) {
       (event.details !== null &&
         typeof event.details === "object" &&
         (event.details as { applied?: unknown }).applied === true);
-    const failed =
-      !crewWorkApplied ||
-      (!isVerificationCall(event.toolName, event.input) &&
-        (!!event.isError ||
-          /could not find the exact text|no changes|validation failed|overlap|must match exactly|didn'?t match|required propert/i.test(result) ||
-          /page doesn'?t exist|couldn'?t (?:read|reach|resolve)|took too long to load|resolves to an internal/i.test(result)));
     // A read-only shell command (git status, ls, cat) that fails changed nothing: it neither feeds nor resets the
     // edit-failure streak, so a later edit is not refused for it. It has its own bound below (READ_ONLY_ERROR_LIMIT).
+    // Plain-text edit/web failure heuristics must not treat successful read-only output (e.g. `git status`
+    // printing "no changes added to commit" or `cat` reading source) as a failed command.
     const readOnlyShell =
       event.toolName === "bash" &&
       isReadOnlyShellCommand(String((event.input as { command?: unknown }).command ?? ""), ctx.cwd);
+    const plainTextFailure =
+      !readOnlyShell &&
+      (/could not find the exact text|no changes|validation failed|overlap|must match exactly|didn'?t match|required propert/i.test(result) ||
+        /page doesn'?t exist|couldn'?t (?:read|reach|resolve)|took too long to load|resolves to an internal/i.test(result));
+    const failed =
+      !crewWorkApplied ||
+      (!isVerificationCall(event.toolName, event.input) && (!!event.isError || plainTextFailure));
     if (readOnlyShell && failed) {
       readOnlyFailStreak++;
     } else {
@@ -1205,13 +1534,30 @@ export default function (pi: ExtensionAPI) {
     const prevSig = lastResultSig.get(key);
     if (prevSig !== undefined && prevSig !== sig) seen.delete(key); // repeat made progress → restart streak
     lastResultSig.set(key, sig);
+    if (readOnlyShell && failed) {
+      failedReadOnlyShellCalls.add(key);
+      // Transitioning from prior success (or different output) into failure deleted `seen` above;
+      // retain a baseline count of 1 so the very next unchanged repeat is caught immediately.
+      if ((seen.get(key) ?? 0) < 1) seen.set(key, 1);
+    } else if (readOnlyShell && !failed) {
+      failedReadOnlyShellCalls.delete(key);
+    }
     if (failed && MUTATION_TOOLS.has(event.toolName)) {
       failedMutationCalls.add(key);
     } else if (!failed && MUTATION_TOOLS.has(event.toolName)) {
       trackedPathCache.delete(ctx.cwd);
       failedMutationCalls.clear();
+      failedReadOnlyShellCalls.clear();
       mutationSucceeded = true;
       postMutationInspections = 0;
+    } else if (
+      !failed &&
+      !readOnlyShell &&
+      event.toolName === "bash" &&
+      bashLooksMutating(String((event.input as { command?: unknown }).command ?? ""))
+    ) {
+      trackedPathCache.delete(ctx.cwd);
+      failedReadOnlyShellCalls.clear();
     }
 
     recent.push({ tool: event.toolName, input: event.input, result, isError: !!event.isError });
@@ -1223,7 +1569,10 @@ export default function (pi: ExtensionAPI) {
     // The compound-check streak follows every bash call, before any early return: a different
     // command (read-only ones included) starts a new streak; other tools leave it alone.
     if (tool === "bash") {
-      const streakKey = String((event.input as { command?: unknown } | undefined)?.command ?? "").trim();
+      const streakKey = String((event.input as { command?: unknown } | undefined)?.command ?? "").replace(
+        /^[ \t\n]+|[ \t\n]+$/g,
+        "",
+      );
       if (streakKey !== compoundStreakKey) {
         compoundStreakKey = streakKey;
         compoundStreakBlocks = 0;
@@ -1239,6 +1588,26 @@ export default function (pi: ExtensionAPI) {
     // separate recovery block below so it never escalates into abandoning the task.
     const fixation = async (key: string, n: number) => {
       interventions += 1;
+      const capped = actionLimitStop !== undefined;
+      // Once a per-turn cap has already stopped the turn, never arm exemptions, emit recovery
+      // steers, request another model completion, or return "try another approach" / "reconsidered"
+      // repeat text — return the authoritative cap stop reason immediately.
+      if (capped) {
+        fixationAdvisorExemption = false;
+        const stopReason = actionLimitReason || actionLimitStopReason(ctx);
+        if (tool === "bash") {
+          recordFinalizationRefusal(ctx, "ceiling", String((event.input as { command?: unknown }).command ?? ""), stopReason);
+        }
+        const blocked = firmBlock(
+          ctx,
+          ACTION_LIMIT_NOTE,
+          `${STOP_AND_REPORT}\n\n(Blocked repeat #${n} of this exact call — the result cannot change. Write your answer as plain text now.)`,
+          stopReason,
+          stopReason,
+          { suppressRepeatControl: true },
+        );
+        return { ...blocked, vinciActionLimitStop: actionLimitStop };
+      }
       // [#6, review BLOCK-3] An identical-repeat block of a finalization step is a hard stop.
       if (tool === "bash") {
         recordFinalizationRefusal(ctx, "fixation", String((event.input as { command?: unknown }).command ?? ""), "Vinci stopped a repeated identical action.");
@@ -1277,19 +1646,22 @@ export default function (pi: ExtensionAPI) {
 
     const command = tool === "bash" ? String((event.input as { command?: unknown }).command ?? "") : "";
     if (tool === "bash" && isReadOnlyShellCommand(command, ctx.cwd)) {
+      if (readOnlyNavigationCalls >= READ_ONLY_NAVIGATION_CEILING) {
+        readOnlyNavigationCalls += 1;
+        return blockNavigationLimit(ctx);
+      }
       const key = callKey(tool, event.input);
       const n = (seen.get(key) ?? 0) + 1;
       seen.set(key, n);
-      if (n >= IDENTICAL_LIMIT) return fixation(key, n);
+      if (failedReadOnlyShellCalls.has(key) || n >= IDENTICAL_LIMIT) return fixation(key, Math.max(n, 2));
       if (readOnlyFailStreak >= READ_ONLY_ERROR_LIMIT) {
         readOnlyFailStreak = 0;
-        sendVinciControl(pi, "vinci-readonly-error-streak", READ_ONLY_ERROR_STEER);
+        if (!actionLimitStop) {
+          sendVinciControl(pi, "vinci-readonly-error-streak", READ_ONLY_ERROR_STEER);
+        }
         return { block: true, reason: "Vinci paused after several failed read-only commands." };
       }
       readOnlyNavigationCalls += 1;
-      if (readOnlyNavigationCalls > READ_ONLY_NAVIGATION_CEILING) {
-        return blockNavigationLimit(ctx);
-      }
       return undefined;
     }
 
@@ -1316,7 +1688,7 @@ export default function (pi: ExtensionAPI) {
     // to the reservation that would refuse the direct command, and to the per-command bound. Any
     // internal error means no stop: the call takes the ordinary path below.
     let compoundStop: { block: true; reason: string } | undefined;
-    if (tool === "bash" && verificationState.variant !== "terminal-unverifiable") {
+    if (tool === "bash" && verificationState.variant !== "terminal-unverifiable" && actionLimitStop === undefined) {
       try {
         if (vinciCompoundCheckTestSeam.fault === "evaluate") throw new Error("injected compound-check evaluate fault");
         const shape = compoundCheckShape(command);
@@ -1386,25 +1758,31 @@ export default function (pi: ExtensionAPI) {
       // finalization step passes the ceiling too (it does not count as investigation; the turn
       // still ends on the answer). Interactively the refusal stands and is a recorded hard stop.
       if (finalizationExempt) return undefined;
-      if (!finalVerificationUsed && (tool === "rerun_check" || isDirectVerificationCommand(command))) {
+      if (!finalVerificationUsed && (tool === "rerun_check" || (isDirectVerificationCommand(command) && !hasUnsafeDirectShellSyntax(command)))) {
         finalVerificationUsed = true;
         return undefined;
       }
       // One-shot mirror of the verification escape above: a fixation steer prescribed asking a
       // teammate — the ceiling must not block the very tool the steer just prescribed (P2-6).
-      if (fixationAdvisorExemption && (tool === "advisor" || tool === "convene_council")) {
+      // Never honor a pre-cap exemption once a per-turn cap has already stopped the turn.
+      if (!actionLimitStop && fixationAdvisorExemption && (tool === "advisor" || tool === "convene_council")) {
         fixationAdvisorExemption = false;
         return undefined;
       }
-      if (tool === "bash") recordFinalizationRefusal(ctx, "ceiling", command, actionLimitStopReason(ctx));
+      fixationAdvisorExemption = false;
+      const limitReason = actionLimitStopReason(ctx);
+      const upgradingFromNavigationCap = actionLimitStop !== undefined && actionLimitStop.limit === undefined;
       actionLimitStop ??= { continuePattern: CONTINUEISH };
       actionLimitStop.limit ??= TURN_CALL_CEILING;
+      if (!actionLimitReason || upgradingFromNavigationCap) actionLimitReason = limitReason;
+      if (tool === "bash") recordFinalizationRefusal(ctx, "ceiling", command, actionLimitReason);
       const blocked = firmBlock(
         ctx,
         ACTION_LIMIT_NOTE,
         `${STOP_AND_REPORT}\n\n(Action ${actionCalls} this turn — over the limit. Write your answer as plain text now; further non-navigation calls will also be blocked.)`,
-        actionLimitStopReason(ctx),
-        actionLimitStopReason(ctx),
+        actionLimitReason,
+        actionLimitReason,
+        { authoritativeLimitStop: true, upgradeLimitStop: upgradingFromNavigationCap },
       );
       return { ...blocked, vinciActionLimitStop: actionLimitStop };
     }
@@ -1455,8 +1833,15 @@ export default function (pi: ExtensionAPI) {
     // a mutation contradicts the mode and deadlocks against the plan gate (round-2 audit P1-1) — the
     // ownership/runway machinery is implementation pacing, so it is skipped entirely while planning.
     const planningMode = getVinciUiState().mode === "plan";
+    let readOnlyRequest = false;
+    try {
+      readOnlyRequest = typeof ctx.sessionManager?.getBranch === "function" && currentRequestForbidsEdits(ctx);
+    } catch {
+      readOnlyRequest = false;
+    }
+    const implementationPending = !planningMode && !readOnlyRequest;
     if (
-      !planningMode &&
+      implementationPending &&
       !mutationSucceeded &&
       !ownershipSteerSent &&
       calls >= PRE_MUTATION_STEER &&
@@ -1475,9 +1860,9 @@ export default function (pi: ExtensionAPI) {
     // exempt; after two grace calls this gate still bounds bespoke/non-navigation investigation and
     // leaves the action budget for edit, test, diagnosis, correction, and final proof.
     const preMutationVerification = verificationCall;
-    const requiredOwnershipInspection = isPendingVinciSourceOwnershipInspection(tool, event.input);
+    const requiredOwnershipInspection = isPendingVinciSourceOwnershipInspection(tool, event.input, ctx.cwd);
     if (
-      !planningMode &&
+      implementationPending &&
       !mutationSucceeded &&
       ownershipSteerCall > 0 &&
       calls > ownershipSteerCall + PRE_MUTATION_GRACE_CALLS &&
@@ -1496,7 +1881,11 @@ export default function (pi: ExtensionAPI) {
           if (ctx.hasUI) ctx.ui.notify("Vinci has enough evidence — reserving the remaining actions for the fix.", "info");
           sendVinciControl(pi, "vinci-mutation-runway", MUTATION_RUNWAY_STEER);
         }
-        return refuseFinalization(ctx, "reserve", command, "Vinci reserved the remaining actions for implementation or an answer.");
+        const pendingOwnership = pendingVinciSourceOwnershipPaths();
+        const refusal = pendingOwnership.length > 0
+          ? `Vinci reserved the remaining actions for implementation or an answer. Blocker: pending dependency ownership reads (${pendingOwnership.slice(0, 3).join(", ")}). Next: read those owning source files, then make the edit or answer.`
+          : "Vinci reserved the remaining actions for implementation or an answer. Blocker: pre-mutation investigation runway is exhausted before any project change. Next: apply a targeted edit/write at the owning file, run a direct focused check, or answer from what you found.";
+        return refuseFinalization(ctx, "reserve", command, refusal);
       }
     }
 
@@ -1522,7 +1911,12 @@ export default function (pi: ExtensionAPI) {
       postMutationInspections++;
       if (postMutationInspections > POST_MUTATION_INSPECTION_LIMIT) {
         sendVinciControl(pi, "vinci-post-mutation-runway", POST_MUTATION_STEER);
-        return refuseFinalization(ctx, "reserve", command, "Vinci reserved the remaining actions for verification or the final answer.");
+        const pendingCheck = vinciRequiredVerificationCommand(verificationState) || vinciVerificationCommand(verificationState);
+        const postRefusal =
+          verificationState.variant === "normal" && (verificationState.status === "failed" || verificationState.status === "stale")
+            ? `Vinci reserved the remaining actions for verification or the final answer. Blocker: ${verificationState.status === "failed" ? `required check \`${pendingCheck}\` failed` : "the latest change has not been verified yet"}. Next: ${pendingCheck ? `call \`rerun_check\` or run \`${pendingCheck}\` directly` : "run the narrowest focused check directly"}, or give your final answer.`
+            : "Vinci reserved the remaining actions for verification or the final answer. Blocker: post-mutation inspection limit reached. Next: run the narrowest focused check directly or give your final answer.";
+        return refuseFinalization(ctx, "reserve", command, postRefusal);
       }
     }
 
@@ -1547,10 +1941,14 @@ export default function (pi: ExtensionAPI) {
     // forever — 12 identical block/retry rounds observed live. And meta tools must NOT skip this:
     // an identical `todo` update repeated verbatim is a loop too (observed live: three identical
     // todo calls after a length-cut "continue", uncaught while meta tools bypassed everything).
+    if (readOnlyNavigation && readOnlyNavigationCalls >= READ_ONLY_NAVIGATION_CEILING) {
+      readOnlyNavigationCalls += 1;
+      return blockNavigationLimit(ctx);
+    }
     const key = callKey(tool, event.input);
     const n = (seen.get(key) ?? 0) + 1;
     seen.set(key, n);
-    if (readOnlyNavigation && n >= IDENTICAL_LIMIT) {
+    if (readOnlyNavigation && n >= IDENTICAL_LIMIT && !actionLimitStop) {
       sendVinciControl(pi, "vinci-read-recovery", `${READ_RECOVERY_STEER}\n\n(Exact lookup repeat #${n}.)`);
       return {
         block: true,

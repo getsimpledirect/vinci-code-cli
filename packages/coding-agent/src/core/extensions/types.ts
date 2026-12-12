@@ -340,6 +340,8 @@ export interface ExtensionContext {
 	/** Declare an exit code for a successful headless run. Ignored when the host exits for another
 	 * reason. Last writer wins across extensions; the hint resets at each agent_start. */
 	declareHeadlessExitHint?(exitCode: number): void;
+	/** Record that a deferred cap turnstop aborted the active run so print/JSON modes preserve exit hint 3. */
+	declareDeferredCapAbort?(): void;
 	/** Get current context usage for the active model. */
 	getContextUsage(): ContextUsage | undefined;
 	/** Trigger compaction without awaiting completion. */
@@ -724,9 +726,13 @@ export interface AgentStartEvent {
 	type: "agent_start";
 	/** This run is an auto-retry continuing the same request after a retryable provider error. */
 	continuesRetry?: boolean;
+	/** [vinci] This run is an automatic internal continuation (compaction, length-cut, or verifier reprompt). */
+	autoContinuation?: boolean;
 	/** [vinci] Set when the turn was started by sendMessage(..., { triggerTurn: true, newRequest: true }):
 	 *  a separate request, not a continuation of the previous one. Absent otherwise. */
 	newRequest?: boolean;
+	/** [vinci] Set when a queued non-continueish user prompt starts after draining continuations. */
+	freshUserFollowUp?: boolean;
 }
 
 /** Fired when an agent loop ends */
@@ -786,6 +792,8 @@ export interface TurnEndEvent {
 export interface MessageStartEvent {
 	type: "message_start";
 	message: AgentMessage;
+	/** [vinci] Origin when a queued message is delivered from steering/follow-up queues. */
+	inputSource?: InputSource;
 }
 
 /** Fired during assistant message streaming with token-by-token updates */

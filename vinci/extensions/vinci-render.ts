@@ -14,12 +14,19 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
   createBashTool,
+  createBashToolDefinition,
   createEditTool,
+  createEditToolDefinition,
   createFindTool,
+  createFindToolDefinition,
   createGrepTool,
+  createGrepToolDefinition,
   createLsTool,
+  createLsToolDefinition,
   createReadTool,
+  createReadToolDefinition,
   createWriteTool,
+  createWriteToolDefinition,
   vinciMaskEnabled,
   vinciMaskSecrets,
   type Theme,
@@ -377,6 +384,45 @@ export function bashIntent(command: string): string {
   }
 }
 
+const BASH_BLOCK_CATEGORIES: ReadonlyArray<readonly [RegExp, string]> = [
+  [/paused a repeated action|stopped a repeated action|paused this identical lookup/i, "repeat detector"],
+  [/reached the limit of \d+ actions/i, "action limit"],
+  [/reached the limit of \d+ read-only lookups/i, "lookup limit"],
+  [/paused after several failed read-only commands/i, "read-only error limit"],
+  [/paused after several failed actions/i, "error limit"],
+  [/reserved the remaining actions/i, "reserved actions"],
+  [
+    /required check .* failed|has not been rerun|kept the passing focused verification|reserved verification|direct command|unreadable and could not be re-established/i,
+    "verification gate",
+  ],
+  [/\bPlan mode\b/i, "plan mode"],
+  [/stopped autonomous changes|paused further changes/i, "automation paused"],
+  [/\bblocked\b|\brefuses to run\b/i, "safety guard"],
+];
+
+function bashFailureCategory(result: unknown, text: string): string | undefined {
+  const details =
+    result && typeof result === "object" && "details" in result
+      ? (result as { details?: { vinciBlocked?: unknown; sandboxDenied?: unknown } }).details
+      : undefined;
+  if (details?.vinciBlocked === true) {
+    const tagged = /^Vinci paused this action before it ran\. \(([^)]+)\)$/im.exec(text.trim());
+    if (tagged?.[1]) return tagged[1];
+    for (const [pattern, category] of BASH_BLOCK_CATEGORIES) {
+      if (pattern.test(text)) return category;
+    }
+    return "paused by guard";
+  }
+  if (details?.sandboxDenied === true) return "sandbox denied";
+  if (/not a git repository/i.test(text)) return "not a git repository";
+  if (/Operation not permitted|Permission denied|\b(?:EACCES|EPERM)\b/i.test(text)) return "permission denied";
+  if (/command not found|not recognized as an internal or external command/i.test(text)) return "command not found";
+  if (/Command timed out/i.test(text)) return "timed out";
+  if (/Command aborted|Operation aborted/i.test(text)) return "aborted";
+  const exit = /Command exited with code (\d+)/i.exec(text);
+  return exit?.[1] ? `exit code ${exit[1]}` : undefined;
+}
+
 /**
  * Wrap a built-in tool: same execute, friendly CALL header, NATIVE result rendering. `verb` is the
  * emphasized "what it's doing"; `arg` pulls the greyed detail (command / path / pattern) from args;
@@ -389,6 +435,8 @@ function friendly(
   // biome-ignore lint/suspicious/noExplicitAny: the built-in tool factory returns AgentTool<…>;
   // we only touch description/parameters/execute/renderResult, and extensions are type-stripped.
   create: (...args: any[]) => any,
+  // biome-ignore lint/suspicious/noExplicitAny: ToolDefinition holds the native renderResult wrapped out by AgentTool.
+  createDefinition: (...args: any[]) => any,
   cwd: string,
   // A fixed label, or one computed per-call from the args (bash derives it from the command).
   verb: string | ((a: ToolArgs) => string),
@@ -397,16 +445,20 @@ function friendly(
 ) {
   // biome-ignore lint/suspicious/noExplicitAny: see above.
   let original: any;
+  // biome-ignore lint/suspicious/noExplicitAny: see above.
+  let definition: any;
   try {
     original = create(cwd);
+    definition = createDefinition(cwd);
   } catch {
     return; // signature drift on a version bump — skip this one rather than break the extension.
   }
-  // Delegate the result/output renderer to Pi's native one (collapse is already good). Guard in
-  // case a version drops it, so we never blank the output.
-  const nativeResult = typeof original.renderResult === "function"
-    ? (original.renderResult as (...a: unknown[]) => unknown).bind(original)
+  // Delegate the result/output renderer to Pi's native ToolDefinition renderer (create*Tool strips
+  // renderResult via wrapToolDefinition, so read it from create*ToolDefinition).
+  const nativeResult = typeof definition?.renderResult === "function"
+    ? (definition.renderResult as (...a: unknown[]) => unknown).bind(definition)
     : undefined;
+  const expandedComponents = new Map<string, unknown>();
 
   pi.registerTool({
     name,
@@ -470,14 +522,30 @@ function friendly(
       }
       if (options?.expanded) {
         // Expanded output can carry secrets (cat .env, read of a key file, grep for a token) — mask them.
-        return nativeResult ? nativeResult(maskResult(result), options, thm, context) : new Text("", 0, 0);
+        if (!nativeResult) {
+          const text = Array.isArray(result?.content)
+            ? result.content.filter((c: any) => c?.type === "text").map((c: any) => String(c?.text ?? "")).join("\n")
+            : "";
+          return new Text(vinciMaskEnabled() ? vinciMaskSecrets(text) : text, 0, 0);
+        }
+        const callId = typeof context?.toolCallId === "string" ? context.toolCallId : "";
+        if (expandedComponents.size > 5000) expandedComponents.clear();
+        const nativeContext = callId
+          ? { ...context, lastComponent: expandedComponents.get(callId) }
+          : { ...context, lastComponent: undefined };
+        const rendered = nativeResult(maskResult(result), options, thm, nativeContext);
+        if (callId && rendered) expandedComponents.set(callId, rendered);
+        return rendered;
       }
       const parts = Array.isArray(result?.content) ? result.content : [];
       const text = parts.filter((c: any) => c?.type === "text").map((c: any) => String(c?.text ?? "")).join("\n");
       const n = text.trim() ? text.split("\n").filter((l: string) => l.trim()).length : 0;
       // Errors teach the affordance right where it matters; successes get plain words, not "lines".
+      const failureCategory = context.isError && name === "bash" ? bashFailureCategory(result, text) : undefined;
       const summary = context.isError
-        ? "didn't work · ctrl+o to see why"
+        ? failureCategory
+          ? `didn't work (${failureCategory}) · ctrl+o to see why`
+          : "didn't work · ctrl+o to see why"
         : summarize
           ? summarize(n)
           : n
@@ -500,25 +568,25 @@ export default function (pi: ExtensionAPI) {
     const path = str(value);
     return path.split("/").filter(Boolean).pop() || path;
   };
-  friendly(pi, "bash", createBashTool, cwd, (a) => bashIntent(str(a.command)), (a) => beforeHeredoc(labelSafeCommand(str(a.command))),
+  friendly(pi, "bash", createBashTool, createBashToolDefinition, cwd, (a) => bashIntent(str(a.command)), (a) => beforeHeredoc(labelSafeCommand(str(a.command))),
     (n) => (n ? `finished · ${plural(n, "line")} of output` : "finished quietly"));
-  friendly(pi, "read", createReadTool, cwd, (a) => (leaf(a.path) ? `Read ${leaf(a.path)}` : "Read a file"), (a) => str(a.path),
+  friendly(pi, "read", createReadTool, createReadToolDefinition, cwd, (a) => (leaf(a.path) ? `Read ${leaf(a.path)}` : "Read a file"), (a) => str(a.path),
     (n) => (n ? `read ${plural(n, "line")}` : "empty file"));
-  friendly(pi, "grep", createGrepTool, cwd, (a) => {
+  friendly(pi, "grep", createGrepTool, createGrepToolDefinition, cwd, (a) => {
     const query = str(a.pattern) || str(a.query);
     return query ? `Searched for “${query}”` : "Searched the project";
   }, (a) => str(a.pattern) || str(a.query),
     (n) => (n ? `found ${plural(n, "match", "matches")}` : "no matches"));
-  friendly(pi, "find", createFindTool, cwd, (a) => {
+  friendly(pi, "find", createFindTool, createFindToolDefinition, cwd, (a) => {
     const query = str(a.pattern) || str(a.query);
     return query ? `Found files matching “${query}”` : "Looked for files";
   }, (a) => str(a.pattern) || str(a.query) || str(a.path),
     (n) => (n ? `found ${plural(n, "file")}` : "none found"));
-  friendly(pi, "ls", createLsTool, cwd, (a) => (leaf(a.path) ? `Inspected ${leaf(a.path)}` : "Inspected the project"), (a) => str(a.path),
+  friendly(pi, "ls", createLsTool, createLsToolDefinition, cwd, (a) => (leaf(a.path) ? `Inspected ${leaf(a.path)}` : "Inspected the project"), (a) => str(a.path),
     (n) => (n ? plural(n, "item") : "empty folder"));
-  friendly(pi, "edit", createEditTool, cwd, (a) => (leaf(a.path) ? `Update ${leaf(a.path)}` : "Update a file"), (a) => str(a.path),
+  friendly(pi, "edit", createEditTool, createEditToolDefinition, cwd, (a) => (leaf(a.path) ? `Update ${leaf(a.path)}` : "Update a file"), (a) => str(a.path),
     () => "changes applied · ctrl+o to review");
-  friendly(pi, "write", createWriteTool, cwd, (a) => (leaf(a.path) ? `Create ${leaf(a.path)}` : "Create a file"), (a) => str(a.path),
+  friendly(pi, "write", createWriteTool, createWriteToolDefinition, cwd, (a) => (leaf(a.path) ? `Create ${leaf(a.path)}` : "Create a file"), (a) => str(a.path),
     () => "file saved · ctrl+o to review");
 
   // Keep implementation detail collapsed. The Vinci shell owns the single animated working state.

@@ -11,6 +11,29 @@ export interface ToolExecutionOptions {
 	imageWidthCells?: number;
 }
 
+const VINCI_BLOCK_CATEGORY_RULES: ReadonlyArray<readonly [RegExp, string]> = [
+	[/paused a repeated action|stopped a repeated action|paused this identical lookup/i, "repeat detector"],
+	[/reached the limit of \d+ actions/i, "action limit"],
+	[/reached the limit of \d+ read-only lookups/i, "lookup limit"],
+	[/paused after several failed read-only commands/i, "read-only error limit"],
+	[/paused after several failed actions/i, "error limit"],
+	[/reserved the remaining actions/i, "reserved actions"],
+	[
+		/required check .* failed|has not been rerun|kept the passing focused verification|reserved verification|direct command|unreadable and could not be re-established/i,
+		"verification gate",
+	],
+	[/\bPlan mode\b/i, "plan mode"],
+	[/stopped autonomous changes|paused further changes/i, "automation paused"],
+	[/\bblocked\b|\brefuses to run\b/i, "safety guard"],
+];
+
+function vinciBlockedDisplayCategory(text: string): string | undefined {
+	for (const [pattern, category] of VINCI_BLOCK_CATEGORY_RULES) {
+		if (pattern.test(text)) return category;
+	}
+	return undefined;
+}
+
 export class ToolExecutionComponent extends Container {
 	private contentBox: Box;
 	private contentText: Text;
@@ -487,9 +510,23 @@ export class ToolExecutionComponent extends Container {
 			this.result.details !== null &&
 			(this.result.details as { vinciBlocked?: unknown }).vinciBlocked === true
 		) {
+			const rawText = this.result.content
+				.filter(
+					(part): part is { type: "text"; text: string } => part.type === "text" && typeof part.text === "string",
+				)
+				.map((part) => part.text)
+				.join("\n");
+			const category = vinciBlockedDisplayCategory(rawText);
 			return {
 				...this.result,
-				content: [{ type: "text", text: "Vinci paused this action before it ran." }],
+				content: [
+					{
+						type: "text",
+						text: category
+							? `Vinci paused this action before it ran. (${category})`
+							: "Vinci paused this action before it ran.",
+					},
+				],
 			};
 		}
 		return this.result;

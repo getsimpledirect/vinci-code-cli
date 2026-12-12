@@ -335,6 +335,7 @@ export class ExtensionRunner {
 	private staleMessage: string | undefined;
 	private stopEmitOnStale = false;
 	private headlessExitHint: number | undefined;
+	private deferredCapAbort = false;
 
 	constructor(
 		extensions: Extension[],
@@ -375,18 +376,22 @@ export class ExtensionRunner {
 		this.runtime.getThinkingLevel = actions.getThinkingLevel;
 		this.runtime.setThinkingLevel = actions.setThinkingLevel;
 
-		// Context actions (required)
-		this.getModel = contextActions.getModel;
-		this.isIdleFn = contextActions.isIdle;
-		this.isProjectTrustedFn = contextActions.isProjectTrusted;
-		this.getSignalFn = contextActions.getSignal;
-		this.abortFn = contextActions.abort;
-		this.hasPendingMessagesFn = contextActions.hasPendingMessages;
-		this.pendingMessageCountFn = contextActions.pendingMessageCount;
-		this.shutdownHandler = contextActions.shutdown;
-		this.getContextUsageFn = contextActions.getContextUsage;
-		this.compactFn = contextActions.compact;
-		this.getSystemPromptFn = contextActions.getSystemPrompt;
+		// Context actions (required; [vinci] preserve safe defaults when test harnesses pass partial objects)
+		this.getModel = contextActions.getModel ?? (() => undefined);
+		this.isIdleFn = contextActions.isIdle ?? (() => true);
+		this.isProjectTrustedFn = contextActions.isProjectTrusted ?? (() => true);
+		this.getSignalFn = contextActions.getSignal ?? (() => undefined);
+		this.abortFn = contextActions.abort ?? (() => {});
+		this.hasPendingMessagesFn =
+			contextActions.hasPendingMessages ??
+			(typeof contextActions.pendingMessageCount === "function"
+				? () => contextActions.pendingMessageCount() > 0
+				: () => false);
+		this.pendingMessageCountFn = contextActions.pendingMessageCount ?? (() => 0);
+		this.shutdownHandler = contextActions.shutdown ?? (() => {});
+		this.getContextUsageFn = contextActions.getContextUsage ?? (() => undefined);
+		this.compactFn = contextActions.compact ?? (() => {});
+		this.getSystemPromptFn = contextActions.getSystemPrompt ?? (() => "");
 		this.getSystemPromptOptionsFn = contextActions.getSystemPromptOptions ?? (() => ({ cwd: this.cwd }));
 
 		// Flush provider registrations queued during extension loading
@@ -687,6 +692,10 @@ export class ExtensionRunner {
 		return this.headlessExitHint;
 	}
 
+	isDeferredCapAbort(): boolean {
+		return this.deferredCapAbort;
+	}
+
 	/**
 	 * Create an ExtensionContext for use in event handlers and tool execution.
 	 * Context values are resolved at call time, so changes via bindCore/bindUI are reflected.
@@ -757,6 +766,10 @@ export class ExtensionRunner {
 					throw new Error("Headless exit hint must be an integer from 1 to 255");
 				}
 				runner.headlessExitHint = exitCode;
+			},
+			declareDeferredCapAbort: () => {
+				runner.assertActive();
+				runner.deferredCapAbort = true;
 			},
 			getContextUsage: () => {
 				runner.assertActive();
@@ -879,7 +892,10 @@ export class ExtensionRunner {
 	async emit<TEvent extends RunnerEmitEvent>(event: TEvent): Promise<RunnerEmitResult<TEvent>> {
 		let result: SessionBeforeEventResult | undefined;
 		if (this.stopEmitOnStale) return result as RunnerEmitResult<TEvent>;
-		if (event.type === "agent_start") this.headlessExitHint = undefined;
+		if (event.type === "agent_start") {
+			this.headlessExitHint = undefined;
+			this.deferredCapAbort = false;
+		}
 		const ctx = this.createContext();
 
 		for (const ext of this.extensions) {
