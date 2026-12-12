@@ -450,12 +450,12 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 			}
 
 			case "steer": {
-				await session.steer(command.message, command.images, "rpc");
+				await session.steer(command.message, command.images);
 				return success(id, "steer");
 			}
 
 			case "follow_up": {
-				await session.followUp(command.message, command.images, "rpc");
+				await session.followUp(command.message, command.images);
 				return success(id, "follow_up");
 			}
 

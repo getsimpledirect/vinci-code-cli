@@ -11,7 +11,7 @@ import {
 	writeFileSync,
 } from "fs";
 import { tmpdir } from "os";
-import { join } from "path";
+import { delimiter, join } from "path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { executeBashWithOperations } from "../src/core/bash-executor.ts";
 import { type BashOperations, createBashTool, createLocalBashOperations } from "../src/core/tools/bash.ts";
@@ -718,6 +718,43 @@ describe("Coding Agent Tools", () => {
 			const result = await bash.execute("test-call-split-utf8", { command: "split-utf8" });
 
 			expect(getTextOutput(result).trim()).toBe("€");
+		});
+
+		it("should report hasStdout only when stdout carried non-whitespace text", async () => {
+			const bash = createBashTool(testDir);
+			const withText = await bash.execute("test-call-has-stdout-text", { command: "echo hello" });
+			expect(withText.details?.hasStdout).toBe(true);
+			const whitespaceOnly = await bash.execute("test-call-has-stdout-ws", { command: "printf '  \\n\\t\\n'" });
+			expect(whitespaceOnly.details?.hasStdout).toBe(false);
+			const empty = await bash.execute("test-call-has-stdout-empty", { command: "true" });
+			expect(empty.details?.hasStdout).toBe(false);
+			const stderrOnly = await bash.execute("test-call-has-stdout-stderr", { command: "echo oops >&2" });
+			expect(stderrOnly.details?.hasStdout).toBe(false);
+		});
+
+		it("should find bash by scanning PATH when /bin/bash and `which` are unavailable", () => {
+			if (process.platform === "win32") return;
+			const originalPath = process.env.PATH;
+			const binDir = join(testDir, "path-only-bin");
+			const emptyDir = join(testDir, "path-empty");
+			mkdirSync(binDir, { recursive: true });
+			mkdirSync(emptyDir, { recursive: true });
+			const fakeBash = join(binDir, "bash");
+			writeFileSync(fakeBash, "#!/bin/sh\n");
+			chmodSync(fakeBash, 0o755);
+			try {
+				shellModule.setUnixDefaultBashPathForTests(join(testDir, "no-such-bin-bash"));
+				// PATH holds no `which`, so the spawn fails and only the PATH scan can find bash.
+				process.env.PATH = [emptyDir, binDir].join(delimiter);
+				expect(shellModule.getShellConfig()).toEqual({ shell: fakeBash, args: ["-c"] });
+
+				// A non-executable bash on PATH is skipped (positive control for the X_OK check).
+				chmodSync(fakeBash, 0o644);
+				expect(shellModule.getShellConfig()).toEqual({ shell: "sh", args: ["-c"] });
+			} finally {
+				process.env.PATH = originalPath;
+				shellModule.setUnixDefaultBashPathForTests(undefined);
+			}
 		});
 
 		it("should expose local bash operations for extension reuse", async () => {

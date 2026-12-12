@@ -74,6 +74,13 @@ function findBashOnPath(): string | null {
 	return findExecutableOnPath("bash");
 }
 
+let unixDefaultBashPathOverride: string | undefined;
+
+/** Test-only override for the default `/bin/bash` probe path in `getShellConfig()`. */
+export function setUnixDefaultBashPathForTests(path?: string): void {
+	unixDefaultBashPathOverride = path;
+}
+
 /**
  * Resolve shell configuration based on platform and an optional explicit shell path.
  * Resolution order:
@@ -124,8 +131,9 @@ export function getShellConfig(customShellPath?: string): ShellConfig {
 	}
 
 	// Unix: try /bin/bash, then bash on PATH, then fallback to sh
-	if (existsSync("/bin/bash")) {
-		return getBashShellConfig("/bin/bash");
+	const defaultUnixBash = unixDefaultBashPathOverride ?? "/bin/bash";
+	if (existsSync(defaultUnixBash)) {
+		return getBashShellConfig(defaultUnixBash);
 	}
 
 	const bashOnPath = findBashOnPath();

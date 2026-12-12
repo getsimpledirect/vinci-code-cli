@@ -136,14 +136,6 @@ class PendingMessageQueue {
 		return this.messages.length > 0;
 	}
 
-	peekNext(): AgentMessage[] {
-		if (this.mode === "all") {
-			return this.messages.slice();
-		}
-		const first = this.messages[0];
-		return first ? [first] : [];
-	}
-
 	drain(): AgentMessage[] {
 		if (this.mode === "all") {
 			const drained = this.messages.slice();
@@ -203,7 +195,6 @@ export class Agent {
 		context: PrepareNextTurnContext,
 		signal?: AbortSignal,
 	) => Promise<AgentLoopTurnUpdate | undefined> | AgentLoopTurnUpdate | undefined;
-	public shouldDeferFollowUp?: (queued: readonly AgentMessage[]) => boolean;
 	private activeRun?: ActiveRun;
 	/** Session identifier forwarded to providers for cache-aware backends. */
 	public sessionId?: string;
@@ -308,21 +299,6 @@ export class Agent {
 	/** Returns true when either queue still contains pending messages. */
 	hasQueuedMessages(): boolean {
 		return this.steeringQueue.hasItems() || this.followUpQueue.hasItems();
-	}
-
-	/** Returns true when the steering queue contains pending messages (drained before follow-ups). */
-	hasQueuedSteeringMessages(): boolean {
-		return this.steeringQueue.hasItems();
-	}
-
-	/** Returns the next steering message batch that drain() will consume. */
-	peekNextSteeringMessages(): AgentMessage[] {
-		return this.steeringQueue.peekNext();
-	}
-
-	/** Returns the next follow-up message batch that drain() will consume. */
-	peekNextFollowUpMessages(): AgentMessage[] {
-		return this.followUpQueue.peekNext();
 	}
 
 	/** Active abort signal for the current run, if any. */
@@ -486,8 +462,7 @@ export class Agent {
 				}
 				return this.steeringQueue.drain();
 			},
-			getFollowUpMessages: async () =>
-				this.shouldDeferFollowUp?.(this.followUpQueue.peekNext()) ? [] : this.followUpQueue.drain(),
+			getFollowUpMessages: async () => this.followUpQueue.drain(),
 		};
 	}
 
