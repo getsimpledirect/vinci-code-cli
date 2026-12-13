@@ -29,6 +29,7 @@ import {
   requestVinciAutomationStop,
   setVinciPersistVerification,
   vinciAutomaticMessage,
+  setVinciQuestionAnswered,
 } from "./lib/control.ts";
 import {
   getVinciVerificationState,
@@ -77,11 +78,11 @@ import { recordVinciTaskCall } from "./lib/usage-accumulator.ts";
 import {
   CONTINUEISH_PROMPT,
   currentRequestForbidsEdits,
+  currentRequestIsQuestion,
+  currentRequestText,
   NO_EDIT_STEER_LINE,
   RESUME_PROMPT,
-  requestIsQuestionOnly,
 } from "./lib/grader.ts";
-import { isAdvisoryRequest } from "./vinci-scope.ts";
 import { bashLooksMutating } from "./vinci-undo.ts";
 
 // ── Deviation check v2: model-graded completion claims vs. actual diff ──────────────────────────
@@ -980,19 +981,6 @@ function userMessageText(content: string | readonly { type: string; text?: strin
   return typeof content === "string" ? content : textContent(content);
 }
 
-/** CLI-112: the latest user request (a bare "continue" keeps the one before) only asks, with no edit
- *  instruction (grader's requestIsQuestionOnly), or is one vinci-scope keeps read-only (isAdvisoryRequest). */
-function currentRequestIsQuestion(ctx: ExtensionContext): boolean {
-  const branch = ctx.sessionManager?.getBranch?.() ?? [];
-  for (let index = branch.length - 1; index >= 0; index--) {
-    const entry = branch[index];
-    if (entry.type !== "message" || entry.message.role !== "user") continue;
-    const text = userMessageText(entry.message.content);
-    if (CONTINUEISH_PROMPT.test(text)) continue;
-    return requestIsQuestionOnly(text) || isAdvisoryRequest(text);
-  }
-  return false;
-}
 
 function shortCommand(command: string): string {
   // Drop a leading `cd <dir> &&` navigation prefix so the receipt shows the REAL check (e.g. "node
@@ -2319,6 +2307,8 @@ export default function (pi: ExtensionAPI) {
     const before = getVinciVerificationState();
     const exhaustedRecovery = before.variant === "normal" && before.recoveryAttempts >= MAX_RECOVERY_ATTEMPTS;
     const resume = RESUME_PROMPT.test(text);
+    // CLI-113: an answered question stays answered only across a bare continue of that question.
+    if (!CONTINUEISH_PROMPT.test(text)) setVinciQuestionAnswered("");
     if (!resume && !STATUS_QUESTION_INPUT.test(text)) {
       // A new/amended task: held steps from the previous task must not leak into this one's handoff.
       clearVinciConfirmationGate();
@@ -2501,6 +2491,7 @@ export default function (pi: ExtensionAPI) {
     sandboxStartupOutput = "";
     clearVinciConfirmationGate();
     clearVinciFactDisclaimer();
+    setVinciQuestionAnswered("");
     queuedUserInputs.length = 0;
     clearVinciAutomationStop();
     resetVinciMutationDigestObservation();
@@ -3237,7 +3228,8 @@ export default function (pi: ExtensionAPI) {
     if (state.variant === "normal" && state.mutationRevision === 0 && currentRequestIsQuestion(ctx)) {
       continueAfterTurn = false;
       setVinciContinuationPending(false);
-      requestVinciAutomationStop(recoverySummary, "verification");
+      // CLI-113: no automation stop — the task ends as answered (task-outcome), not as Blocked.
+      setVinciQuestionAnswered(currentRequestText(ctx) ?? "");
       const report = questionCheckReport(
         recoveryStatus,
         recoveryCommand || state.behavioralAttemptCommand,

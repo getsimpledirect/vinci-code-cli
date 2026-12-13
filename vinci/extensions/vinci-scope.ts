@@ -31,7 +31,11 @@ import { Type } from "typebox";
 import { canonicalVinciClass } from "./lib/vinci-class.ts";
 import { sanitizePlainInline, sanitizePlainText, vinciPlainPresentation } from "./lib/cli-presentation.ts";
 import { getVinciConfirmationGates, recordVinciDeclinedAction, resetVinciDeclinedActions, vinciDeclinedNotice } from "./lib/control.ts";
-import { RESUME_PROMPT } from "./lib/grader.ts";
+import { isAdvisoryRequest, RESUME_PROMPT, requestIsClearlyQuestionOnly } from "./lib/grader.ts";
+import { VINCI_ADVISORY_REFUSAL } from "./lib/required-operations.ts";
+
+// Moved to lib/grader.ts (CLI-113) so verification, character and scope share one classifier.
+export { isAdvisoryRequest };
 import {
   type AskOption,
   chosenLabels,
@@ -92,18 +96,6 @@ const CONTEXTUAL_FOLLOW_UP =
 // and the fix edit itself then drew a beyond-what-you-asked pause).
 const MID_TASK_AMENDMENT =
   /^\s*(?:actually|also|and\b|btw|by the way|oh\b|wait|one more|plus\b|while you(?:'|’)re|before you|after (?:that|you)|don(?:'|’)t forget|make sure|remember to|when you(?:'|’)re done)/i;
-const ACTION_REQUEST =
-  /^\s*(?:please\s+)?(?:add|build|change|create|fix|implement|integrate|remove|rewrite|set\s*up|update|wire)\b|^\s*(?:can|could|would)\s+you\s+(?:please\s+)?(?:add|build|change|create|fix|implement|integrate|remove|rewrite|set\s*up|update|wire)\b|\b(?:go ahead|proceed|start)\b[^.!?\n]*\b(?:building|changing|creating|fixing|implementing|integrating|rewriting|updating)\b|\blet(?:['’]s| us)\s+(?:add|build|change|create|fix|implement|integrate|remove|rewrite|set\s*up|update|wire)\b|\b(?:implement|execute)\s+(?:it|this|the plan)\b|\bi want you to\s+(?:add|build|change|create|fix|implement|integrate|remove|rewrite|set\s*up|update|wire)\b|\b(?:and|then)\s+(?:fix|repair|implement|apply|correct|patch)\s+(?:it|them|the|any|every|each|what(?:ever)?)\b/i;
-const ADVISORY_REQUEST =
-  /\b(?:how (?:can|could|do|should|would) (?:i|we)|what if (?:i|we) (?:want|wanted) to|what would it take|give me (?:some )?(?:ideas|a plan|recommendations)|walk me through|explain how|tell me how|how would you|audit (?:this|the)|review (?:this|the)|look into (?:this|the))\b/i;
-// Non-programmers ask for a deliverable by naming it ("I want a website", "build me an app",
-// "I need a landing page"), not with an imperative verb. That is an action, not advice — and a
-// secondary "tell me how to see it" must not flip the whole build to read-only (found live
-// 2026-07-15: a "build me a website … tell me how to see it" request had every file write blocked
-// as advisory, so Vinci told the non-coder to copy-paste HTML into TextEdit). A genuine advisory
-// like "how do I build a website" is NOT matched — it has no "I want/need/build me …" opener.
-const BUILD_REQUEST =
-  /\b(?:i (?:want|need)|i'?d like|i'?ll need|build me|make me|create me|set me up with|can you (?:build|make|create|set up))\b[^.!?\n]{0,60}\b(?:web ?site|web ?app|web ?page|webpage|app|application|site|landing page|home ?page|page|form|tool|script|dashboard|spreadsheet|game|bot|cli|command[- ]line|extension|plugin|add-?on|api|program|prototype|mock-?up|demo|store|shop|blog|portfolio|newsletter|calculator|tracker|timer|widget)\b/i;
 const EXPLICIT_REWRITE = /\b(?:overwrite|recreate|replace|rewrite)\b/i;
 const REWRITE_NEGATION = /\b(?:do not|don't|never|without)\s+(?:fully\s+|completely\s+|whole-file\s+)?(?:overwrite|recreate|replace|rewrite)\b/i;
 const INSTALLED_DEPENDENCY = /(?:^|[\/\\\s"'=:(])(?:\.\/)?node_modules[\/\\]/i;
@@ -116,10 +108,6 @@ const DEPENDENCY_REFERENCE_EXCLUDES = [
   ":(exclude)pnpm-lock.yaml",
   ":(exclude)yarn.lock",
 ];
-
-export function isAdvisoryRequest(text: string): boolean {
-  return ADVISORY_REQUEST.test(text) && !ACTION_REQUEST.test(text) && !BUILD_REQUEST.test(text);
-}
 
 function explicitlyAllowsRewrite(text: string): boolean {
   return EXPLICIT_REWRITE.test(text) && !REWRITE_NEGATION.test(text);
@@ -631,7 +619,9 @@ export default function (pi: ExtensionAPI) {
       }
       const selection = resolveNumberedSelection(event.text, latestAssistantText(ctx));
       task = selection?.task ?? event.text;
-      taskIsAdvisory = selection ? false : isAdvisoryRequest(event.text);
+      // CLI-113: a message that is clearly only a question is read-only too (the strict test: refusing an
+      // edit the user asked for is worse than an answer that offers the edit).
+      taskIsAdvisory = selection ? false : isAdvisoryRequest(event.text) || requestIsClearlyQuestionOnly(event.text);
       approved.clear();
       // CLI-111: declines follow this task boundary; a follow-up or amendment (above) keeps them, as does a bare continue.
       if (!RESUME_PROMPT.test(event.text)) resetVinciDeclinedActions();
@@ -665,8 +655,7 @@ export default function (pi: ExtensionAPI) {
     if ((event.toolName === "write" || event.toolName === "edit") && taskIsAdvisory) {
       return {
         block: true,
-        reason:
-          "The user asked for an explanation, audit, plan, or recommendation—not an implementation. Keep this turn read-only and answer their question. Wait for an explicit action request such as 'implement it' before changing files.",
+        reason: VINCI_ADVISORY_REFUSAL,
       };
     }
 

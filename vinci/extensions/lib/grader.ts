@@ -193,6 +193,16 @@ const POLITE_EDIT = new RegExp(
 );
 const JOINED_EDIT = new RegExp(`(?:\\band|\\bthen|,)\\s+(?:please\\s+)?${EDIT_VERB}`, "i");
 const AND_CAN_YOU_EDIT = new RegExp(`\\band\\s+(?:can|could|would|will)\\s+you\\s+(?:please\\s+)?${EDIT_VERB}`, "i");
+// CLI-113: an imperative edit verb opening a clause is an instruction even with a "?" ("Fix the test?",
+// "But first delete the temp files?"), and so is "can't/won't you (just) <edit verb>".
+const IMPERATIVE_EDIT = new RegExp(`^\\W*(?:(?:but|and|so|then|now|just|first|ok(?:ay)?)[\\s,]+)*${EDIT_VERB}`, "i");
+const NEGATED_ASK_EDIT = new RegExp(
+	`\\b(?:can['’]?t|cannot|won['’]?t|wouldn['’]?t|couldn['’]?t)\\s+you\\s+(?:(?:just|please)\\s+)*${EDIT_VERB}`,
+	"i",
+);
+// Strict (scope) only: a clause is clearly a question when it OPENS with a question word or auxiliary.
+const QUESTION_OPENER =
+	/^\W*(?:why|what(?:['’]s)?|how|which|where|when|who|whose|is|are|was|were|does|do|did|has|have|had|should|would|could|can|may|might|will|isn['’]t|aren['’]t|doesn['’]t|don['’]t|didn['’]t|tell me|explain|describe|show me|suggest)\b/i;
 
 /** True when the user's message only asks (has a question, no edit instruction). */
 export function requestIsQuestionOnly(text: string): boolean {
@@ -206,9 +216,71 @@ export function requestIsQuestionOnly(text: string): boolean {
 		(clause) =>
 			!POLITE_EDIT.test(clause) &&
 			!AND_CAN_YOU_EDIT.test(clause) &&
+			!IMPERATIVE_EDIT.test(clause) &&
+			!NEGATED_ASK_EDIT.test(clause) &&
 			!((politeMessage || POLITE_OPENER.test(clause)) && JOINED_EDIT.test(clause)) &&
 			(QUESTION_CLAUSE.test(clause.trim()) || !POSITIVE_EDIT.test(clause)),
 	);
+}
+
+/** CLI-113: the strict variant vinci-scope refuses edits on — every clause OPENS with a question word or
+ *  auxiliary (a trailing "?" alone is not enough), and no clause that opens politely ("can you…") goes on
+ *  with "and"/"then" (an unclear request is left editable). */
+export function requestIsClearlyQuestionOnly(text: string): boolean {
+	if (!requestIsQuestionOnly(text)) return false;
+	const clauses = text
+		.replace(/```[\s\S]*?(?:```|$)|`[^`\n]*(?:`|$)/g, " ")
+		.split(/(?<=[.;:!?\n])/)
+		.filter((clause) => clause.trim());
+	const politeMessage = POLITE_OPENER.test(clauses[0] ?? "");
+	return clauses.every(
+		(clause) =>
+			QUESTION_OPENER.test(clause.trim()) &&
+			!((politeMessage || POLITE_OPENER.test(clause)) && /\b(?:and|then)\b/i.test(clause)),
+	);
+}
+
+// vinci-scope's advisory classifier (moved here in CLI-113; vinci-scope re-exports it).
+const ACTION_REQUEST =
+	/^\s*(?:please\s+)?(?:add|build|change|create|fix|implement|integrate|remove|rewrite|set\s*up|update|wire)\b|^\s*(?:can|could|would)\s+you\s+(?:please\s+)?(?:add|build|change|create|fix|implement|integrate|remove|rewrite|set\s*up|update|wire)\b|\b(?:go ahead|proceed|start)\b[^.!?\n]*\b(?:building|changing|creating|fixing|implementing|integrating|rewriting|updating)\b|\blet(?:['’]s| us)\s+(?:add|build|change|create|fix|implement|integrate|remove|rewrite|set\s*up|update|wire)\b|\b(?:implement|execute)\s+(?:it|this|the plan)\b|\bi want you to\s+(?:add|build|change|create|fix|implement|integrate|remove|rewrite|set\s*up|update|wire)\b|\b(?:and|then)\s+(?:fix|repair|implement|apply|correct|patch)\s+(?:it|them|the|any|every|each|what(?:ever)?)\b/i;
+const ADVISORY_REQUEST =
+	/\b(?:how (?:can|could|do|should|would) (?:i|we)|what if (?:i|we) (?:want|wanted) to|what would it take|give me (?:some )?(?:ideas|a plan|recommendations)|walk me through|explain how|tell me how|how would you|audit (?:this|the)|review (?:this|the)|look into (?:this|the))\b/i;
+// Non-programmers ask for a deliverable by naming it ("I want a website", "build me an app",
+// "I need a landing page"), not with an imperative verb. That is an action, not advice — and a
+// secondary "tell me how to see it" must not flip the whole build to read-only (found live
+// 2026-07-15: a "build me a website … tell me how to see it" request had every file write blocked
+// as advisory, so Vinci told the non-coder to copy-paste HTML into TextEdit). A genuine advisory
+// like "how do I build a website" is NOT matched — it has no "I want/need/build me …" opener.
+const BUILD_REQUEST =
+	/\b(?:i (?:want|need)|i'?d like|i'?ll need|build me|make me|create me|set me up with|can you (?:build|make|create|set up))\b[^.!?\n]{0,60}\b(?:web ?site|web ?app|web ?page|webpage|app|application|site|landing page|home ?page|page|form|tool|script|dashboard|spreadsheet|game|bot|cli|command[- ]line|extension|plugin|add-?on|api|program|prototype|mock-?up|demo|store|shop|blog|portfolio|newsletter|calculator|tracker|timer|widget)\b/i;
+
+export function isAdvisoryRequest(text: string): boolean {
+	return ADVISORY_REQUEST.test(text) && !ACTION_REQUEST.test(text) && !BUILD_REQUEST.test(text);
+}
+
+/** A question task for verification and character: question-only (lenient) or advisory. */
+export function requestTextIsQuestion(text: string): boolean {
+	return requestIsQuestionOnly(text) || isAdvisoryRequest(text);
+}
+
+/** The latest user request (a bare "continue" keeps the one before), when it is a question task. */
+export function currentRequestIsQuestion(ctx: ExtensionContext): boolean {
+	const request = currentRequestText(ctx);
+	return request !== undefined && requestTextIsQuestion(request);
+}
+
+/** The latest user request's text, skipping bare continue-style prompts. */
+export function currentRequestText(ctx: ExtensionContext): string | undefined {
+	const branch = ctx.sessionManager?.getBranch?.() ?? [];
+	for (let index = branch.length - 1; index >= 0; index--) {
+		const entry = branch[index];
+		if (entry.type !== "message" || entry.message.role !== "user") continue;
+		const content = entry.message.content;
+		const text = typeof content === "string" ? content : content.filter((part) => part.type === "text").map((part) => part.text).join("\n");
+		if (CONTINUEISH_PROMPT.test(text)) continue;
+		return text;
+	}
+	return undefined;
 }
 
 /** One-call grade for the auto-run path: gather the real state, grade it, return text + verdict. */

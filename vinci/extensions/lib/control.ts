@@ -62,6 +62,25 @@ const gateStore = gateGlobal[GATE_STORE_KEY] ?? { actions: [] };
 if (!Array.isArray(gateStore.actions)) gateStore.actions = [];
 gateGlobal[GATE_STORE_KEY] = gateStore;
 
+// CLI-113 (#361): verification reported a failing/unconfirmed check under the answer to a question and
+// changed nothing. Holds the text of the request it answered ("" = none): task-outcome only trusts it
+// while that is still the task's live request. Cleared on any new user input but a bare continue.
+const QUESTION_KEY = Symbol.for("vinci.control.questionAnswered");
+
+function questionStore(): { request: string } {
+  const holder = globalThis as { [QUESTION_KEY]?: { request: string } };
+  holder[QUESTION_KEY] ??= { request: "" };
+  return holder[QUESTION_KEY];
+}
+
+export function setVinciQuestionAnswered(request: string): void {
+  questionStore().request = request.trim();
+}
+
+export function getVinciQuestionAnswered(): string {
+  return questionStore().request;
+}
+
 export function recordVinciConfirmationGate(action: string): void {
   const clean = action.replace(/[\r\n\t]+/g, " ").replace(/\s+/g, " ").trim();
   if (clean && !gateStore.actions.includes(clean)) gateStore.actions.push(clean);
