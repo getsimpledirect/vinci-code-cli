@@ -407,7 +407,15 @@ describe("Issue #342 B2: pacing refusals explain themselves", () => {
 	it("(2p-b) an affirmed continue or 'finish it' after a read-only request is a new request and gets pacing", async () => {
 		vi.stubEnv("VINCI_CODE", "1");
 		const repo = createRepo();
-		for (const reply of ["sure, continue", "ok, finish it", "finish", "yes continue", "yes, go on"]) {
+		for (const reply of [
+			"sure, continue",
+			"ok, finish it",
+			"finish",
+			"yes continue",
+			"yes, go on",
+			"proceed",
+			"Proceed!",
+		]) {
 			const f = createLoopbreakFixture(repo);
 			await f.start(readOnlyPrompt);
 			await f.start(reply);
@@ -419,7 +427,7 @@ describe("Issue #342 B2: pacing refusals explain themselves", () => {
 			);
 		}
 		// Bare forms still resume the read-only request.
-		for (const reply of ["keep going.", "Proceed!", " resume "]) {
+		for (const reply of ["keep going.", "Go on!", " resume "]) {
 			const f = createLoopbreakFixture(repo);
 			await f.start(readOnlyPrompt);
 			await f.start(reply);

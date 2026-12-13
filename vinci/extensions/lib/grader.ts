@@ -109,7 +109,7 @@ export function gatherTask(ctx: ExtensionContext): string {
 
 // Only a BARE continue-style prompt resumes the earlier request and keeps its constraint. An affirmation
 // ("sure, continue") or "finish it" may be accepting an offered fix, so it is a new request.
-const CONTINUEISH_PROMPT = /^\s*(?:continue|keep going|go on|resume|proceed)[\s.!…]*$/i;
+const CONTINUEISH_PROMPT = /^\s*(?:continue|keep going|go on|resume)[\s.!…]*$/i;
 
 /** Explicit current-user constraint only; a plan, reviewer, quote or earlier request cannot set it. */
 export function currentRequestForbidsEdits(ctx: ExtensionContext): boolean {
