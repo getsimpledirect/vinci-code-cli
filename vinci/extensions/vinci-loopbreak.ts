@@ -439,13 +439,18 @@ const ESCALATE_TIMEOUT_MS = 9000; // never let a stronger-model hand-off hang th
 const TIER_ORDER = ["forte"];
 const SAME_CLASS_ATTEMPTS = 2;
 
-const TRY_DIFFERENT =
-  "You've already run this exact step " +
-  IDENTICAL_LIMIT +
-  " times and gotten the same result each time — running it again will not change anything, so stop " +
-  "repeating it. Instead do ONE of: (a) try a genuinely different approach; (b) if you're unsure how, " +
-  "ask a teammate with the `advisor` or `convene_council` tool; or (c) if this one piece is truly out " +
-  "of reach right now, leave it and finish everything else. Do NOT run this same step again.";
+function tryDifferentMessage(attempt: number): string {
+  const priorRuns = Math.max(1, attempt - 1);
+  const intro =
+    priorRuns === 1
+      ? "You've already run this exact step and gotten that result — running it again unchanged will not change anything, so stop repeating it."
+      : `You've already run this exact step ${priorRuns} times and gotten the same result each time — running it again will not change anything, so stop repeating it.`;
+  return (
+    `${intro} Instead do ONE of: (a) try a genuinely different approach; (b) if you're unsure how, ` +
+    "ask a teammate with the `advisor` or `convene_council` tool; or (c) if this one piece is truly out " +
+    "of reach right now, leave it and finish everything else. Do NOT run this same step again."
+  );
+}
 
 const STOP_AND_REPORT =
   "You're going in circles on the same step. Stop now — it is better to stop with an honest, useful " +
@@ -1311,7 +1316,7 @@ export default function (pi: ExtensionAPI) {
       fixationAdvisorExemption = true;
       if (interventions === 1) {
         if (ctx.hasUI) ctx.ui.notify("Vinci was repeating itself — nudging it to try another way.", "info");
-        sendVinciControl(pi, "vinci-loop-reframe", TRY_DIFFERENT);
+        sendVinciControl(pi, "vinci-loop-reframe", tryDifferentMessage(n));
         return { block: true as const, reason: "Vinci paused a repeated action to try another approach." };
       }
       if (interventions === 2) {

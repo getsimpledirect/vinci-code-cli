@@ -1816,14 +1816,15 @@ function blockedMessage(
   commandCwd: string | undefined,
   sessionCwd: string,
   madeChanges: boolean,
+  includeRemedy = true,
 ): string {
   const evidence = summary ? ` What the check last reported: ${redactSecrets(summary)}` : "";
   const directory = commandDirectorySuffix(commandCwd, sessionCwd);
   if (status === "failed" && !command) {
+    const remedy = includeRemedy ? " To move forward, tell me more about what you want, or say “try again”." : "";
     return (
       "Blocked: I have to stop here — my last change didn’t go in cleanly, and my retries didn’t fix that. " +
-      "Your project is otherwise as it was. Nothing is lost — /undo puts everything back. " +
-      `To move forward, tell me more about what you want, or say “try again”.${evidence}`
+      `Your project is otherwise as it was. Nothing is lost — /undo puts everything back.${remedy}${evidence}`
     );
   }
   // A run that latched a failing check WITHOUT mutating anything (told not to fix, or stopped
@@ -1831,20 +1832,21 @@ function blockedMessage(
   // nothing to undo, and the failure is the project's, not the turn's (#159). The failed-edit
   // branch above stays first: there the honest story is "my edit didn't go in", not "pre-existing".
   if (!madeChanges) {
+    const remedy = includeRemedy ? " To move forward, tell me more about what you expected, or say “try again”." : "";
     return (
       "Blocked: I have to stop here — I couldn’t confirm this works. I haven’t changed any of your " +
       `files. The project’s check${command ? ` (${shortCommand(command)})${directory}` : ""} doesn’t ` +
-      "pass as things stand — this looks like a pre-existing failure rather than something I did. " +
-      `To move forward, tell me more about what you expected, or say “try again”.${evidence}`
+      `pass as things stand — this looks like a pre-existing failure rather than something I did.${remedy}${evidence}`
     );
   }
   const stateLine =
     status === "stale"
       ? `My changes are in your files, but I couldn’t run the project’s check${command ? ` (${shortCommand(command)})${directory}` : ""} to prove they work — don’t treat this as done.`
       : `My changes are in your files, but the project’s check${command ? ` (${shortCommand(command)})${directory}` : ""} still doesn’t pass, and my attempts to fix that didn’t get it there.`;
+  const remedy = includeRemedy ? " To move forward, tell me more about what you expected, or say “try again”." : "";
   return (
     `Blocked: I have to stop here — I couldn’t confirm this works. ${stateLine} ` +
-    `Nothing is lost — /undo puts everything back the way it was. To move forward, tell me more about what you expected, or say “try again”.${evidence}`
+    `Nothing is lost — /undo puts everything back the way it was.${remedy}${evidence}`
   );
 }
 
@@ -3190,8 +3192,9 @@ export default function (pi: ExtensionAPI) {
       // verification summary there tells the user nothing about why Vinci actually stopped (sweep
       // P2-5). Quote the stop's own reason instead; verification-owned stops keep the check evidence.
       const foreign = stop.source === "other" && stop.reason;
+      const foreignHasRemedy = Boolean(foreign && /\bType continue\b/i.test(stop.reason));
       const closure = foreign
-        ? `${blockedMessage(recoveryStatus, recoveryCommand, "", state.commandCwd, ctx.cwd, state.mutationRevision > 0)}\n\nWhy I stopped: ${stop.reason}`
+        ? `${blockedMessage(recoveryStatus, recoveryCommand, "", state.commandCwd, ctx.cwd, state.mutationRevision > 0, !foreignHasRemedy)}\n\nWhy I stopped: ${stop.reason}`
         : blockedMessage(recoveryStatus, recoveryCommand, recoverySummary, state.commandCwd, ctx.cwd, state.mutationRevision > 0);
       const blocked = replaceAssistantText(event.message, withAnswer(closure));
       const annotated = await maybeAnnotateDeviation(
