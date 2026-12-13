@@ -15,6 +15,7 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { getVinciAutomationStop } from "./lib/control.ts";
+import { currentRequestForbidsEdits, NO_EDIT_STEER_LINE } from "./lib/grader.ts";
 import { getVinciUiState, setVinciContinuationPending } from "./lib/ui-state.ts";
 
 const PASSIVE_PERMISSION_QUESTION =
@@ -341,7 +342,7 @@ export default function (pi: ExtensionAPI) {
   // Small models still fall back to permission-seeking after useful findings. Replace only a narrow
   // set of passive trailing questions; real decision questions remain untouched. A private follow-up
   // then keeps the same turn moving toward the user's goal.
-  pi.on("message_end", (event) => {
+  pi.on("message_end", (event, ctx) => {
     if (process.env.VINCI_NO_AUTOCONTINUE === "1" || event.message.role !== "assistant") return undefined;
     if (getVinciAutomationStop().stopped) {
       continueAfterTurn = false;
@@ -361,14 +362,21 @@ export default function (pi: ExtensionAPI) {
     }
     if (goalContinues >= MAX_GOAL_CONTINUES) return undefined;
 
-    const textIndex = event.message.content.findLastIndex(
-      (part: AssistantMessage["content"][number]) => part.type === "text",
-    );
+    // A loop, not findLastIndex: the root tsconfig's lib predates es2023 and the 355 test pulls this file in.
+    let textIndex = -1;
+    for (let index = event.message.content.length - 1; index >= 0; index--) {
+      if (event.message.content[index].type === "text") {
+        textIndex = index;
+        break;
+      }
+    }
     const part = event.message.content[textIndex];
     if (!part || part.type !== "text") return undefined;
     const match = part.text.match(PASSIVE_PERMISSION_QUESTION);
     const unfinishedProgress = looksLikeUnfinishedProgress(part.text);
     if (!match && !unfinishedProgress) return undefined;
+    // CLI-110: under a no-edit request an offer to change something stays the user's question.
+    if (match && forbidsEdits(ctx)) return undefined;
 
     goalContinues++;
     const state = getVinciUiState();
@@ -391,9 +399,19 @@ export default function (pi: ExtensionAPI) {
         customType: "vinci-goal-continue",
         display: false,
         content:
-          "You ended after describing the next action without doing it. Execute that action now; call the next tool if one is needed, then keep working toward a concrete result. Do not send another progress-only turn or wait for the user to say continue.",
+          "You ended after describing the next action without doing it. Execute that action now; call the next tool if one is needed, then keep working toward a concrete result. Do not send another progress-only turn or wait for the user to say continue." +
+          (forbidsEdits(ctx) ? ` ${NO_EDIT_STEER_LINE}` : ""),
       },
       { deliverAs: "followUp" },
     );
   });
+}
+
+// Handlers in tests may pass a partial context; a missing branch reads as no constraint.
+function forbidsEdits(ctx: Parameters<typeof currentRequestForbidsEdits>[0] | undefined): boolean {
+  try {
+    return typeof ctx?.sessionManager?.getBranch === "function" && currentRequestForbidsEdits(ctx);
+  } catch {
+    return false;
+  }
 }

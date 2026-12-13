@@ -73,7 +73,7 @@ import {
 export { vinciVerificationDisabled };
 import { redactSecrets } from "./lib/secrets.ts";
 import { recordVinciTaskCall } from "./lib/usage-accumulator.ts";
-import { currentRequestForbidsEdits, RESUME_PROMPT } from "./lib/grader.ts";
+import { currentRequestForbidsEdits, NO_EDIT_STEER_LINE, RESUME_PROMPT } from "./lib/grader.ts";
 import { bashLooksMutating } from "./vinci-undo.ts";
 
 // ── Deviation check v2: model-graded completion claims vs. actual diff ──────────────────────────
@@ -1785,7 +1785,7 @@ function blockedMessage(
   sessionCwd: string,
   madeChanges: boolean,
 ): string {
-  const evidence = summary ? ` What the check last reported: ${summary}` : "";
+  const evidence = summary ? ` What the check last reported: ${redactSecrets(summary)}` : "";
   const directory = commandDirectorySuffix(commandCwd, sessionCwd);
   if (status === "failed" && !command) {
     return (
@@ -1814,6 +1814,22 @@ function blockedMessage(
     `Blocked: I have to stop here — I couldn’t confirm this works. ${stateLine} ` +
     `Nothing is lost — /undo puts everything back the way it was. To move forward, tell me more about what you expected, or say “try again”.${evidence}`
   );
+}
+
+// The current request forbids edits (CLI-110): report the failing check, never promise a repair.
+function noEditBlockedMessage(
+  command: string,
+  summary: string,
+  commandCwd: string | undefined,
+  sessionCwd: string,
+  madeChanges: boolean,
+): string {
+  const evidence = summary ? ` What the check last reported: ${redactSecrets(summary)}` : "";
+  const check = command ? `The project’s check (${shortCommand(command)})${commandDirectorySuffix(commandCwd, sessionCwd)}` : "The project’s check";
+  const files = madeChanges
+    ? "files were changed in this task anyway — /undo puts them back"
+    : "I haven’t edited any files to repair it";
+  return `Blocked: ${check} is not passing. You asked for no changes in this task, so ${files}. If you want it fixed, say so.${evidence}`;
 }
 
 /** For a static/no-tooling project there is no automated check; append an honest "unverified — check
@@ -2998,9 +3014,14 @@ export default function (pi: ExtensionAPI) {
       continueAfterTurn = false;
       setVinciContinuationPending(false);
       requestVinciAutomationStop(recoverySummary, "verification");
-      const closure = blockedMessage("failed", recoveryCommand, recoverySummary, state.commandCwd, ctx.cwd, state.mutationRevision > 0);
+      const closure = noEditBlockedMessage(recoveryCommand, recoverySummary, state.commandCwd, ctx.cwd, state.mutationRevision > 0);
       const text = textContent(event.message.content);
-      const report = hasVerificationSuccessClaim(text) ? closure : `${text.trim()}\n\n${closure}`;
+      // The user asked for an explanation: keep it. Only lines that claim the check passed are dropped
+      // (CLI-110 r4: a whole how-to-fix answer was replaced by the report line).
+      const explanation = hasVerificationSuccessClaim(text)
+        ? text.split("\n").filter((line) => !hasVerificationSuccessClaim(line)).join("\n").trim()
+        : text.trim();
+      const report = explanation ? `${explanation}\n\n${closure}` : closure;
       return { message: replaceAssistantText(event.message, report) };
     }
     // Consequential steps were gated for the user's confirmation with no UI to ask (e.g. `prisma migrate
@@ -3133,6 +3154,12 @@ export default function (pi: ExtensionAPI) {
     const command = vinciRequiredVerificationCommand(state) || vinciVerificationCommand(state);
     const status: "stale" | "failed" =
       state.status === "failed" ? "failed" : "stale";
+    let noEdit = false;
+    try {
+      noEdit = currentRequestForbidsEdits(ctx);
+    } catch {
+      noEdit = false;
+    }
     setVinciContinuationPending(true);
     showVerificationWorking(ctx);
     try {
@@ -3140,7 +3167,10 @@ export default function (pi: ExtensionAPI) {
         {
           customType: "vinci-verification-recovery",
           display: false,
-          content: state.variant === "normal" && evidenceGaps.length > 0
+          // No-edit (CLI-110): only rerun or report the check; no test to add, no repair to make.
+          content: noEdit
+            ? `${command && status === "stale" ? "Call rerun_check to replay the recorded check and report its result." : `Report that the project’s check${command ? ` (${shortCommand(command)})` : ""} has not passed, with the evidence you have.`} ${NO_EDIT_STEER_LINE}`
+            : state.variant === "normal" && evidenceGaps.length > 0
             ? `The change affects high-risk behavior (${state.behavioralEvidenceReason}). Before claiming completion, inspect the actual current git diff after the latest mutation and run a focused behavioral test that exercises the changed ${vinciBehavioralEvidenceScope()} decision matrix. Compare every material completion or PR claim against the diff: trace claims such as “every path,” “optional,” “unchanged,” and “falls back” through each relevant code/config branch. Build, typecheck, lint, diff summaries, and live-only spot checks do not satisfy this gate. Missing evidence: ${evidenceGaps.join("; ")}. Add or update a repository test when no focused test exists.`
             : command
               ? recoveryInstruction(status, command, state.summary, state.commandCwd, ctx.cwd)

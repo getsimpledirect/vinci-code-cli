@@ -126,16 +126,57 @@ export function currentRequestForbidsEdits(ctx: ExtensionContext): boolean {
 		if (entry.type !== "message" || entry.message.role !== "user") continue;
 		const content = entry.message.content;
 		const text = typeof content === "string" ? content : content.filter((part) => part.type === "text").map((part) => part.text).join("\n");
-		const prose = text
-			.replace(/```[\s\S]*?(?:```|$)|~~~[\s\S]*?(?:~~~|$)/g, " ")
-			.replace(/^\s*>.*$/gm, " ")
-			.replace(/`[^`\n]*(?:`|$)|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|“[^”]*”|‘[^’]*’/g, " ");
 		if (CONTINUEISH_PROMPT.test(text)) continue;
-		// These explicit declarations are supported, not a general natural-language intent classifier.
-		return /(?:^|[.!?;]\s+)This is a read-only (?:verification|review|assessment) request\s*[:,.]/i.test(prose) &&
-			/\b(?:do|must) not edit(?:, write, stage, commit, restore, or remove)? any project files?\b/i.test(prose);
+		return requestTextForbidsEdits(text);
 	}
 	return false;
+}
+
+/** The same test for one user message's text (e.g. before_agent_start, before it is on the branch). */
+export function requestTextForbidsEdits(text: string): boolean {
+	const prose = text
+		.replace(/```[\s\S]*?(?:```|$)|~~~[\s\S]*?(?:~~~|$)/g, " ")
+		.replace(/^\s*>.*$/gm, " ")
+		.replace(/`[^`\n]*(?:`|$)|"(?:\\.|[^"\\])*"|(?<!\w)'(?:\\.|[^'\\])*'(?!\w)|“[^”]*”|‘[^’]*’/g, " ");
+	// These explicit declarations are supported, not a general natural-language intent classifier.
+	const declared =
+		/(?:^|[.!?;]\s+)This is a read-only (?:verification|review|assessment) request\s*[:,.]/i.test(prose) &&
+		/\b(?:do|must) not edit(?:, write, stage, commit, restore, or remove)? any project files?\b/i.test(prose);
+	return declared || plainNoEditRequest(prose);
+}
+
+/** Line every automatic message adds while the current request forbids edits (CLI-110). */
+export const NO_EDIT_STEER_LINE = "The user asked for no changes in this task; do not edit files.";
+
+// A short list of plain no-edit wordings. A limit scoped to one thing ("do not change the API",
+// "no changes to the README") does not match: the object must be files/anything/the project as a
+// whole, and a following "else/to/in/outside/except …" scope or "any other …" cancels it.
+const PLAIN_NO_EDIT = [
+	/\b(?:do not|don['’]?t|never)\s+(?:change|edit|modify|touch)\s+(?!any\s+other\b)(?:anything|any(?: of)?(?: the| my| your)?(?: other| project)? files?|(?:the|my|project) files|files|the project|the repo(?:sitory)?)\b(?!['’]s\b|\s+(?:else|in|under|outside|except|other than|besides|apart from)\b)/i,
+	/\b(?:do not|don['’]?t|never)\s+make\s+(?:any\s+)?(?:changes|edits)\b(?!\s+(?:to|in|under|outside|except|other than|besides|apart from)\b)/i,
+	/(?:^\s*|[.!?;:]\s+)no (?:changes|edits)(?: please)?\s*(?:[.!;,]|$)/i,
+	/\b(?:this is a|keep (?:it|this)|stay|be)\s+read-only\b|\bread-only (?:request|task|question|review|look)\b/i,
+	/\bjust (?:look|looking|take a look)\b/i,
+	/\b(?:only (?:explain|an explanation)|(?:I|we) only want an? (?:explanation|answer|review))\b/i,
+];
+// An explicit no-edit sentence holds unless the same message also gives a clear instruction to edit
+// (PL msg_b697d079): an edit verb at a clause start or right after just/but/then/please/now, or
+// directly after "and" ("just fix the test", "look at it and fix it"). Questions and how-to clauses never cancel it ("how would I fix it?",
+// "I'll fix it myself"); when unsure, the no-edit holds and only our steers stay quiet.
+const POSITIVE_EDIT =
+	/(?:^|[.;:!?,\n]|\b(?:just|but|and|then|please|now))\s*(?:(?:just|but|then|please|now)\s+)*(?:fix|repair|implement|update|refactor|rewrite|patch|add|create|edit|change|modify|apply|commit|write|delete|remove|replace|insert|append|revert)\b/i;
+const QUESTION_CLAUSE =
+	/\?\s*$|^\W*(?:how|what|why|which|where|when|should|would|could|can|tell me|explain|describe|suggest|show me)\b/i;
+
+function plainNoEditRequest(prose: string): boolean {
+	if (!PLAIN_NO_EDIT.some((pattern) => pattern.test(prose))) return false;
+	const affirmative = prose
+		.replace(/[\w-]*(?:[\\/.][\w-]+)+[\\/]?|[\w-]+[\\/]/g, " ")
+		.replace(/\b(?:do not|don['’]?t|never|not|no|without)\b.*?(?=\b(?:but|and|then|instead|just)\b|[.;:!?,\n]|$)/gim, " ")
+		.split(/(?<=[.;:!?\n])/)
+		.filter((clause) => !QUESTION_CLAUSE.test(clause))
+		.join(" ");
+	return !POSITIVE_EDIT.test(affirmative);
 }
 
 /** One-call grade for the auto-run path: gather the real state, grade it, return text + verdict. */

@@ -12,6 +12,7 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { isAbsolute, relative, resolve } from "node:path";
 import { type ExtensionAPI, type ExtensionContext, vinciMaskSecrets } from "@earendil-works/pi-coding-agent";
+import { CONTINUEISH_PROMPT, currentRequestForbidsEdits, NO_EDIT_STEER_LINE, requestTextForbidsEdits } from "./lib/grader.ts";
 import { vinciCheckpointPathFromInput as pathFromInput, vinciRecoveredMutationRefusal } from "./lib/required-operations.ts";
 import {
   formatVinciTaskDuration,
@@ -391,8 +392,10 @@ export default function (pi: ExtensionAPI) {
     }
   });
 
-  pi.on("before_agent_start", (event) => {
+  pi.on("before_agent_start", (event, ctx) => {
     if (process.env.VINCI_NO_CHECKPOINT === "1" || (recovered.size === 0 && uncertain.size === 0)) return undefined;
+    // The prompt is not on the branch yet; a bare continue keeps the earlier request (CLI-110).
+    const noEdit = CONTINUEISH_PROMPT.test(event.prompt ?? "") ? forbidsEdits(ctx) : requestTextForbidsEdits(event.prompt ?? "");
     const completedLabels = [...recovered.values()].slice(0, 5).map(mutationLabel);
     const uncertainLabels = [...uncertain.values()].slice(0, 5).map(mutationLabel);
     const lines = [
@@ -403,7 +406,11 @@ export default function (pi: ExtensionAPI) {
       lines.push(`Recovered as already completed: ${completedLabels.join(", ")}. Do not repeat these exact actions; continue from their current state.`);
     }
     if (uncertainLabels.length > 0) {
-      lines.push(`Outcome needs inspection: ${uncertainLabels.join(", ")}. Inspect the target state before choosing a repair. Never automatically replay an interrupted shell command.`);
+      lines.push(
+        noEdit
+          ? `Outcome needs inspection: ${uncertainLabels.join(", ")}. Inspect the target state and report it. Never automatically replay an interrupted shell command. ${NO_EDIT_STEER_LINE}`
+          : `Outcome needs inspection: ${uncertainLabels.join(", ")}. Inspect the target state before choosing a repair. Never automatically replay an interrupted shell command.`,
+      );
     }
     return { systemPrompt: `${event.systemPrompt}\n\n${lines.join("\n")}` };
   });
@@ -429,7 +436,9 @@ export default function (pi: ExtensionAPI) {
           reason:
             event.toolName === "bash"
               ? "This exact shell command was interrupted and may already have external side effects. Do not replay it automatically; inspect the state or ask the user for a recovery decision."
-              : "This file mutation was interrupted. Read the current target file before retrying or choosing a smaller repair.",
+              : forbidsEdits(ctx)
+                ? `This file mutation was interrupted. Read the current target file and report its state. ${NO_EDIT_STEER_LINE}`
+                : "This file mutation was interrupted. Read the current target file before retrying or choosing a smaller repair.",
         };
       }
       uncertain.delete(fingerprint);
@@ -490,4 +499,12 @@ export default function (pi: ExtensionAPI) {
       );
     },
   });
+}
+
+function forbidsEdits(ctx: Parameters<typeof currentRequestForbidsEdits>[0] | undefined): boolean {
+  try {
+    return typeof ctx?.sessionManager?.getBranch === "function" && currentRequestForbidsEdits(ctx);
+  } catch {
+    return false;
+  }
 }
