@@ -606,13 +606,6 @@ function readOnlyGitSubcommand(words: readonly string[]): string | undefined {
 }
 
 const READ_ONLY_GIT_SUBCOMMANDS = new Set(["status", "log", "diff", "show", "rev-parse"]);
-// Print-only sed scripts: `Np`, `N,Mp`, `$p`, `N,$p`. Anything else (w, e, s///w, …) can write or execute.
-const PRINT_ONLY_SED_SCRIPT = /^(?:\d+|\$)(?:,(?:\d+|\$))?p$/;
-// find actions that run programs, delete, or write files.
-const MUTATING_FIND_ACTION = /^-(?:exec|execdir|ok|okdir|delete|fprint|fprint0|fprintf|fls)$/;
-// rg options that run another program: a preprocessor, a hostname helper, or decompressors (-z, also in
-// a short-flag cluster such as -nz).
-const RG_PROGRAM_OPTION = /^(?:--pre(?:$|=)|--hostname-bin(?:$|=)|--search-zip$|-[^-]*z)/;
 
 // Split on `&&` outside quotes only; every other operator is left for isPlainSingleCommand to reject.
 function andChainParts(command: string): string[] {
@@ -648,7 +641,6 @@ function isReadOnlyPlainCommand(command: string, cwd: string): boolean {
   if (!isPlainSingleCommand(command)) return false;
   const words = shellWords(command.trim());
   if (!words || words.length === 0) return false;
-  const tracked = (paths: readonly string[]) => paths.length > 0 && paths.every((path) => isTrackedFile(cwd, path));
   switch (words[0]) {
     case "git": {
       const subcommand = readOnlyGitSubcommand(words);
@@ -661,19 +653,18 @@ function isReadOnlyPlainCommand(command: string, cwd: string): boolean {
     case "pwd":
       return words.length === 1 || (words.length === 2 && /^-[LP]$/.test(words[1]));
     case "ls":
-    case "grep":
       return true;
-    case "rg":
-      return !words.some((word) => RG_PROGRAM_OPTION.test(word));
-    case "find":
-      return !words.some((word) => MUTATING_FIND_ACTION.test(word));
     case "cat":
     case "head":
     case "tail":
-    case "wc":
-      return !words.some((word) => /^(?:-[fF]|--follow)/.test(word)) && tracked(trackedReadOperands(words));
-    case "sed":
-      return words.length >= 4 && words[1] === "-n" && PRINT_ONLY_SED_SCRIPT.test(words[2]) && tracked(words.slice(3));
+    case "wc": {
+      const operands = trackedReadOperands(words);
+      return (
+        !words.some((word) => /^(?:-[fF]|--follow)/.test(word)) &&
+        operands.length > 0 &&
+        operands.every((path) => isTrackedFile(cwd, path))
+      );
+    }
     default:
       return false;
   }

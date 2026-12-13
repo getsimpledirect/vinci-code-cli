@@ -94,16 +94,10 @@ describe("Issue #342 B1: read-only allowlist and failed-read block", () => {
 			"head -20 pkg/src/app.mjs",
 			"tail -n 5 pkg/src/app.mjs",
 			"wc -l pkg/src/app.mjs",
-			"sed -n '1,20p' pkg/src/app.mjs",
-			"sed -n '$p' pkg/src/app.mjs",
-			"grep -rn 'a|b' pkg",
-			'rg "export (const|function)" pkg',
-			"find pkg -name '*.mjs'",
-			"rg -n --pre-glob '*.pdf' x pkg",
 			// && chains whose every part is an allowed plain command.
 			"git status && git diff",
 			"cat pkg/src/app.mjs && head -5 pkg/src/app.mjs",
-			"git status && grep -n 'a && b' pkg/src/app.mjs",
+			"git status && git log --grep 'a && b'",
 		]) {
 			expect(isReadOnlyShellCommand(command, repo), command).toBe(true);
 		}
@@ -128,24 +122,16 @@ describe("Issue #342 B1: read-only allowlist and failed-read block", () => {
 			"ls &",
 			"git status\nls",
 			"echo hi",
-			'grep "$HOME" pkg',
 			"git diff --output=out.txt",
 			"git -c core.pager=sh status",
 			"git commit -m x",
 			"cat untracked.txt",
 			"tail -f pkg/src/app.mjs",
-			"sed -n '1w out' pkg/src/app.mjs",
-			"sed -i 's/a/b/' pkg/src/app.mjs",
-			"rg --pre ./script x",
-			"rg --pre=./script x",
-			"rg --hostname-bin ./script x",
-			"rg --hostname-bin=./script x",
-			"rg -z x",
-			"rg --search-zip x",
-			"rg -nz x",
-			"find . -delete",
-			"find . -exec rm {} +",
-			"find . -fprint out",
+			// Not read-only on main either: B1 does not widen the set (read-only calls skip post-mutation pacing).
+			"grep -rn x pkg",
+			"rg x pkg",
+			"find pkg -name '*.mjs'",
+			"sed -n '1,20p' pkg/src/app.mjs",
 			"node -e 'console.log(1)'",
 		]) {
 			expect(isReadOnlyShellCommand(command, repo), command).toBe(false);
