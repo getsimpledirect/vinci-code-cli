@@ -99,11 +99,23 @@ describe("Issue #342 B1: read-only allowlist and failed-read block", () => {
 			"grep -rn 'a|b' pkg",
 			'rg "export (const|function)" pkg',
 			"find pkg -name '*.mjs'",
+			"rg -n --pre-glob '*.pdf' x pkg",
+			// && chains whose every part is an allowed plain command.
+			"git status && git diff",
+			"cat pkg/src/app.mjs && head -5 pkg/src/app.mjs",
+			"git status && grep -n 'a && b' pkg/src/app.mjs",
 		]) {
 			expect(isReadOnlyShellCommand(command, repo), command).toBe(true);
 		}
 		for (const command of [
 			"git status && echo done",
+			"git status && rm x",
+			"cd pkg && sed -n 1p src/app.mjs",
+			"git status &&",
+			"&& ls",
+			"git status && && ls",
+			"git status &&& ls",
+			"git status && cat untracked.txt",
 			"git status || true",
 			"git status; ls",
 			"git log | head",
@@ -125,6 +137,12 @@ describe("Issue #342 B1: read-only allowlist and failed-read block", () => {
 			"sed -n '1w out' pkg/src/app.mjs",
 			"sed -i 's/a/b/' pkg/src/app.mjs",
 			"rg --pre ./script x",
+			"rg --pre=./script x",
+			"rg --hostname-bin ./script x",
+			"rg --hostname-bin=./script x",
+			"rg -z x",
+			"rg --search-zip x",
+			"rg -nz x",
 			"find . -delete",
 			"find . -exec rm {} +",
 			"find . -fprint out",

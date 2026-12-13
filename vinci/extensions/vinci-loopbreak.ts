@@ -610,13 +610,41 @@ const READ_ONLY_GIT_SUBCOMMANDS = new Set(["status", "log", "diff", "show", "rev
 const PRINT_ONLY_SED_SCRIPT = /^(?:\d+|\$)(?:,(?:\d+|\$))?p$/;
 // find actions that run programs, delete, or write files.
 const MUTATING_FIND_ACTION = /^-(?:exec|execdir|ok|okdir|delete|fprint|fprint0|fprintf|fls)$/;
+// rg options that run another program: a preprocessor, a hostname helper, or decompressors (-z, also in
+// a short-flag cluster such as -nz).
+const RG_PROGRAM_OPTION = /^(?:--pre(?:$|=)|--hostname-bin(?:$|=)|--search-zip$|-[^-]*z)/;
+
+// Split on `&&` outside quotes only; every other operator is left for isPlainSingleCommand to reject.
+function andChainParts(command: string): string[] {
+  const parts: string[] = [];
+  let quote: "'" | '"' | null = null;
+  let start = 0;
+  for (let index = 0; index < command.length; index++) {
+    const character = command[index];
+    if (quote) {
+      if (character === quote) quote = null;
+      else if (character === "\\" && quote === '"') index++;
+    } else if (character === "\\") index++;
+    else if (character === "'" || character === '"') quote = character;
+    else if (character === "&" && command[index + 1] === "&") {
+      parts.push(command.slice(start, index));
+      start = ++index + 1;
+    }
+  }
+  parts.push(command.slice(start));
+  return parts;
+}
 
 /**
- * Fixed allowlist of read-only shell commands (CLI-109 B1). Only a plain single command qualifies
- * (see isPlainSingleCommand): any compound, redirection or substitution is not read-only.
- * Exported for tests.
+ * Fixed allowlist of read-only shell commands (CLI-109 B1): one allowed plain command, or a chain of
+ * allowed plain commands joined only by `&&`. Any other operator, redirection or substitution is not
+ * read-only (see isPlainSingleCommand). Exported for tests.
  */
 export function isReadOnlyShellCommand(command: string, cwd: string): boolean {
+  return andChainParts(command).every((part) => isReadOnlyPlainCommand(part, cwd));
+}
+
+function isReadOnlyPlainCommand(command: string, cwd: string): boolean {
   if (!isPlainSingleCommand(command)) return false;
   const words = shellWords(command.trim());
   if (!words || words.length === 0) return false;
@@ -636,7 +664,7 @@ export function isReadOnlyShellCommand(command: string, cwd: string): boolean {
     case "grep":
       return true;
     case "rg":
-      return !words.some((word) => word.startsWith("--pre"));
+      return !words.some((word) => RG_PROGRAM_OPTION.test(word));
     case "find":
       return !words.some((word) => MUTATING_FIND_ACTION.test(word));
     case "cat":
