@@ -43,13 +43,14 @@ type Entry = { type: string; customType?: string; data?: unknown };
 function createFixture(cwd: string, branch: Entry[] = [], extensions = [loopbreak, verification]) {
 	const handlers: Record<string, Array<(event: unknown, ctx: unknown) => Promise<unknown>>> = {};
 	const controls: string[] = [];
+	const session = { pending: false }; // what AgentSession's hasPendingMessages() would report
 	const ctx = {
 		hasUI: false,
 		mode: "tui",
 		cwd,
 		sessionManager: { getSessionId: () => "session-342-b3", getBranch: () => branch },
 		ui: { notify() {}, setWidget() {}, setWorkingMessage() {}, setWorkingIndicator() {} },
-		hasPendingMessages: () => false,
+		hasPendingMessages: () => session.pending,
 		abort() {},
 	};
 	const api = {
@@ -77,6 +78,7 @@ function createFixture(cwd: string, branch: Entry[] = [], extensions = [loopbrea
 	};
 	return {
 		controls,
+		session,
 		emit,
 		/** A prompt typed while idle: input, then a new agent run. */
 		async type(text: string) {
@@ -233,6 +235,25 @@ describe("Issue #342 B3: continue after a stop keeps the pending check", () => {
 		expect(getVinciAutomationStop().stopped).toBe(false);
 		expect(pendingCheck()).toEqual({ status: "failed", required: CHECK });
 	});
+
+	for (const [name, agentEnd, pending] of [
+		["(3) agent_end with messages still pending keeps the queued continue", { messages: [] }, true],
+		["(3) agent_end that will retry keeps the queued continue", { messages: [], willRetry: true }, false],
+	] as const) {
+		it(name, async () => {
+			vi.stubEnv("VINCI_CODE", "1");
+			const f = createFixture(createRepo());
+			await f.type("Fix add in pkg/src/app.mjs");
+			failedCheckThenStop();
+			await f.queue("continue");
+			f.session.pending = pending;
+			await f.emit("agent_end", agentEnd);
+			expect(getVinciAutomationStop().stopped).toBe(true);
+			await f.deliver("continue");
+			expect(getVinciAutomationStop().stopped).toBe(false);
+			expect(pendingCheck()).toEqual({ status: "failed", required: CHECK });
+		});
+	}
 
 	it("(3) a queued prompt not delivered by agent_end is dropped and cannot match a later message", async () => {
 		vi.stubEnv("VINCI_CODE", "1");
