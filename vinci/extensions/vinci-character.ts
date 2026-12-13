@@ -362,9 +362,14 @@ export default function (pi: ExtensionAPI) {
     }
     if (goalContinues >= MAX_GOAL_CONTINUES) return undefined;
 
-    const textIndex = event.message.content.findLastIndex(
-      (part: AssistantMessage["content"][number]) => part.type === "text",
-    );
+    // A loop, not findLastIndex: the root tsconfig's lib predates es2023 and the 355 test pulls this file in.
+    let textIndex = -1;
+    for (let index = event.message.content.length - 1; index >= 0; index--) {
+      if (event.message.content[index].type === "text") {
+        textIndex = index;
+        break;
+      }
+    }
     const part = event.message.content[textIndex];
     if (!part || part.type !== "text") return undefined;
     const match = part.text.match(PASSIVE_PERMISSION_QUESTION);
