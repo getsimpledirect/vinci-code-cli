@@ -576,7 +576,8 @@ async function scopeDecision(
   if (c === "Let me explain what I want") return "clarify";
   return "skip";
 }
-const skipReason = (what: string) => `The user kept this in scope — do NOT ${what}. Do what they actually asked WITHOUT this, or leave it out and tell them plainly why.`;
+// CLI-114: no invitation to work around the refusal; there is no other way to the same effect.
+const skipReason = (what: string) => `The user kept this in scope — do NOT ${what}. There is no other way to the same effect: leave it out, tell them plainly why, and name the command they could run themselves.`;
 const clarifyReason = (what: string) => `The user wants to weigh in before you ${what}. Ask them ONE short, specific question (use the ask_user tool), then continue based on their answer. Don't ${what} until they've said to.`;
 
 /** Test introspection: the scope task the guardian currently judges against. */

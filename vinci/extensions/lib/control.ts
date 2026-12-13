@@ -190,7 +190,10 @@ export function proposalConcernsDeclinedAction(text: string): boolean {
 /** One line per action the user declined in this task. */
 export function vinciDeclinedNotice(): string {
   return declinedActions
-    .map((d) => `The user declined ${d.action}${d.detail ? ` (${d.detail})` : ""} in this task; do not propose it again or work around it.`)
+    .map(
+      (d) =>
+        `The user declined ${d.action}${d.detail ? ` (${d.detail})` : ""} in this task. There is no other way to the same effect: do not propose it again or work around it. Tell the user plainly${d.detail ? ` they can run \`${d.detail}\` themselves` : " they can do it themselves"} if they want it.`,
+    )
     .join("\n");
 }
 
