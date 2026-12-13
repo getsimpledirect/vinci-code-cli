@@ -181,9 +181,18 @@ function plainNoEditRequest(prose: string): boolean {
 
 // CLI-112 (#360): a question alone never starts a repair. "Can/could/would/will you … <edit verb>" or
 // "please <edit verb>" at a clause start is an edit request, as is an edit verb in a non-question clause
-// (POSITIVE_EDIT); a message that asks something and gives no such instruction is only a question.
-const POLITE_EDIT =
-	/^\W*(?:please\s+)?(?:(?:can|could|would|will)\s+you\s+(?:please\s+)?|please\s+)(?:fix|repair|implement|update|refactor|rewrite|patch|add|create|edit|change|modify|apply|commit|write|delete|remove|replace|insert|append|revert)\b/i;
+// (POSITIVE_EDIT). In a clause or message that opens politely ("can you…", "please…"), an edit verb after
+// "and/then/," is an instruction too ("can you look into why it fails and fix it?"), and so is "… and
+// can you fix it?" anywhere. A message that asks something and gives no such instruction is a question.
+const EDIT_VERB =
+	"(?:(?:fix|repair|implement|update|refactor|rewrite|patch|add|create|edit|change|modify|apply|commit|write|delete|remove|replace|insert|append|revert|correct)\\b|make\\s+(?:it|this|that|them|the)\\b|speed\\s+(?:\\w+\\s+)?up\\b)";
+const POLITE_OPENER = /^\W*(?:please\b|(?:can|could|would|will)\s+you\b)/i;
+const POLITE_EDIT = new RegExp(
+	`^\\W*(?:please\\s+)?(?:(?:can|could|would|will)\\s+you\\s+(?:please\\s+)?|please\\s+)${EDIT_VERB}`,
+	"i",
+);
+const JOINED_EDIT = new RegExp(`(?:\\band|\\bthen|,)\\s+(?:please\\s+)?${EDIT_VERB}`, "i");
+const AND_CAN_YOU_EDIT = new RegExp(`\\band\\s+(?:can|could|would|will)\\s+you\\s+(?:please\\s+)?${EDIT_VERB}`, "i");
 
 /** True when the user's message only asks (has a question, no edit instruction). */
 export function requestIsQuestionOnly(text: string): boolean {
@@ -192,8 +201,13 @@ export function requestIsQuestionOnly(text: string): boolean {
 		.split(/(?<=[.;:!?\n])/)
 		.filter((clause) => clause.trim());
 	if (!clauses.some((clause) => QUESTION_CLAUSE.test(clause.trim()))) return false;
+	const politeMessage = POLITE_OPENER.test(clauses[0] ?? "");
 	return clauses.every(
-		(clause) => !POLITE_EDIT.test(clause) && (QUESTION_CLAUSE.test(clause.trim()) || !POSITIVE_EDIT.test(clause)),
+		(clause) =>
+			!POLITE_EDIT.test(clause) &&
+			!AND_CAN_YOU_EDIT.test(clause) &&
+			!((politeMessage || POLITE_OPENER.test(clause)) && JOINED_EDIT.test(clause)) &&
+			(QUESTION_CLAUSE.test(clause.trim()) || !POSITIVE_EDIT.test(clause)),
 	);
 }
 

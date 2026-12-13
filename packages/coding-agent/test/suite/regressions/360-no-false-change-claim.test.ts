@@ -264,6 +264,19 @@ describe("Issue #360: no false change claim; the answer is kept", () => {
 		["Could you update the README?", false],
 		["Why does the test fail? Fix it.", false],
 		["Fix the failing test.", false],
+		["Can you look into why the build fails and fix it?", false],
+		["Could you take a look at why the test fails and fix it?", false],
+		["Can you check why login is slow and make it faster?", false],
+		["Can you find out why CI is red and fix it?", false],
+		["Could you see what's broken and repair it?", false],
+		["Why is the build broken and can you fix it?", false],
+		["Why does the test fail? Can you fix it?", false],
+		["What's wrong with add()? Please fix it.", false],
+		["Can you find out what is wrong and correct it?", false],
+		["Why is this slow, and can you speed it up?", false],
+		["Can you check the README and update it if needed?", false],
+		["Can you tell me what I should fix?", true],
+		["Could you explain how to update the README?", true],
 	])("a question alone never starts a repair: %j -> question %s", async (prompt, question) => {
 		vi.stubEnv("VINCI_CODE", "1");
 		const f = createFixture();
