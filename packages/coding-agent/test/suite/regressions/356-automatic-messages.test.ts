@@ -247,6 +247,32 @@ describe("Issue #356: automatic messages", () => {
 		expect(control.sent.at(-1)?.customType).toBe("vinci-goal-continue");
 	});
 
+	it("declines follow scope's task boundary: queued steers and amendments keep them, a new task clears them", async () => {
+		const LINE =
+			"The user declined a step that would delete files (rm .git/index) in this task; do not propose it again or work around it.";
+		const f = createFixture([scope, character]);
+		await f.type("Check what changed in this repo with git status --porcelain.");
+		expect(
+			(await f.call("bash", { command: "rm .git/index && git reset --quiet && git status --porcelain" }))?.block,
+		).toBe(true);
+		// Queued while the agent is running (scope appends it to the current task).
+		await f.emit("input", { text: "try another way", source: "interactive", streamingBehavior: "steer" });
+		await f.emit("input", {
+			text: "ok but don't lose my staged changes",
+			source: "interactive",
+			streamingBehavior: "followUp",
+		});
+		// Amendment-shaped message typed between turns.
+		await f.emit("input", { text: "also, don't lose my staged changes", source: "interactive" });
+		expect(proposalConcernsDeclinedAction(OFFER)).toBe(true);
+		await f.answer("I'll compare HEAD with the working tree next.");
+		expect(f.sent.at(-1)?.content).toContain(LINE);
+		// A genuinely new task clears them.
+		await f.type("Now summarise the README in two sentences.");
+		expect(vinciDeclinedActions()).toEqual([]);
+		expect(proposalConcernsDeclinedAction(OFFER)).toBe(false);
+	});
+
 	it("a decline recorded by one extension's copy of lib/control.ts is seen by another's (as the launcher loads them)", async () => {
 		const { createJiti } = await import("jiti/static");
 		const load = () =>

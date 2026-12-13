@@ -617,8 +617,6 @@ export default function (pi: ExtensionAPI) {
 
   // Track the user's request; a new request resets scope memory (fresh scope per task).
   pi.on("input", async (event, ctx) => {
-    // CLI-111: declined actions last for the task; a new request (not a bare continue) resets them.
-    if (event.text?.trim() && !RESUME_PROMPT.test(event.text)) resetVinciDeclinedActions();
     if (event.text?.trim()) {
       // A message queued while the agent is mid-run (steer/followUp) is by definition steering the
       // CURRENT task; amendment-shaped openers amend it even when sent between turns. Both append
@@ -635,6 +633,8 @@ export default function (pi: ExtensionAPI) {
       task = selection?.task ?? event.text;
       taskIsAdvisory = selection ? false : isAdvisoryRequest(event.text);
       approved.clear();
+      // CLI-111: declines follow this task boundary; a follow-up or amendment (above) keeps them, as does a bare continue.
+      if (!RESUME_PROMPT.test(event.text)) resetVinciDeclinedActions();
       selectedScopeFiles.clear();
       for (const file of selection?.files ?? []) selectedScopeFiles.add(file);
       checkedFiles.clear();
