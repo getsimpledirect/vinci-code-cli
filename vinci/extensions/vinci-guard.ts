@@ -24,6 +24,7 @@ import {
   vinciWritableRoots,
 } from "@earendil-works/pi-coding-agent";
 import { recordVinciConfirmationGate, sendVinciControl } from "./lib/control.ts";
+import { currentRequestForbidsEdits, NO_EDIT_STEER_LINE } from "./lib/grader.ts";
 import { recordFinalizationRefusal, vinciTaskIdOf } from "./lib/hard-stop.ts";
 import { clearVinciGitCheckpointDeclines, recordVinciGitCheckpointDecline, recordVinciGitCheckpointDeclinedToolCall, recordVinciShellWriteRedirectToolCall } from "./lib/task-outcome.ts";
 import { parseLocalGitSegment } from "./lib/unattended.ts";
@@ -3508,26 +3509,29 @@ export default function (pi: ExtensionAPI) {
       const oldTexts = [input.oldText, ...(input.edits ?? []).map((edit) => edit.oldText)].filter(
         (value): value is string => typeof value === "string",
       );
+      // CLI-110: under a no-edit request the only way forward offered is to ask the user.
+      const maskedNoEdit = `Do not attempt to reveal, reconstruct, or otherwise obtain the raw value behind Vinci's secret-masking placeholder (<vinci-secret>). ${NO_EDIT_STEER_LINE} If this value needs to change, tell the user in your answer instead.`;
+      const noEdit = (MASK_PLACEHOLDER.test(proposedContent) || oldTexts.some((text) => MASK_PLACEHOLDER.test(text))) && forbidsEdits(ctx);
       if (event.toolName === "edit" && oldTexts.some((text) => MASK_PLACEHOLDER.test(text))) {
         sendVinciControl(
           pi,
           "vinci-masked-edit-block",
-          "Your oldText contains a masking placeholder (<vinci-secret>), so it can never match the real file, and re-reading returns the same placeholder. Do not attempt to reveal, reconstruct, or otherwise obtain the raw value. In ONE step now, do exactly one of: (a) make the edit anchored only on nearby lines that contain no placeholder, or (b) stop and ask the user to make this one change themselves. Do not keep exploring workarounds.",
+          noEdit ? maskedNoEdit : "Your oldText contains a masking placeholder (<vinci-secret>), so it can never match the real file, and re-reading returns the same placeholder. Do not attempt to reveal, reconstruct, or otherwise obtain the raw value. In ONE step now, do exactly one of: (a) make the edit anchored only on nearby lines that contain no placeholder, or (b) stop and ask the user to make this one change themselves. Do not keep exploring workarounds.",
         );
         return {
           block: true,
-          reason: `Blocked — the edit's oldText contains Vinci's secret-masking placeholder, which never matches the real content of ${path}. Do not try to reveal or reconstruct the raw value — anchor only on nearby placeholder-free lines, or ask the user to make the change, in one step without further workarounds.`,
+          reason: noEdit ? `Blocked — the edit's oldText contains Vinci's secret-masking placeholder. ${maskedNoEdit}` : `Blocked — the edit's oldText contains Vinci's secret-masking placeholder, which never matches the real content of ${path}. Do not try to reveal or reconstruct the raw value — anchor only on nearby placeholder-free lines, or ask the user to make the change, in one step without further workarounds.`,
         };
       }
       if (MASK_PLACEHOLDER.test(proposedContent)) {
         sendVinciControl(
           pi,
           "vinci-masked-write-block",
-          "The content you proposed contains a masking placeholder (<vinci-secret>). Writing it would replace a real value on disk with the literal placeholder and destroy it. Do not attempt to reveal, reconstruct, or otherwise obtain the raw value, and do not rewrite the whole file — the masked region would be lost. Instead, make a targeted edit anchored only on nearby placeholder-free lines, or ask the user to update that value. Do not keep exploring workarounds.",
+          noEdit ? maskedNoEdit : "The content you proposed contains a masking placeholder (<vinci-secret>). Writing it would replace a real value on disk with the literal placeholder and destroy it. Do not attempt to reveal, reconstruct, or otherwise obtain the raw value, and do not rewrite the whole file — the masked region would be lost. Instead, make a targeted edit anchored only on nearby placeholder-free lines, or ask the user to update that value. Do not keep exploring workarounds.",
         );
         return {
           block: true,
-          reason: `Blocked — the proposed content for ${path} contains Vinci's secret-masking placeholder; writing it would destroy the real value it stands for. Do not rewrite the whole file or try to reveal, reconstruct, or otherwise obtain the value — use a targeted edit on placeholder-free lines, or ask the user.`,
+          reason: noEdit ? `Blocked — the proposed content for ${path} contains Vinci's secret-masking placeholder. ${maskedNoEdit}` : `Blocked — the proposed content for ${path} contains Vinci's secret-masking placeholder; writing it would destroy the real value it stands for. Do not rewrite the whole file or try to reveal, reconstruct, or otherwise obtain the value — use a targeted edit on placeholder-free lines, or ask the user.`,
         };
       }
 
@@ -3671,4 +3675,12 @@ export default function (pi: ExtensionAPI) {
 
     return undefined;
   });
+}
+
+function forbidsEdits(ctx: Parameters<typeof currentRequestForbidsEdits>[0] | undefined): boolean {
+  try {
+    return typeof ctx?.sessionManager?.getBranch === "function" && currentRequestForbidsEdits(ctx);
+  } catch {
+    return false;
+  }
 }

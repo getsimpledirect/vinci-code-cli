@@ -1785,7 +1785,7 @@ function blockedMessage(
   sessionCwd: string,
   madeChanges: boolean,
 ): string {
-  const evidence = summary ? ` What the check last reported: ${summary}` : "";
+  const evidence = summary ? ` What the check last reported: ${redactSecrets(summary)}` : "";
   const directory = commandDirectorySuffix(commandCwd, sessionCwd);
   if (status === "failed" && !command) {
     return (
@@ -1824,7 +1824,7 @@ function noEditBlockedMessage(
   sessionCwd: string,
   madeChanges: boolean,
 ): string {
-  const evidence = summary ? ` What the check last reported: ${summary}` : "";
+  const evidence = summary ? ` What the check last reported: ${redactSecrets(summary)}` : "";
   const check = command ? `The project’s check (${shortCommand(command)})${commandDirectorySuffix(commandCwd, sessionCwd)}` : "The project’s check";
   const files = madeChanges
     ? "files were changed in this task anyway — /undo puts them back"
