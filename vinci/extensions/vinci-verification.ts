@@ -46,6 +46,7 @@ import {
   recordVinciVerification,
   recordVinciVerificationAttempt,
   recordVinciVerificationRecovery,
+  resetVinciVerificationRecovery,
   resetVinciMutationDigestObservation,
   resetVinciVerificationState,
   restoreVinciVerificationState,
@@ -72,7 +73,7 @@ import {
 export { vinciVerificationDisabled };
 import { redactSecrets } from "./lib/secrets.ts";
 import { recordVinciTaskCall } from "./lib/usage-accumulator.ts";
-import { currentRequestForbidsEdits } from "./lib/grader.ts";
+import { currentRequestForbidsEdits, RESUME_PROMPT } from "./lib/grader.ts";
 import { bashLooksMutating } from "./vinci-undo.ts";
 
 // ── Deviation check v2: model-graded completion claims vs. actual diff ──────────────────────────
@@ -673,8 +674,6 @@ const SPAWN_ERROR =
   /\b(?:failed to spawn|spawn(?:Sync)?\s+\S+\s+ENOENT|could not (?:execute|start|launch)|unable to (?:execute|start|launch)|executable not found)\b/i;
 const GIT_DIFF_EVIDENCE = /(?:^|\s)git\s+(?:-[^\s]+\s+)*diff\b/i;
 const DIFF_SUMMARY_ONLY = /\bgit\s+(?:-[^\s]+\s+)*diff\b[^\n;&|]*(?:--check|--stat|--name-only|--name-status|--numstat|--shortstat)\b/i;
-// Mirrors loopbreak's CONTINUEISH: a bare continue/resume keeps the (possibly just-restored) state.
-const CONTINUEISH_INPUT = /^\s*(?:(?:ok(?:ay)?|yes|yeah|yep|sure)[,\s]+)?(?:continue|keep going|go on|carry on|resume|finish(?:\s+it)?)[\s.!…]*$/i;
 // A narrow, fully anchored status question observes the current task without replacing it. Keeping
 // the end anchor is critical: "Is that done? Now add retry logic" is an amended task and must reset.
 const STATUS_QUESTION_INPUT =
@@ -2202,7 +2201,30 @@ export default function (pi: ExtensionAPI) {
   // post-edit code (review round — mirrors the gate arm's revision equality).
   let adHocHarnessRevision = -1;
   let verificationWorkingUi: ExtensionContext["ui"] | undefined;
-  const queuedUserInputs: string[] = [];
+  // User prompts typed while a run streams, with whether Vinci was stopped when they were typed.
+  const queuedUserInputs: Array<{ text: string; wasStopped: boolean }> = [];
+  // The one boundary for a user prompt, typed (input) or delivered from the queue (message_start).
+  // A continue that resumes the same task (RESUME_PROMPT) or a status question keeps the pending
+  // check; after a stop, or with recovery exhausted, a resume also gets its recovery attempts back.
+  // Anything else is a new task and resets verification.
+  const applyUserPromptVerificationBoundary = async (text: string, cwd: string, wasStopped: boolean) => {
+    clearVerificationWorking();
+    continueAfterTurn = false;
+    const before = getVinciVerificationState();
+    const exhaustedRecovery = before.variant === "normal" && before.recoveryAttempts >= MAX_RECOVERY_ATTEMPTS;
+    const resume = RESUME_PROMPT.test(text);
+    if (!resume && !STATUS_QUESTION_INPUT.test(text)) {
+      // A new/amended task: held steps from the previous task must not leak into this one's handoff.
+      clearVinciConfirmationGate();
+      clearVinciFactDisclaimer();
+      resetVinciVerificationState();
+      persistVerificationState();
+    } else if (resume && (wasStopped || exhaustedRecovery)) {
+      resetVinciVerificationRecovery();
+      persistVerificationState();
+    }
+    await captureTurnMutationBaseline(cwd);
+  };
   const showVerificationWorking = (ctx: ExtensionContext, message = VERIFICATION_WORKING_MESSAGE) => {
     if (!ctx.hasUI) return;
     verificationWorkingUi = ctx.ui;
@@ -2544,44 +2566,33 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.on("input", async (event, ctx) => {
-    if (event.source !== "extension") clearVinciAutomationStop();
-    if (event.streamingBehavior && event.source !== "extension" && event.text.trim()) {
-      queuedUserInputs.push(event.text);
+    if (event.source === "extension") return;
+    const wasStopped = getVinciAutomationStop().stopped;
+    // A prompt typed while a run streams is queued; the stop stays until that prompt is delivered.
+    if (event.streamingBehavior) {
+      if (event.text.trim()) queuedUserInputs.push({ text: event.text, wasStopped });
       return;
     }
-    if (!event.streamingBehavior && event.source !== "extension") {
-      clearVerificationWorking();
-      continueAfterTurn = false;
-      // "continue" after a kill+resume is a CONTINUATION, not a new task: resetting here wiped the
-      // state session_start just restored, defeating the resume fix in its most common flow (found
-      // live 2026-07-16, day7 kill+resume test). A genuinely new prompt still resets everything.
-      if (
-        !CONTINUEISH_INPUT.test(event.text ?? "") &&
-        !STATUS_QUESTION_INPUT.test(event.text ?? "")
-      ) {
-        // A new/amended task: held steps from the previous task must not leak into this one's handoff.
-        clearVinciConfirmationGate();
-        clearVinciFactDisclaimer();
-        resetVinciVerificationState();
-        persistVerificationState();
-      }
-      await captureTurnMutationBaseline(ctx.cwd);
-    }
+    // "continue" after a kill+resume is a CONTINUATION, not a new task: resetting here wiped the
+    // state session_start just restored (found live 2026-07-16, day7 kill+resume test).
+    clearVinciAutomationStop();
+    await applyUserPromptVerificationBoundary(event.text ?? "", ctx.cwd, wasStopped);
   });
 
   pi.on("message_start", async (event, ctx) => {
     if (event.message.role !== "user" || queuedUserInputs.length === 0) return;
     const text = userMessageText(event.message.content);
-    const index = queuedUserInputs.indexOf(text);
+    const index = queuedUserInputs.findIndex((queued) => queued.text === text);
     if (index === -1) return;
-    queuedUserInputs.splice(index, 1);
-    continueAfterTurn = false;
+    const [queued] = queuedUserInputs.splice(index, 1);
+    const wasStopped = queued.wasStopped || getVinciAutomationStop().stopped;
     clearVinciAutomationStop();
-    clearVinciConfirmationGate();
-    clearVinciFactDisclaimer();
-    resetVinciVerificationState();
-    persistVerificationState();
-    await captureTurnMutationBaseline(ctx.cwd);
+    await applyUserPromptVerificationBoundary(text, ctx.cwd, wasStopped);
+  });
+
+  // A queued prompt that was never delivered must not match a later message.
+  pi.on("agent_end", async (event, ctx) => {
+    if (!event.willRetry && !ctx.hasPendingMessages?.()) queuedUserInputs.length = 0;
   });
 
   pi.on("tool_call", async (event, ctx) => {

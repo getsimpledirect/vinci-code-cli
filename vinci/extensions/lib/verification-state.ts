@@ -972,6 +972,13 @@ export function recordVinciVerification(
   setLockedPassCommand("", passed ? -1 : state.mutationRevision);
 }
 
+/** A continue after a stop (or with recovery exhausted) gets its recovery attempts back; the pending check stays. */
+export function resetVinciVerificationRecovery(): void {
+  const state = currentState();
+  if (state.variant === "terminal-unverifiable" || state.recoveryAttempts === 0) return;
+  setState({ ...state, recoveryAttempts: 0 });
+}
+
 export function recordVinciVerificationRecovery(): number {
   const state = currentState();
   if (state.variant === "terminal-unverifiable") return 0;
