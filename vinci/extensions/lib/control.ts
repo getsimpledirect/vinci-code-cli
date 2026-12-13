@@ -63,19 +63,22 @@ if (!Array.isArray(gateStore.actions)) gateStore.actions = [];
 gateGlobal[GATE_STORE_KEY] = gateStore;
 
 // CLI-113 (#361): verification reported a failing/unconfirmed check under the answer to a question and
-// changed nothing. The task outcome then follows the answer, not the check. Cleared on a new task.
-const QUESTION_KEY = "__vinciQuestionAnsweredStore" as const;
-type VinciQuestionGlobal = typeof globalThis & { [QUESTION_KEY]?: { answered: boolean } };
-const questionGlobal = globalThis as VinciQuestionGlobal;
-const questionStore = questionGlobal[QUESTION_KEY] ?? { answered: false };
-questionGlobal[QUESTION_KEY] = questionStore;
+// changed nothing. Holds the text of the request it answered ("" = none): task-outcome only trusts it
+// while that is still the task's live request. Cleared on any new user input but a bare continue.
+const QUESTION_KEY = Symbol.for("vinci.control.questionAnswered");
 
-export function setVinciQuestionAnswered(answered: boolean): void {
-  questionStore.answered = answered;
+function questionStore(): { request: string } {
+  const holder = globalThis as { [QUESTION_KEY]?: { request: string } };
+  holder[QUESTION_KEY] ??= { request: "" };
+  return holder[QUESTION_KEY];
 }
 
-export function getVinciQuestionAnswered(): boolean {
-  return questionStore.answered;
+export function setVinciQuestionAnswered(request: string): void {
+  questionStore().request = request.trim();
+}
+
+export function getVinciQuestionAnswered(): string {
+  return questionStore().request;
 }
 
 export function recordVinciConfirmationGate(action: string): void {

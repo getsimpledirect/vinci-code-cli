@@ -15,8 +15,7 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { getVinciAutomationStop, proposalConcernsDeclinedAction, vinciAutomaticMessage } from "./lib/control.ts";
-import { currentRequestForbidsEdits, NO_EDIT_STEER_LINE } from "./lib/grader.ts";
-import { currentRequestIsQuestion } from "./vinci-verification.ts";
+import { currentRequestForbidsEdits, currentRequestIsQuestion, NO_EDIT_STEER_LINE } from "./lib/grader.ts";
 import { getVinciUiState, setVinciContinuationPending } from "./lib/ui-state.ts";
 
 const PASSIVE_PERMISSION_QUESTION =

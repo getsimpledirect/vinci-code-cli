@@ -2,7 +2,7 @@ import { vinciBlockedStatusLine } from "./blocked-status.ts";
 import { getVinciQuestionAnswered } from "./control.ts";
 import { formatDuration } from "./format-duration.ts";
 import { getVinciHardStop } from "./hard-stop.ts";
-import { isVinciPlanRefusal, isVinciRequiredOperation, vinciRequiredOperations, type VinciRequiredOperation } from "./required-operations.ts";
+import { isVinciPlanRefusal, isVinciRequiredOperation, vinciContinuesRequest, vinciRequiredOperations, type VinciRequiredOperation } from "./required-operations.ts";
 export { vinciToolTextReportsFailure } from "./required-operations.ts";
 import {
   addVinciAccumulatedUsage,
@@ -451,6 +451,22 @@ const RETRY_CANCELLED_REASONS: Record<VinciRetryCancelled, string> = {
   "extension-turn": "The retry was cancelled because an extension started a new turn during the retry wait.",
 };
 
+/** The task's latest user request, skipping a continue-style prompt (CLI-113). */
+function latestRequestText(messages: readonly unknown[]): string | undefined {
+  for (let index = messages.length - 1; index >= 0; index--) {
+    const message = record(messages[index]);
+    if (message?.role !== "user") continue;
+    const content = message.content;
+    const text = (typeof content === "string" ? content : Array.isArray(content) ? content.map((value) => {
+      const part = record(value);
+      return part?.type === "text" && typeof part.text === "string" ? part.text : "";
+    }).join("\n") : "").trim();
+    if (vinciContinuesRequest(text)) continue;
+    return text;
+  }
+  return undefined;
+}
+
 export function classifyVinciLocalTaskState(
   messages: readonly unknown[],
   changedFiles: readonly string[],
@@ -539,7 +555,11 @@ export function classifyVinciLocalTaskState(
   // CLI-113 (#361): a question answered with nothing changed, its check reported under the answer by
   // verification, ends as answered: the project's failing or unconfirmed check is what the user asked
   // about, not a task that stopped.
-  const answeredQuestion = getVinciQuestionAnswered() && changedFiles.length === 0 &&
+  // The recorded question must still be this task's live request (W2: never a stale flag), and
+  // verification must be on (it is what recorded it).
+  const answered = getVinciQuestionAnswered();
+  const answeredQuestion = answered !== "" && latestRequestText(messages) === answered &&
+    !vinciVerificationDisabled() && changedFiles.length === 0 &&
     verification.variant === "normal" && verification.mutationRevision === 0;
   if (verification.status === "failed" && !answeredQuestion) {
     // An honest environmental blocker often EXPLAINS first and puts its "Blocked:" line later (the

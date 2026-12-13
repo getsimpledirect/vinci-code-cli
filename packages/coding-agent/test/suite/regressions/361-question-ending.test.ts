@@ -4,11 +4,22 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { clearVinciAutomationStop, getVinciAutomationStop } from "../../../../../vinci/extensions/lib/control.ts";
+import {
+	clearVinciAutomationStop,
+	getVinciAutomationStop,
+	getVinciQuestionAnswered,
+	setVinciQuestionAnswered,
+} from "../../../../../vinci/extensions/lib/control.ts";
+import { requestIsQuestionOnly } from "../../../../../vinci/extensions/lib/grader.ts";
 import { VINCI_ADVISORY_REFUSAL } from "../../../../../vinci/extensions/lib/required-operations.ts";
-import { getVinciTaskOutcome, setVinciTaskOutcome } from "../../../../../vinci/extensions/lib/task-outcome.ts";
+import {
+	classifyVinciLocalTaskState,
+	getVinciTaskOutcome,
+	setVinciTaskOutcome,
+} from "../../../../../vinci/extensions/lib/task-outcome.ts";
 import { resetVinciUiState } from "../../../../../vinci/extensions/lib/ui-state.ts";
 import {
+	getVinciVerificationState,
 	recordVinciVerification,
 	resetVinciVerificationState,
 } from "../../../../../vinci/extensions/lib/verification-state.ts";
@@ -170,6 +181,7 @@ describe("Issue #361: a good answer to a question does not end Stopped", () => {
 	afterEach(() => {
 		vi.unstubAllEnvs();
 		clearVinciAutomationStop();
+		setVinciQuestionAnswered("");
 		resetVinciVerificationState();
 		resetVinciUiState();
 		setVinciTaskOutcome(undefined);
@@ -274,11 +286,69 @@ describe("Issue #361: a good answer to a question does not end Stopped", () => {
 		// Unclear (verification reports, but scope leaves the edit to the model): strict test only.
 		["Can you look into why it fails and check the logs?", false],
 		["Why does it fail? Look at the logs.", false],
+		// W1: a trailing "?" alone does not make a request a question.
+		["Fix the test?", false],
+		["But first delete the temp files?", false],
+		["Why is this broken? Can't you just fix it?", false],
+		["The build is broken?", false],
 	];
 	it.each(ROWS)("scope, strict test: %j -> edit refused %s", async (prompt, refused) => {
 		const f = createFixture([scope]);
 		await f.type(prompt);
 		const result = await f.call("e1", "edit", { path: "sub/tracked.js", edits: [] });
 		expect((result?.reason ?? "").startsWith(ADVISORY), prompt).toBe(refused);
+	});
+
+	it("W1: the lenient (verification) test also reads these as edit requests", () => {
+		for (const prompt of [
+			"Fix the test?",
+			"But first delete the temp files?",
+			"Why is this broken? Can't you just fix it?",
+		]) {
+			expect(requestIsQuestionOnly(prompt), prompt).toBe(false);
+		}
+	});
+
+	it("scope's advisory refusal is exactly the shared constant required-operations matches", async () => {
+		const f = createFixture([scope]);
+		await f.type("Why does the test fail?");
+		expect((await f.call("e1", "edit", { path: "sub/tracked.js", edits: [] }))?.reason).toBe(VINCI_ADVISORY_REFUSAL);
+	});
+
+	it("W2: the answered flag only counts while the question is the live request", async () => {
+		vi.stubEnv("VINCI_CODE", "1");
+		const f = createFixture([verification, receipt, scope]);
+		await f.type("Why does the test fail?");
+		recordVinciVerification(CHECK, false, "1 failed: expected 5, got -1", true, "behavioral");
+		await f.answer(ANSWER);
+		expect(getVinciTaskOutcome()?.state).toBe("DONE");
+
+		// A bare continue keeps the question.
+		await f.type("continue");
+		recordVinciVerification(CHECK, false, "1 failed: expected 5, got -1", true, "behavioral");
+		expect(await f.answer(ANSWER)).toContain("I haven’t changed anything.");
+		expect(getVinciTaskOutcome()?.state).toBe("DONE");
+		expect(getVinciQuestionAnswered()).toBe("Why does the test fail?");
+
+		// (b) Then an edit request whose edit fails: blocked as on main.
+		await f.type("Fix the failing test.");
+		expect(getVinciQuestionAnswered()).toBe("");
+		await f.call("e2", "edit", { path: "sub/tracked.js", edits: [] }, undefined, "Could not find the exact text.");
+		await f.answer("I could not make the change.");
+		expect(getVinciTaskOutcome()?.state).toBe("BLOCKED");
+		expect(f.exitHint).toBe(3);
+	});
+
+	it("W2: a stale flag never decides an edit task, and (c) changed files are never answered", () => {
+		const user = (text: string) => ({ role: "user", content: [{ type: "text", text }] });
+		const final = { role: "assistant", stopReason: "stop", content: [{ type: "text", text: ANSWER }] };
+		setVinciQuestionAnswered("Why does the test fail?");
+		recordVinciVerification(CHECK, false, "1 failed", true, "behavioral");
+		const state = getVinciVerificationState();
+		expect(classifyVinciLocalTaskState([user("Why does the test fail?"), final], [], state, []).state).toBe("DONE");
+		expect(classifyVinciLocalTaskState([user("Fix the failing test."), final], [], state, []).state).toBe("BLOCKED");
+		expect(
+			classifyVinciLocalTaskState([user("Why does the test fail?"), final], ["sub/tracked.js"], state, []).state,
+		).not.toBe("DONE");
 	});
 });
