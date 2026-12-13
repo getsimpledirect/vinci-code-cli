@@ -164,7 +164,9 @@ const PLAIN_NO_EDIT = [
 // directly after "and" ("just fix the test", "look at it and fix it"). Questions and how-to clauses never cancel it ("how would I fix it?",
 // "I'll fix it myself"); when unsure, the no-edit holds and only our steers stay quiet.
 const POSITIVE_EDIT =
-	/(?:^|[.;:!?,\n]|\b(?:just|but|and|then|please|now))\s*(?:(?:just|but|then|please|now)\s+)*(?:fix|repair|implement|update|refactor|rewrite|patch|add|create|edit|change|modify|apply|commit|write|delete|remove|replace|insert|append|revert)\b(?!\s+(?:nothing|no\s+(?:files?|changes?|edits?|code|patches?))\b)/i;
+	/(?:^|[.;:!?,\n]|\b(?:just|but|and|then|please|now))\s*(?:(?:just|but|then|please|now)\s+)*(?:fix|repair|implement|update|refactor|rewrite|patch|add|create|edit|change|modify|apply|commit|write|delete|remove|replace|insert|append|revert)\b/i;
+const NEGATED_OBJECT_EDIT =
+	/\b(?:fix|repair|implement|update|refactor|rewrite|patch|add|create|edit|change|modify|apply|commit|write|delete|remove|replace|insert|append|revert)\s+(?:nothing|no\s+(?:files?|changes?|edits?|code|patches?))\b/gi;
 const QUESTION_CLAUSE =
 	/\?\s*$|^\W*(?:how|what|why|which|where|when|should|would|could|can|tell me|explain|describe|suggest|show me)\b/i;
 
@@ -172,6 +174,7 @@ function plainNoEditRequest(prose: string): boolean {
 	if (!PLAIN_NO_EDIT.some((pattern) => pattern.test(prose))) return false;
 	const affirmative = prose
 		.replace(/[\w-]*(?:[\\/.][\w-]+)+[\\/]?|[\w-]+[\\/]/g, " ")
+		.replace(NEGATED_OBJECT_EDIT, " ")
 		.replace(/\b(?:do not|don['’]?t|never|not|no|without)\b.*?(?=\b(?:but|and|then|instead|just)\b|[.;:!?,\n]|$)/gim, " ")
 		.split(/(?<=[.;:!?\n])/)
 		.filter((clause) => !QUESTION_CLAUSE.test(clause))
