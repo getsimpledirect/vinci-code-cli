@@ -211,6 +211,22 @@ export function requestIsQuestionOnly(text: string): boolean {
 	);
 }
 
+/** CLI-113: the strict variant vinci-scope refuses edits on — every clause is a question, and no clause
+ *  that opens politely ("can you…") goes on with "and"/"then" (an unclear request is left editable). */
+export function requestIsClearlyQuestionOnly(text: string): boolean {
+	if (!requestIsQuestionOnly(text)) return false;
+	const clauses = text
+		.replace(/```[\s\S]*?(?:```|$)|`[^`\n]*(?:`|$)/g, " ")
+		.split(/(?<=[.;:!?\n])/)
+		.filter((clause) => clause.trim());
+	const politeMessage = POLITE_OPENER.test(clauses[0] ?? "");
+	return clauses.every(
+		(clause) =>
+			QUESTION_CLAUSE.test(clause.trim()) &&
+			!((politeMessage || POLITE_OPENER.test(clause)) && /\b(?:and|then)\b/i.test(clause)),
+	);
+}
+
 /** One-call grade for the auto-run path: gather the real state, grade it, return text + verdict. */
 export async function gradeChanges(ctx: ExtensionContext, taskOverride?: string): Promise<{ text: string; verdict: Verdict } | null> {
 	if (vinciVerificationDisabled()) return null;

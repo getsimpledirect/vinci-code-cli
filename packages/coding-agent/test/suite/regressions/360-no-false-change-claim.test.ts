@@ -141,7 +141,7 @@ describe("Issue #360: no false change claim; the answer is kept", () => {
 		expect(final).toContain("The project’s check (");
 		expect(final).toContain("I haven’t changed anything.");
 		expect(f.sent).toEqual([]);
-		expect(getVinciAutomationStop().stopped).toBe(true);
+		expect(getVinciAutomationStop().stopped).toBe(false);
 	});
 
 	it("a question after a failing check is reported, not repaired", async () => {

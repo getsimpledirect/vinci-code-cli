@@ -332,7 +332,7 @@ describe("Issue #355: plain no-edit words hold", () => {
 		expect(noEdit.sent.at(-1)?.content).toContain(NO_EDIT_STEER_LINE);
 
 		const ordinary = createFixture([character]);
-		await ordinary.type("Explain why the check fails");
+		await ordinary.type("Fix the check");
 		expect(await ordinary.answer(offer)).not.toBe(offer);
 		expect(ordinary.sent.at(-1)?.content).not.toContain(NO_EDIT_STEER_LINE);
 	});

@@ -29,6 +29,7 @@ import {
   requestVinciAutomationStop,
   setVinciPersistVerification,
   vinciAutomaticMessage,
+  setVinciQuestionAnswered,
 } from "./lib/control.ts";
 import {
   getVinciVerificationState,
@@ -982,7 +983,7 @@ function userMessageText(content: string | readonly { type: string; text?: strin
 
 /** CLI-112: the latest user request (a bare "continue" keeps the one before) only asks, with no edit
  *  instruction (grader's requestIsQuestionOnly), or is one vinci-scope keeps read-only (isAdvisoryRequest). */
-function currentRequestIsQuestion(ctx: ExtensionContext): boolean {
+export function currentRequestIsQuestion(ctx: ExtensionContext): boolean {
   const branch = ctx.sessionManager?.getBranch?.() ?? [];
   for (let index = branch.length - 1; index >= 0; index--) {
     const entry = branch[index];
@@ -2323,6 +2324,7 @@ export default function (pi: ExtensionAPI) {
       // A new/amended task: held steps from the previous task must not leak into this one's handoff.
       clearVinciConfirmationGate();
       clearVinciFactDisclaimer();
+      setVinciQuestionAnswered(false);
       resetVinciVerificationState();
       persistVerificationState();
     } else if (resume && (wasStopped || exhaustedRecovery)) {
@@ -2501,6 +2503,7 @@ export default function (pi: ExtensionAPI) {
     sandboxStartupOutput = "";
     clearVinciConfirmationGate();
     clearVinciFactDisclaimer();
+    setVinciQuestionAnswered(false);
     queuedUserInputs.length = 0;
     clearVinciAutomationStop();
     resetVinciMutationDigestObservation();
@@ -3237,7 +3240,8 @@ export default function (pi: ExtensionAPI) {
     if (state.variant === "normal" && state.mutationRevision === 0 && currentRequestIsQuestion(ctx)) {
       continueAfterTurn = false;
       setVinciContinuationPending(false);
-      requestVinciAutomationStop(recoverySummary, "verification");
+      // CLI-113: no automation stop — the task ends as answered (task-outcome), not as Blocked.
+      setVinciQuestionAnswered(true);
       const report = questionCheckReport(
         recoveryStatus,
         recoveryCommand || state.behavioralAttemptCommand,

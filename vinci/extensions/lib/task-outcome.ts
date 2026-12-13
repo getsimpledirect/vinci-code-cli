@@ -1,4 +1,5 @@
 import { vinciBlockedStatusLine } from "./blocked-status.ts";
+import { getVinciQuestionAnswered } from "./control.ts";
 import { formatDuration } from "./format-duration.ts";
 import { getVinciHardStop } from "./hard-stop.ts";
 import { isVinciPlanRefusal, isVinciRequiredOperation, vinciRequiredOperations, type VinciRequiredOperation } from "./required-operations.ts";
@@ -535,7 +536,12 @@ export function classifyVinciLocalTaskState(
   // remaining dishonesty is narrower and lives in the reason text below: claiming "no project
   // check was required" when the truth is "verification was off". Distinguishing changes that
   // NEEDED a check from ones that did not is tracked in #187.
-  if (verification.status === "failed") {
+  // CLI-113 (#361): a question answered with nothing changed, its check reported under the answer by
+  // verification, ends as answered: the project's failing or unconfirmed check is what the user asked
+  // about, not a task that stopped.
+  const answeredQuestion = getVinciQuestionAnswered() && changedFiles.length === 0 &&
+    verification.variant === "normal" && verification.mutationRevision === 0;
+  if (verification.status === "failed" && !answeredQuestion) {
     // An honest environmental blocker often EXPLAINS first and puts its "Blocked:" line later (the
     // recovery instruction asks for "a line starting with Blocked:"). Quote that line as the receipt
     // reason — the raw verification summary showed "Command exited with code 1" (the crashed runner)
@@ -544,7 +550,7 @@ export function classifyVinciLocalTaskState(
     if (blockedLine) return { state: "BLOCKED", reason: `Blocked: ${blockedLine[1].trim()}`.slice(0, 240) };
     return { state: "BLOCKED", reason: verification.summary || "The recorded verification failed." };
   }
-  if (incompleteBehavioralAttempt) {
+  if (incompleteBehavioralAttempt && !answeredQuestion) {
     return {
       state: "DONE_UNVERIFIED",
       reason:
@@ -583,6 +589,8 @@ export function classifyVinciLocalTaskState(
     state: "DONE",
     reason: verification.status === "passed"
       ? verification.summary || "The direct check passed."
+      : answeredQuestion
+        ? "Answered without changing anything; the project's check did not pass or was not confirmed."
       : changedFiles.length > 0
         ? vinciVerificationDisabled()
           // [#187] Three-way honesty under the off switch, read from the EXPLICIT warranted-fact

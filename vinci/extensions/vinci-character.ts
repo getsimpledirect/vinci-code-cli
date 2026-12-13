@@ -16,6 +16,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { getVinciAutomationStop, proposalConcernsDeclinedAction, vinciAutomaticMessage } from "./lib/control.ts";
 import { currentRequestForbidsEdits, NO_EDIT_STEER_LINE } from "./lib/grader.ts";
+import { currentRequestIsQuestion } from "./vinci-verification.ts";
 import { getVinciUiState, setVinciContinuationPending } from "./lib/ui-state.ts";
 
 const PASSIVE_PERMISSION_QUESTION =
@@ -376,7 +377,8 @@ export default function (pi: ExtensionAPI) {
     const unfinishedProgress = looksLikeUnfinishedProgress(part.text);
     if (!match && !unfinishedProgress) return undefined;
     // CLI-110: under a no-edit request an offer to change something stays the user's question.
-    if (match && forbidsEdits(ctx)) return undefined;
+    // CLI-113: so does it when the user only asked a question — a question alone never starts an edit.
+    if (match && (forbidsEdits(ctx) || (ctx !== undefined && currentRequestIsQuestion(ctx)))) return undefined;
     // CLI-111: an offer of an action the user declined in this task stays a question, and nothing
     // pushes the model to carry it out.
     if (proposalConcernsDeclinedAction(part.text)) return undefined;

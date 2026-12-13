@@ -8,6 +8,11 @@ export const VINCI_PLAN_FILE_REFUSAL = "Plan mode keeps plans in Vinci instead o
 export const VINCI_PLAN_HEADLESS_REFUSAL = "Plan mode kept the project unchanged; no approval UI is available.";
 export const VINCI_PLAN_CHANGE_REFUSAL = "Plan mode kept the project unchanged.";
 
+// CLI-113 (#361): vinci-scope's refusal of an edit in a question/advisory task. The user asked for no
+// change, so the refusal is the right outcome, not unfinished required work.
+export const VINCI_ADVISORY_REFUSAL =
+  "The user asked for an explanation, audit, plan, or recommendation—not an implementation. Keep this turn read-only and answer their question. Wait for an explicit action request such as 'implement it' before changing files.";
+
 export function isVinciPlanRefusal(text: string, details: unknown): boolean {
   return record(details)?.vinciBlocked === true &&
     [VINCI_PLAN_FILE_REFUSAL, VINCI_PLAN_HEADLESS_REFUSAL, VINCI_PLAN_CHANGE_REFUSAL].includes(text);
@@ -168,7 +173,7 @@ export function vinciRequiredOperations(
     call.shellWriteRedirect = operation.tool === "bash" && shellWriteRedirectToolCallIds?.has(message.toolCallId) === true && details?.vinciBlocked === true;
     if (call.ambiguous) {
       pending.set(operation.key, { ...operation, reason: `Required ${operation.tool} operation for "${boundedReason(operation.target)}" has conflicting tool results.` });
-    } else if (isVinciPlanRefusal(text, details)) {
+    } else if (isVinciPlanRefusal(text, details) || (details?.vinciBlocked === true && text === VINCI_ADVISORY_REFUSAL)) {
       if (call.pendingBefore) pending.set(operation.key, call.pendingBefore);
       else pending.delete(operation.key);
     } else if ((operation.tool === "write" || operation.tool === "edit") &&

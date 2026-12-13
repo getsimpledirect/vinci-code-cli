@@ -31,7 +31,8 @@ import { Type } from "typebox";
 import { canonicalVinciClass } from "./lib/vinci-class.ts";
 import { sanitizePlainInline, sanitizePlainText, vinciPlainPresentation } from "./lib/cli-presentation.ts";
 import { getVinciConfirmationGates, recordVinciDeclinedAction, resetVinciDeclinedActions, vinciDeclinedNotice } from "./lib/control.ts";
-import { RESUME_PROMPT } from "./lib/grader.ts";
+import { RESUME_PROMPT, requestIsClearlyQuestionOnly } from "./lib/grader.ts";
+import { VINCI_ADVISORY_REFUSAL } from "./lib/required-operations.ts";
 import {
   type AskOption,
   chosenLabels,
@@ -631,7 +632,9 @@ export default function (pi: ExtensionAPI) {
       }
       const selection = resolveNumberedSelection(event.text, latestAssistantText(ctx));
       task = selection?.task ?? event.text;
-      taskIsAdvisory = selection ? false : isAdvisoryRequest(event.text);
+      // CLI-113: a message that is clearly only a question is read-only too (the strict test: refusing an
+      // edit the user asked for is worse than an answer that offers the edit).
+      taskIsAdvisory = selection ? false : isAdvisoryRequest(event.text) || requestIsClearlyQuestionOnly(event.text);
       approved.clear();
       // CLI-111: declines follow this task boundary; a follow-up or amendment (above) keeps them, as does a bare continue.
       if (!RESUME_PROMPT.test(event.text)) resetVinciDeclinedActions();
@@ -665,8 +668,7 @@ export default function (pi: ExtensionAPI) {
     if ((event.toolName === "write" || event.toolName === "edit") && taskIsAdvisory) {
       return {
         block: true,
-        reason:
-          "The user asked for an explanation, audit, plan, or recommendation—not an implementation. Keep this turn read-only and answer their question. Wait for an explicit action request such as 'implement it' before changing files.",
+        reason: VINCI_ADVISORY_REFUSAL,
       };
     }
 

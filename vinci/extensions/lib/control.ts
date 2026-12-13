@@ -62,6 +62,22 @@ const gateStore = gateGlobal[GATE_STORE_KEY] ?? { actions: [] };
 if (!Array.isArray(gateStore.actions)) gateStore.actions = [];
 gateGlobal[GATE_STORE_KEY] = gateStore;
 
+// CLI-113 (#361): verification reported a failing/unconfirmed check under the answer to a question and
+// changed nothing. The task outcome then follows the answer, not the check. Cleared on a new task.
+const QUESTION_KEY = "__vinciQuestionAnsweredStore" as const;
+type VinciQuestionGlobal = typeof globalThis & { [QUESTION_KEY]?: { answered: boolean } };
+const questionGlobal = globalThis as VinciQuestionGlobal;
+const questionStore = questionGlobal[QUESTION_KEY] ?? { answered: false };
+questionGlobal[QUESTION_KEY] = questionStore;
+
+export function setVinciQuestionAnswered(answered: boolean): void {
+  questionStore.answered = answered;
+}
+
+export function getVinciQuestionAnswered(): boolean {
+  return questionStore.answered;
+}
+
 export function recordVinciConfirmationGate(action: string): void {
   const clean = action.replace(/[\r\n\t]+/g, " ").replace(/\s+/g, " ").trim();
   if (clean && !gateStore.actions.includes(clean)) gateStore.actions.push(clean);
