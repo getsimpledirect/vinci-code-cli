@@ -246,6 +246,23 @@ describe("Issue #342 B1: read-only allowlist and failed-read block", () => {
 		expect((await f.call("bash", failingCat))?.block).toBe(true);
 	});
 
+	it("(1a-ctx) a render without a context does not throw, collapsed or expanded", () => {
+		vi.stubEnv("VINCI_CODE", "1");
+		initTheme("dark");
+		let lsRenderer: ToolDefinition["renderResult"];
+		renderExtension({
+			registerTool(def: ToolDefinition) {
+				if (def.name === "ls") lsRenderer = def.renderResult;
+			},
+			on() {},
+		} as never);
+		const result = { content: [{ type: "text", text: "a.txt\nb.txt" }], details: {} } as never;
+		for (const expanded of [false, true]) {
+			const rendered = lsRenderer!(result, { expanded, isPartial: false }, theme, undefined as never);
+			expect(stripAnsi(rendered.render(120).join("\n"))).toContain(expanded ? "a.txt" : "2 items");
+		}
+	});
+
 	it("(1a) displays the real failure category for a failed bash call in collapsed and expanded views", () => {
 		vi.stubEnv("VINCI_CODE", "1");
 		initTheme("dark");

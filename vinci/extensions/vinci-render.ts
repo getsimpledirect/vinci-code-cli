@@ -489,6 +489,7 @@ function friendly(
     // run of commands reads as a tight, scannable list — not a wall. Expanded (ctrl+o) → full native.
     // biome-ignore lint/suspicious/noExplicitAny: native renderer signature varies by version.
     renderResult: ((result: any, options: any, thm: any, context: any) => {
+      context ??= {}; // a caller without a render context gets the plain rendering, never a throw
       if (!context.isError && (name === "edit" || name === "write")) {
         const maxLines = options?.expanded ? 2_000 : 8;
         const preview = name === "edit"
@@ -516,7 +517,7 @@ function friendly(
         if (!nativeResult) return new Text("", 0, 0);
         // Only a component the native renderer made itself is handed back to it; a missing one or our
         // collapsed summary Text (which crashes the native bash renderer) is not.
-        const last = nativeComponents.has(context.lastComponent) ? context.lastComponent : undefined;
+        const last = nativeComponents.has(context?.lastComponent) ? context?.lastComponent : undefined;
         const rendered = nativeResult(maskResult(result), options, thm, { ...context, lastComponent: last });
         if (rendered && typeof rendered === "object") nativeComponents.add(rendered);
         return rendered;

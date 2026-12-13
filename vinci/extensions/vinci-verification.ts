@@ -2570,7 +2570,8 @@ export default function (pi: ExtensionAPI) {
     const wasStopped = getVinciAutomationStop().stopped;
     // A prompt typed while a run streams is queued; the stop stays until that prompt is delivered.
     if (event.streamingBehavior) {
-      if (event.text.trim()) queuedUserInputs.push({ text: event.text, wasStopped });
+      // Stored trimmed: delivery is matched on trimmed text, and the stop is released on that match.
+      if (event.text.trim()) queuedUserInputs.push({ text: event.text.trim(), wasStopped });
       return;
     }
     // "continue" after a kill+resume is a CONTINUATION, not a new task: resetting here wiped the
@@ -2582,7 +2583,7 @@ export default function (pi: ExtensionAPI) {
   pi.on("message_start", async (event, ctx) => {
     if (event.message.role !== "user" || queuedUserInputs.length === 0) return;
     const text = userMessageText(event.message.content);
-    const index = queuedUserInputs.findIndex((queued) => queued.text === text);
+    const index = queuedUserInputs.findIndex((queued) => queued.text === text.trim());
     if (index === -1) return;
     const [queued] = queuedUserInputs.splice(index, 1);
     const wasStopped = queued.wasStopped || getVinciAutomationStop().stopped;
