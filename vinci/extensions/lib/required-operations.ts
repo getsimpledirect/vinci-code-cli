@@ -1,4 +1,4 @@
-import { resolve } from "node:path";
+import { basename, isAbsolute, relative, resolve } from "node:path";
 import { createHash } from "node:crypto";
 
 const BWRAP_STARTUP_DENIAL_LINE =
@@ -32,6 +32,62 @@ export function vinciRecoveredMutationRefusal(tool: string, input: unknown): str
 
 function boundedReason(reason: string): string {
   return reason.replace(/\s+/g, " ").trim().slice(0, 200);
+}
+
+const USER_REFUSAL_PATTERNS = [
+  /^The user kept this in scope\b/i,
+  /^Changing .+ is outside the numbered item the user selected\b/i,
+  /^The user says changing .+ is out of scope\b/i,
+  /^Blocked\s*[—-]\s*(?:the user|you) declined\b/i,
+];
+const USER_CLARIFY_PATTERNS = [
+  /^The user wants to weigh in before you\b/i,
+  /^The user selected only\b/i,
+];
+const USER_SCOPE_PAUSE_PATTERN = /^You've changed \d+ files — a lot for this request\b/i;
+
+function displayRefusalTarget(tool: string, target: string, cwd: string): string {
+  if (tool === "bash") {
+    const clean = target
+      .replace(/\s+/g, " ")
+      .trim()
+      .replace(/^cd\s+(?:"[^"]*"|'[^']*'|[^\s&]+)\s*&&\s*/, "");
+    return clean.length > 80 ? `${clean.slice(0, 77)}...` : clean;
+  }
+  const rel = isAbsolute(target) ? relative(cwd, target) : target;
+  const display = rel && !rel.startsWith("..") && !isAbsolute(rel) ? rel : target;
+  const clean = display.replace(/\s+/g, " ").trim();
+  if (clean.length <= 80) return clean;
+  const name = basename(clean);
+  return name.length <= 80 ? name : `${name.slice(0, 77)}...`;
+}
+
+/**
+ * Turn a user-refused or user-paused guard/scope block into one plain closing-box sentence
+ * without exposing instructions written for the model (CLI-116).
+ */
+function userRefusalOperationReason(
+  tool: string,
+  target: string,
+  text: string,
+  details: Record<string, unknown> | undefined,
+  cwd: string,
+): string | undefined {
+  if (details?.vinciBlocked !== true) return undefined;
+  const firstLine = text.split(/\r?\n/).find((line) => line.trim())?.trim() ?? "";
+  if (!firstLine) return undefined;
+  const verb = tool === "bash" ? "run" : tool === "write" ? "write" : tool === "edit" ? "change" : "read";
+  const shortTarget = displayRefusalTarget(tool, target, cwd);
+  if (USER_REFUSAL_PATTERNS.some((pattern) => pattern.test(firstLine))) {
+    return `Did not ${verb} \`${shortTarget}\` because you said no.`;
+  }
+  if (USER_CLARIFY_PATTERNS.some((pattern) => pattern.test(firstLine))) {
+    return `Did not ${verb} \`${shortTarget}\` because you asked to explain first.`;
+  }
+  if (USER_SCOPE_PAUSE_PATTERN.test(firstLine)) {
+    return `Did not ${verb} \`${shortTarget}\` because you paused to check the scope.`;
+  }
+  return undefined;
 }
 
 /** Unfinished work for one request. Optional on older saved outcomes. */
@@ -183,7 +239,13 @@ export function vinciRequiredOperations(
       if (call.pendingBefore) pending.set(operation.key, call.pendingBefore);
       else pending.delete(operation.key);
     } else if (failed) {
-      pending.set(operation.key, { ...operation, reason: `Required ${operation.tool} operation for "${boundedReason(operation.target)}" failed: ${boundedReason(text.split(/\r?\n/).find((line) => line.trim()) || "the tool refused or failed before completion")}` });
+      const userReason = userRefusalOperationReason(operation.tool, operation.target, text, details, cwd);
+      pending.set(operation.key, {
+        ...operation,
+        reason:
+          userReason ??
+          `Required ${operation.tool} operation for "${boundedReason(operation.target)}" failed: ${boundedReason(text.split(/\r?\n/).find((line) => line.trim()) || "the tool refused or failed before completion")}`,
+      });
     } else if (success) {
       pending.delete(operation.key);
     }

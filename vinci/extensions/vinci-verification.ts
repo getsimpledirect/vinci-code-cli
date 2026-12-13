@@ -1787,9 +1787,16 @@ function recoveryMessage(
     : `I haven’t changed anything yet — running ${check}${directory} to see where things stand.`;
 }
 
+function isPipedCheckCommand(command: string): boolean {
+  if (!command) return false;
+  const tokens = shellTokens(command);
+  if (!tokens) return /(?:^|[^|])\|(?!\|)/.test(command);
+  return tokens.some((token) => token.kind === "operator" && token.value === "|");
+}
+
 // CLI-112 (#360): a question the scope extension keeps read-only (it blocks edits for it), answered
 // with no change made. The check is reported under the model's answer; nothing is repaired.
-function questionCheckReport(
+export function questionCheckReport(
   status: "stale" | "failed",
   command: string,
   summary: string,
@@ -1797,7 +1804,14 @@ function questionCheckReport(
   sessionCwd: string,
 ): string {
   const check = `The project’s check${command ? ` (${shortCommand(command)})${commandDirectorySuffix(commandCwd, sessionCwd)}` : ""}`;
-  if (status === "stale") return `${check} didn’t give a result I could confirm, so I can’t say whether it passes. I haven’t changed anything.`;
+  if (status === "stale") {
+    // CLI-116: when the check ran through a pipe, explain why its exit status could not be
+    // confirmed so it reads naturally right under an answer that says the check fails.
+    if (isPipedCheckCommand(command) || (!command && /piped\b.*hide its exit code/i.test(summary))) {
+      return `${check} didn’t give a result I could confirm — the check was piped, so its exit code was hidden. I haven’t changed anything.`;
+    }
+    return `${check} didn’t give a result I could confirm, so I can’t say whether it passes. I haven’t changed anything.`;
+  }
   const evidence = summary ? ` What the check last reported: ${redactSecrets(summary)}` : "";
   return `${check} is not passing; I haven’t changed anything.${evidence}`;
 }

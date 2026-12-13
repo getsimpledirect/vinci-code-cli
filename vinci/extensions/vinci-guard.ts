@@ -3474,7 +3474,7 @@ export default function (pi: ExtensionAPI) {
         if (!ok) {
           ctx.ui.notify("Kept your secrets out of git.", "info");
           const declined = `Blocked — the user declined to commit secret files (leak risk).${swept.length ? ` Add ${swept.join(", ")} to .gitignore first.` : " Add them to .gitignore instead."}`;
-          recordFinalizationRefusal(ctx, "guard", cmd, declined);
+          recordFinalizationRefusal(ctx, "guard", cmd, "Blocked — you declined to commit secret files.");
           return { block: true, reason: declined };
         }
         return commitPendingGrants();
