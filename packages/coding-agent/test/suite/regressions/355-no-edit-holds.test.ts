@@ -424,6 +424,8 @@ describe("Issue #355: plain no-edit words hold", () => {
 		expect(requestTextForbidsEdits("the log says 'don't change any files'")).toBe(false);
 		expect(requestTextForbidsEdits("the log says ‘don’t change any files’")).toBe(false);
 		expect(requestTextForbidsEdits("Do not change files; read the docs and write nothing")).toBe(true);
+		expect(requestTextForbidsEdits("Do not change files. Could you write no files?")).toBe(true);
+		expect(requestTextForbidsEdits("Do not edit files. Could you make it clear why this fails?")).toBe(true);
 		expect(requestTextForbidsEdits("Do not change files; read the docs and write a summary")).toBe(false);
 
 		const editInput = { path: "sub/tracked.js", edits: [{ oldText: "never-there", newText: "a + b" }] };

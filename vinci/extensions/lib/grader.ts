@@ -170,13 +170,13 @@ const QUESTION_CLAUSE =
 
 function plainNoEditRequest(prose: string): boolean {
 	if (!PLAIN_NO_EDIT.some((pattern) => pattern.test(prose))) return false;
-	const clauses = prose
+	const affirmative = prose
 		.replace(/[\w-]*(?:[\\/.][\w-]+)+[\\/]?|[\w-]+[\\/]/g, " ")
 		.replace(/\b(?:do not|don['’]?t|never|not|no|without)\b.*?(?=\b(?:but|and|then|instead|just)\b|[.;:!?,\n]|$)/gim, " ")
-		.split(/(?<=[.;:!?\n])/);
-	return !clauses.some(
-		(clause) => POLITE_EDIT.test(clause) || (!QUESTION_CLAUSE.test(clause) && POSITIVE_EDIT.test(clause)),
-	);
+		.split(/(?<=[.;:!?\n])/)
+		.filter((clause) => !QUESTION_CLAUSE.test(clause))
+		.join(" ");
+	return !POSITIVE_EDIT.test(affirmative);
 }
 
 // CLI-112 (#360): a question alone never starts a repair. "Can/could/would/will you … <edit verb>" or
