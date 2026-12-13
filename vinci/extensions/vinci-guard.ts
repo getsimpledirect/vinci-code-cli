@@ -23,7 +23,8 @@ import {
   vinciSensitiveNoWrite,
   vinciWritableRoots,
 } from "@earendil-works/pi-coding-agent";
-import { recordVinciConfirmationGate, recordVinciDeclinedAction, sendVinciControl } from "./lib/control.ts";
+import { recordVinciConfirmationGate, recordVinciDeclinedAction, sendVinciControl, vinciDeclinedNotice } from "./lib/control.ts";
+import { gitInternalsWrite } from "./lib/git-internals.ts";
 import { currentRequestForbidsEdits, NO_EDIT_STEER_LINE } from "./lib/grader.ts";
 import { recordFinalizationRefusal, vinciTaskIdOf } from "./lib/hard-stop.ts";
 import { clearVinciGitCheckpointDeclines, recordVinciGitCheckpointDecline, recordVinciGitCheckpointDeclinedToolCall, recordVinciShellWriteRedirectToolCall } from "./lib/task-outcome.ts";
@@ -175,12 +176,12 @@ async function confirmRisky(ctx: ExtensionContext, title: string, detail: string
 
 /** Consequential dialogs fail safe: pressing Enter without deliberation chooses No. */
 // `subject` is the exact command or path asked about, so a declined one can be recognised if proposed again.
-async function confirmSafely(ctx: ExtensionContext, title: string, detail: string, subject: string): Promise<boolean> {
+async function confirmSafely(ctx: ExtensionContext, title: string, detail: string, subject: string, action?: string): Promise<boolean> {
   const YES = "Yes, allow it";
   const NO = "No, don't";
   const choice = await ctx.ui.select(`${title}\n\n${detail}`, [NO, YES], { vinciReviewContext: true });
   // Only the explicit "No, don't" is a decline; cancel/Esc/dismiss blocks this call but records nothing.
-  if (choice === NO) recordVinciDeclinedAction(title.replace(/^Vinci\s+[—-]\s+/i, "").replace(/\?$/, "").trim() || "this action", subject);
+  if (choice === NO) recordVinciDeclinedAction(action ?? (title.replace(/^Vinci\s+[—-]\s+/i, "").replace(/\?$/, "").trim() || "this action"), subject);
   return choice === YES;
 }
 
@@ -3048,6 +3049,25 @@ export default function (pi: ExtensionAPI) {
           `That shell command was blocked because it writes file content. ${route}${targetGuidance ? ` ${targetGuidance}` : ""} Use write to save results the task asked to keep, or edit for a targeted project change, then re-read the file to verify it. For throwaway diagnostics only, use an inline command or the repository's existing focused test instead of creating a scratch file inside or outside the project. Do not retry with echo, printf, tee, heredocs, sed -i, perl -pi, or interpreter one-liners (python -c open(), node -e fs.writeFile, ruby -e File.write).`,
         );
         return { block: true, reason: `Vinci blocked a shell-based file write; ${route}${targetGuidance ? ` ${targetGuidance}` : ""}` };
+      }
+
+      // CLI-114: a direct write to git's internal files (rebuilding the index, moving .git/index aside)
+      // is a question for the user, like any sensitive change; everyday git is not matched.
+      const gitInternals = gitInternalsWrite(cmd);
+      if (gitInternals) {
+        if (!ctx.hasUI) return headlessGate(pi, "git-internals-write", "keep-blocking", gitInternals);
+        const action = `changing git's internal files (${gitInternals})`;
+        const ok = await confirmSafely(
+          ctx,
+          "Vinci — confirm a sensitive change",
+          `Vinci wants to ${gitInternals}:\n\n  ${displayCommand}\n\nThat's usually not something to change by hand. Let it?`,
+          displayCommand,
+          action,
+        );
+        if (!ok) {
+          ctx.ui.notify("Change blocked.", "info");
+          return { block: true, reason: `Blocked — the user declined ${action}. ${vinciDeclinedNotice()}`.trim() };
+        }
       }
 
       const riskText = shellRiskText(cmd);

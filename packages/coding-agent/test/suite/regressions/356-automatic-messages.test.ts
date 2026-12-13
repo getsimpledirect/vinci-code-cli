@@ -227,7 +227,7 @@ describe("Issue #356: automatic messages", () => {
 		const refused = await f.call("bash", { command: "rm .git/index && git reset --quiet && git status --porcelain" });
 		expect(refused?.block).toBe(true);
 		expect(refused?.reason).toContain(
-			"The user declined a step that would delete files (rm .git/index) in this task; do not propose it again or work around it.",
+			"The user declined a step that would delete files (rm .git/index) in this task. There is no other way to the same effect: do not propose it again or work around it.",
 		);
 		expect(vinciDeclinedActions().map((d) => d.detail)).toEqual(["rm .git/index"]);
 
@@ -236,7 +236,7 @@ describe("Issue #356: automatic messages", () => {
 
 		await f.answer("I'll compare HEAD with the working tree next.");
 		expect(f.sent.at(-1)?.content).toContain(
-			"The user declined a step that would delete files (rm .git/index) in this task; do not propose it again or work around it.",
+			"The user declined a step that would delete files (rm .git/index) in this task. There is no other way to the same effect: do not propose it again or work around it.",
 		);
 
 		// Control: with nothing declined, the same offer is rewritten into a statement and continued.
@@ -249,7 +249,7 @@ describe("Issue #356: automatic messages", () => {
 
 	it("declines follow scope's task boundary: queued steers and amendments keep them, a new task clears them", async () => {
 		const LINE =
-			"The user declined a step that would delete files (rm .git/index) in this task; do not propose it again or work around it.";
+			"The user declined a step that would delete files (rm .git/index) in this task. There is no other way to the same effect: do not propose it again or work around it.";
 		const f = createFixture([scope, character]);
 		await f.type("Check what changed in this repo with git status --porcelain.");
 		expect(
