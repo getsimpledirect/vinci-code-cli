@@ -385,8 +385,8 @@ export function bashIntent(command: string): string {
   }
 }
 
-/** Why a bash call failed, in a few words, for the collapsed row; undefined when nothing specific is known. */
-export function bashFailureCategory(result: unknown, text: string): string | undefined {
+/** Why a guard paused a tool call, in a few words, for the collapsed row; undefined when not guard/sandbox-refused. */
+function guardFailureCategory(result: unknown, text: string): string | undefined {
   const details = (result as { details?: { vinciBlocked?: unknown; sandboxDenied?: unknown } } | undefined)?.details;
   if (details?.vinciBlocked === true) {
     // The interactive row replaces a guard's reason with "Vinci paused this action before it ran. (<category>)".
@@ -394,6 +394,13 @@ export function bashFailureCategory(result: unknown, text: string): string | und
     return tagged?.[1] ?? vinciBlockCategory(text) ?? "paused by guard";
   }
   if (details?.sandboxDenied === true) return "sandbox denied";
+  return undefined;
+}
+
+/** Why a bash call failed, in a few words, for the collapsed row; undefined when nothing specific is known. */
+export function bashFailureCategory(result: unknown, text: string): string | undefined {
+  const guard = guardFailureCategory(result, text);
+  if (guard) return guard;
   if (/not a git repository/i.test(text)) return "not a git repository";
   if (/Operation not permitted|Permission denied|\b(?:EACCES|EPERM)\b/i.test(text)) return "permission denied";
   if (/command not found/i.test(text)) return "command not found";
@@ -526,7 +533,11 @@ function friendly(
       const text = parts.filter((c: any) => c?.type === "text").map((c: any) => String(c?.text ?? "")).join("\n");
       const n = text.trim() ? text.split("\n").filter((l: string) => l.trim()).length : 0;
       // Errors teach the affordance right where it matters; successes get plain words, not "lines".
-      const category = context.isError && name === "bash" ? bashFailureCategory(result, text) : undefined;
+      const category = context.isError
+        ? name === "bash"
+          ? bashFailureCategory(result, text)
+          : guardFailureCategory(result, text)
+        : undefined;
       const summary = context.isError
         ? `didn't work${category ? ` (${category})` : ""} · ctrl+o to see why`
         : summarize
