@@ -4,7 +4,11 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { clearVinciAutomationStop, requestVinciAutomationStop } from "../../../../../vinci/extensions/lib/control.ts";
+import {
+	clearVinciAutomationStop,
+	requestVinciAutomationStop,
+	VINCI_AUTOMATIC_MARKER,
+} from "../../../../../vinci/extensions/lib/control.ts";
 import { currentRequestForbidsEdits, NO_EDIT_STEER_LINE } from "../../../../../vinci/extensions/lib/grader.ts";
 import { clearVinciHardStop } from "../../../../../vinci/extensions/lib/hard-stop.ts";
 import { resetVinciSourceOwnership } from "../../../../../vinci/extensions/lib/source-ownership-state.ts";
@@ -289,7 +293,7 @@ describe("Issue #355: plain no-edit words hold", () => {
 		recordVinciMutation();
 		await stale.answer("I edited the file.");
 		expect(stale.sent.at(-1)?.content).toBe(
-			`Call rerun_check to replay the recorded check and report its result. ${NO_EDIT_STEER_LINE}`,
+			`${VINCI_AUTOMATIC_MARKER}\nCall rerun_check to replay the recorded check and report its result. ${NO_EDIT_STEER_LINE}`,
 		);
 
 		resetVinciVerificationState();

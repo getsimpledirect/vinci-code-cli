@@ -16,7 +16,7 @@ import { basename } from "node:path";
 import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
-import { getVinciAutomationStop, sendVinciControl } from "./lib/control.ts";
+import { getVinciAutomationStop, sendVinciControl, vinciAutomaticMessage } from "./lib/control.ts";
 import { VINCI_PLAN_FILE_REFUSAL, VINCI_PLAN_HEADLESS_REFUSAL, VINCI_PLAN_CHANGE_REFUSAL } from "./lib/required-operations.ts";
 import { setVinciMode, type VinciMode } from "./lib/ui-state.ts";
 
@@ -287,9 +287,9 @@ export default function (pi: ExtensionAPI) {
       {
         customType: "vinci-plan-continue",
         display: false,
-        content: finalRecovery
+        content: vinciAutomaticMessage(finalRecovery
           ? "Planning is still unfinished. Use the evidence already gathered and call present_plan now, or ask one specific question if a material decision truly blocks the plan."
-          : "Continue the read-only planning work now without waiting for the user to say continue. Do the next focused inspection, synthesize courses and infrastructure into one concrete plan, and call present_plan when it is ready.",
+          : "Continue the read-only planning work now without waiting for the user to say continue. Do the next focused inspection, synthesize courses and infrastructure into one concrete plan, and call present_plan when it is ready."),
       },
       { deliverAs: "followUp" },
     );

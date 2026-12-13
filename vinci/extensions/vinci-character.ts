@@ -14,7 +14,7 @@
  */
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
-import { getVinciAutomationStop } from "./lib/control.ts";
+import { getVinciAutomationStop, proposalConcernsDeclinedAction, vinciAutomaticMessage } from "./lib/control.ts";
 import { currentRequestForbidsEdits, NO_EDIT_STEER_LINE } from "./lib/grader.ts";
 import { getVinciUiState, setVinciContinuationPending } from "./lib/ui-state.ts";
 
@@ -377,6 +377,9 @@ export default function (pi: ExtensionAPI) {
     if (!match && !unfinishedProgress) return undefined;
     // CLI-110: under a no-edit request an offer to change something stays the user's question.
     if (match && forbidsEdits(ctx)) return undefined;
+    // CLI-111: an offer of an action the user declined in this task stays a question, and nothing
+    // pushes the model to carry it out.
+    if (proposalConcernsDeclinedAction(part.text)) return undefined;
 
     goalContinues++;
     const state = getVinciUiState();
@@ -398,9 +401,10 @@ export default function (pi: ExtensionAPI) {
       {
         customType: "vinci-goal-continue",
         display: false,
-        content:
+        content: vinciAutomaticMessage(
           "You ended after describing the next action without doing it. Execute that action now; call the next tool if one is needed, then keep working toward a concrete result. Do not send another progress-only turn or wait for the user to say continue." +
           (forbidsEdits(ctx) ? ` ${NO_EDIT_STEER_LINE}` : ""),
+        ),
       },
       { deliverAs: "followUp" },
     );

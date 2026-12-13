@@ -9,6 +9,7 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { type ExtensionAPI, vinciMaskSecrets } from "@earendil-works/pi-coding-agent";
+import { vinciAutomaticMessage } from "./lib/control.ts";
 
 const MAX_ENTRIES = 20;
 const MAX_ENTRY_LENGTH = 180;
@@ -161,9 +162,10 @@ export default function (pi: ExtensionAPI) {
       message: {
         customType: "vinci-workspace-grounding",
         display: false,
-        content:
+        content: vinciAutomaticMessage(
           `${identity}${snapshot ? `\n\n${snapshot}` : ""}${diff ? `\n\n${diff}` : ""}` +
-          `\n\nRequired first grounding step: ${firstAction}`,
+            `\n\nRequired first grounding step: ${firstAction}`,
+        ),
       },
     };
   });

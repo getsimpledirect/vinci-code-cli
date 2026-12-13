@@ -22,6 +22,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { lstatSync, mkdirSync, readFileSync, readlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { vinciAutomaticMessage } from "./lib/control.ts";
 import { formatDuration } from "./lib/format-duration.ts";
 import { shortPath } from "./vinci-header.ts";
 import {
@@ -2298,7 +2299,7 @@ export function finalizeHelper(
       pi.sendMessage<AgentResult & { deliveryId: string }>(
         {
           customType: "vinci-crew-result",
-          content: formatAgentResult(h.result, Boolean(h.error || h.stoppedUnfinished)),
+          content: vinciAutomaticMessage(formatAgentResult(h.result, Boolean(h.error || h.stoppedUnfinished))),
           display: false,
           details: { ...h.result, deliveryId: h.deliveryId },
         },

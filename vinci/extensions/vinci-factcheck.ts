@@ -14,7 +14,7 @@
 
 import { classifyCompletionResult, complete, type AssistantMessage, type UserMessage } from "@earendil-works/pi-ai/compat";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { getVinciAutomationStop, recordVinciFactDisclaimer } from "./lib/control.ts";
+import { getVinciAutomationStop, recordVinciFactDisclaimer, vinciAutomaticMessage } from "./lib/control.ts";
 import { setVinciContinuationPending } from "./lib/ui-state.ts";
 import {
   installVinciUsageAccumulator,
@@ -537,7 +537,7 @@ export default function (pi: ExtensionAPI) {
       {
         customType: "vinci-fact-grounding-recovery",
         display: false,
-        content,
+        content: vinciAutomaticMessage(content),
       },
       { deliverAs: "followUp" },
     );

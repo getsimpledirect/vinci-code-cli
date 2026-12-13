@@ -23,7 +23,7 @@ import {
   vinciSensitiveNoWrite,
   vinciWritableRoots,
 } from "@earendil-works/pi-coding-agent";
-import { recordVinciConfirmationGate, sendVinciControl } from "./lib/control.ts";
+import { recordVinciConfirmationGate, recordVinciDeclinedAction, sendVinciControl } from "./lib/control.ts";
 import { currentRequestForbidsEdits, NO_EDIT_STEER_LINE } from "./lib/grader.ts";
 import { recordFinalizationRefusal, vinciTaskIdOf } from "./lib/hard-stop.ts";
 import { clearVinciGitCheckpointDeclines, recordVinciGitCheckpointDecline, recordVinciGitCheckpointDeclinedToolCall, recordVinciShellWriteRedirectToolCall } from "./lib/task-outcome.ts";
@@ -168,6 +168,7 @@ async function confirmRisky(ctx: ExtensionContext, title: string, detail: string
     pendingGrants.push(c);
     return true;
   }
+  if (choice !== YES) recordVinciDeclinedAction("running this command", c);
   return choice === YES;
 }
 
@@ -175,7 +176,9 @@ async function confirmRisky(ctx: ExtensionContext, title: string, detail: string
 async function confirmSafely(ctx: ExtensionContext, title: string, detail: string): Promise<boolean> {
   const YES = "Yes, allow it";
   const NO = "No, don't";
-  return (await ctx.ui.select(`${title}\n\n${detail}`, [NO, YES], { vinciReviewContext: true })) === YES;
+  const allowed = (await ctx.ui.select(`${title}\n\n${detail}`, [NO, YES], { vinciReviewContext: true })) === YES;
+  if (!allowed) recordVinciDeclinedAction(title.replace(/^Vinci wants to\s+/i, "").trim() || "this action");
+  return allowed;
 }
 
 /** rm with BOTH a recursive and a force flag (any order, combined like -rf or separate). */

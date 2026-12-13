@@ -17,7 +17,7 @@ import { Type } from "typebox";
 // [verification system] auto-run the independent grader when the plan is marked all-done — trust the
 // check, not the claim. See lib/grader.ts and vinci/docs/verification.md.
 import { captureReviewRequest, currentRequestForbidsEdits, gradeChanges, NO_EDIT_STEER_LINE } from "./lib/grader.ts";
-import { getVinciAutomationStop, sendVinciControl } from "./lib/control.ts";
+import { getVinciAutomationStop, sendVinciControl, vinciAutomaticMessage } from "./lib/control.ts";
 import { clearVinciHardStop, getVinciHardStop, recordVinciHardStop, refuseFinalization, vinciTaskIdOf } from "./lib/hard-stop.ts";
 import { isVinciFinalizationCommand, isVinciUnattended } from "./lib/unattended.ts";
 import { getVinciUiState, setVinciPlan } from "./lib/ui-state.ts";
@@ -484,8 +484,8 @@ export default function (pi: ExtensionAPI, gradePlan: GradePlan = gradeChanges) 
           {
             customType: "vinci-plan-stalled",
             display: false,
-            content:
-              "Automatic continuation is paused: the plan still shows open steps, but your replies are not advancing them. Reconcile the plan now with the todo tool — mark steps that are finished or that the user cancelled as done — or ask the user one specific question.",
+            content: vinciAutomaticMessage(
+              "Automatic continuation is paused: the plan still shows open steps, but your replies are not advancing them. Reconcile the plan now with the todo tool — mark steps that are finished or that the user cancelled as done — or ask the user one specific question."),
           },
           { deliverAs: "followUp" },
         );
@@ -501,9 +501,9 @@ export default function (pi: ExtensionAPI, gradePlan: GradePlan = gradeChanges) 
       {
         customType: "vinci-plan-auto-continue",
         display: false,
-        content: finalRecovery
+        content: vinciAutomaticMessage(finalRecovery
           ? `The approved plan is still unfinished${current ? ` at "${current.title}"` : ""}. Finish it now, or ask the user one specific question if a real decision blocks you.`
-          : `Keep working on the approved plan${current ? `, starting with "${current.title}"` : ""}. Do not wait for the user to say continue. Stop only when the work is complete or you need a specific answer from them.`,
+          : `Keep working on the approved plan${current ? `, starting with "${current.title}"` : ""}. Do not wait for the user to say continue. Stop only when the work is complete or you need a specific answer from them.`),
       },
       { deliverAs: "followUp" },
     );
