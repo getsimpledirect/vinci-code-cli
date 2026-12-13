@@ -1,7 +1,7 @@
 import { access, chmod, realpath, symlink } from "node:fs/promises";
 import { delimiter, join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { NodeExecutionEnv } from "../../src/harness/env/nodejs.ts";
+import { findBashOnPathForTests, NodeExecutionEnv } from "../../src/harness/env/nodejs.ts";
 import { FileError, getOrThrow } from "../../src/harness/types.ts";
 import { executeShellWithCapture } from "../../src/harness/utils/shell-output.ts";
 import { createTempDir } from "./session-test-utils.ts";
@@ -199,6 +199,25 @@ describe("NodeExecutionEnv", () => {
 			}),
 		);
 		expect(result).toEqual({ stdout: `${await realpath(root)}:ok`, stderr: "", exitCode: 0 });
+	});
+
+	it("finds an executable bash by scanning PATH when `which` is absent, and skips a non-executable one", async () => {
+		if (process.platform === "win32") return;
+		const root = await realpath(createTempDir());
+		const fakeBash = join(root, "bash");
+		getOrThrow(await new NodeExecutionEnv({ cwd: root }).writeFile("bash", "#!/bin/sh\nexit 0\n"));
+		const originalPath = process.env.PATH;
+		try {
+			// PATH holds only the temp dir, so `which` cannot be spawned and the lookup scans PATH itself.
+			process.env.PATH = root;
+			await chmod(fakeBash, 0o755);
+			expect(await findBashOnPathForTests()).toBe(fakeBash);
+			// Non-executable control: the same file without the execute bit is skipped.
+			await chmod(fakeBash, 0o644);
+			expect(await findBashOnPathForTests()).toBeNull();
+		} finally {
+			process.env.PATH = originalPath;
+		}
 	});
 
 	it("uses stdin command transport for legacy WSL bash paths", async () => {

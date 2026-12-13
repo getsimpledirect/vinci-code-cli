@@ -328,6 +328,8 @@ export {
 	type ProjectTrustStoreEntry,
 	type ProjectTrustUpdate,
 } from "./core/trust-manager.ts";
+// [vinci] the one guard-block category table, shared by the tool row and the vinci-render bash summary.
+export { vinciBlockCategory } from "./core/vinci-block-category.ts";
 // [vinci] shared grader core (verification system) — the SINGLE check used by both the core turn-end
 // enforcement and the vinci-review/vinci-todo extensions. See vinci/docs/verification.md.
 export {

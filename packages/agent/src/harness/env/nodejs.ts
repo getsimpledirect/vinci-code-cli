@@ -183,6 +183,11 @@ async function findBashOnPath(): Promise<string | null> {
 	return process.platform === "win32" ? null : await findExecutableOnPath("bash");
 }
 
+/** Test-only entry to the bash PATH lookup; getShellConfig() never reaches it while /bin/bash exists. */
+export function findBashOnPathForTests(): Promise<string | null> {
+	return findBashOnPath();
+}
+
 interface ShellConfig {
 	shell: string;
 	args: string[];

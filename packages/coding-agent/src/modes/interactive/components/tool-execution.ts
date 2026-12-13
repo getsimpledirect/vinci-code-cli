@@ -2,6 +2,7 @@ import { Box, type Component, Container, getCapabilities, Image, Spacer, Text, t
 import type { ToolDefinition, ToolRenderContext } from "../../../core/extensions/types.ts";
 import { createAllToolDefinitions, type ToolName } from "../../../core/tools/index.ts";
 import { getTextOutput as getRenderedTextOutput } from "../../../core/tools/render-utils.ts";
+import { vinciBlockCategory, vinciBlockedDisplayText } from "../../../core/vinci-block-category.ts";
 import { sanitizeTerminalLabel } from "../../../terminal-utils.ts";
 import { convertToPng } from "../../../utils/image-convert.ts";
 import { theme } from "../theme/theme.ts";
@@ -487,9 +488,12 @@ export class ToolExecutionComponent extends Container {
 			this.result.details !== null &&
 			(this.result.details as { vinciBlocked?: unknown }).vinciBlocked === true
 		) {
+			const reason = this.result.content
+				.map((part) => (part.type === "text" && typeof part.text === "string" ? part.text : ""))
+				.join("\n");
 			return {
 				...this.result,
-				content: [{ type: "text", text: "Vinci paused this action before it ran." }],
+				content: [{ type: "text", text: vinciBlockedDisplayText(vinciBlockCategory(reason)) }],
 			};
 		}
 		return this.result;

@@ -295,7 +295,11 @@ await newTurn();
 for (let i = 0; i < 11; i++) await call("bash", { command: `inspect-before-readonly-${i}` });
 check(
   "a read-only git-status chain is never blocked by the pre-mutation reservation",
-  (await call("bash", { command: "git status && echo inspection-complete" })) === undefined,
+  (await call("bash", { command: "git status && git diff" })) === undefined,
+);
+check(
+  "an && chain with a part outside the read-only allowlist (echo) is not read-only (CLI-109 B1)",
+  (await call("bash", { command: "git status && echo inspection-complete" }))?.block === true,
 );
 check(
   "a redirected git status is conservatively not classified as read-only",
