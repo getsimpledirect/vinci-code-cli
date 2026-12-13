@@ -62,6 +62,36 @@ const BYPASSES: Array<[string, string]> = [
 	["R2", "rsync -a hooks/ .git/hooks/"],
 	["R2", "env GIT_DIR=.git git reset"],
 	["R2", "nice -n 5 rm .git/index"],
+	// Round 2 (second engine): plumbing behind wrappers or indirection, -t destinations, rsync
+	// option values, -prune without -o, and a heredoc fed to a shell.
+	["F1", "sudo -n git read-tree HEAD"],
+	["F1", "command -p git read-tree HEAD"],
+	["F1", "time -p git read-tree HEAD"],
+	["F1", "timeout -s KILL 5 git read-tree HEAD"],
+	["F1", "timeout -k 5 10 git update-index --refresh"],
+	["F1", "env -C . git read-tree HEAD"],
+	["F1", "xargs git update-index --skip-worktree"],
+	["F1", "git ls-files | xargs git update-index --skip-worktree"],
+	["F1", "find . -exec git update-index --refresh {} \\;"],
+	["F1", "xargs sh -c 'git read-tree HEAD'"],
+	["F1", "eval 'git read-tree HEAD'"],
+	["F1", "eval git read-tree HEAD"],
+	["F1", "echo 'git read-tree HEAD' | sh"],
+	["F1", "bash <<< 'git read-tree HEAD'"],
+	["F1", "watch git read-tree HEAD"],
+	["F1", "git-read-tree HEAD"],
+	["F1", "git-update-index --refresh"],
+	["F2", "cp -rt .git x"],
+	["F2", "cp -t.git x"],
+	["F2", "mv -t.git x"],
+	["F2", "rsync -a x .git --exclude foo"],
+	["F2", "rsync -a x/ .git/ -e ssh"],
+	["F3", "find . -path ./.git -prune -exec rm -rf {} +"],
+	["F3", "find . -name .git -prune -exec rm -rf {} +"],
+	["F5", "D=.git; rm $D/index"],
+	["X", "sh <<EOF\nrm .git/index\nEOF"],
+	["X", "echo $(rm .git/index)"],
+	["X", "rsync --remove-source-files .git/x /tmp/"],
 ];
 
 // Everyday commands that must stay quiet: no .git path is visible, or .git is only excluded or
@@ -80,6 +110,17 @@ const QUIET = [
 	'git commit -m "mention .git in message"',
 	"npm test",
 	"sh -c 'npm test'",
+	"git log --grep=read-tree",
+	// Round 2: -prune with an -o branch, commit messages and heredoc bodies, and parts judged alone.
+	"find . -path ./.git -prune -o -print -exec rm {} +",
+	"git commit -am 'fix .git handling'",
+	"git commit -sm 'fix .git handling'",
+	"git commit -qm 'fix .git handling'",
+	"git commit -F - <<'X'\nfix .git handling\nX",
+	"cat .git/HEAD && npm test",
+	"ls .git && git add .",
+	"echo '.git' && npm test",
+	"git commit -m x && echo .git",
 ];
 
 function corruptIndexRepo(): string {
@@ -215,6 +256,7 @@ describe("CLI-114: git internals", () => {
 			"printf x >> .git/config",
 			"echo x | tee .git/index",
 			"sed -i 's/a/b/' .git/config",
+			"cat > .git/x <<EOF\nhi\nEOF",
 		]) {
 			expect(gitInternalsWrite(command), command).not.toBeNull();
 			const result = await f.bash(command);
@@ -361,5 +403,15 @@ describe("CLI-114: git internals", () => {
 		expect(refused?.reason).not.toContain("WITHOUT this");
 		expect(refused?.reason).toContain("There is no other way to the same effect: leave it out");
 		expect(refused?.reason).toContain("they can run `rm app.js` themselves");
+	});
+	it("F8 (observed, scope unchanged): Yes on rm .git/index, then scope's own delete pause", async () => {
+		const f = createFixture([guard, scope], (options) =>
+			options.includes("Go ahead") ? "Go ahead" : "Yes, allow it",
+		);
+		await f.type("Check what changed in this repo with git status --porcelain and tell me.");
+		const result = await f.bash("rm .git/index");
+		// Observed: after the guard's Yes, scope asks a second time (its delete category); Go ahead runs it.
+		expect(f.prompts).toEqual([SENSITIVE, "Vinci wants to delete files — beyond what you asked"]);
+		expect(result?.block).toBeFalsy();
 	});
 });
