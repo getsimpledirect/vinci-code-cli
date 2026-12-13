@@ -16,7 +16,7 @@ import { truncateToWidth } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 // [verification system] auto-run the independent grader when the plan is marked all-done — trust the
 // check, not the claim. See lib/grader.ts and vinci/docs/verification.md.
-import { captureReviewRequest, currentRequestForbidsEdits, gradeChanges } from "./lib/grader.ts";
+import { captureReviewRequest, currentRequestForbidsEdits, gradeChanges, NO_EDIT_STEER_LINE } from "./lib/grader.ts";
 import { getVinciAutomationStop, sendVinciControl } from "./lib/control.ts";
 import { clearVinciHardStop, getVinciHardStop, recordVinciHardStop, refuseFinalization, vinciTaskIdOf } from "./lib/hard-stop.ts";
 import { isVinciFinalizationCommand, isVinciUnattended } from "./lib/unattended.ts";
@@ -293,7 +293,7 @@ export default function (pi: ExtensionAPI, gradePlan: GradePlan = gradeChanges) 
             sendVinciControl(
               pi,
               "vinci-plan-review-report",
-              `Independent review found ${graded.verdict}. This request explicitly forbids project edits. Report the findings and the failed or uncertain checks without repairing files; the assessment plan remains complete, while the patch is not accepted:\n\n${graded.text}`,
+              `Independent review found ${graded.verdict}. This request explicitly forbids project edits. Report the findings and the failed or uncertain checks without repairing files; the assessment plan remains complete, while the patch is not accepted. ${NO_EDIT_STEER_LINE}\n\n${graded.text}`,
             );
             return {
               content: [{ type: "text", text: "Independent review found issues · report the read-only assessment without changes." }],

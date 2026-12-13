@@ -42,7 +42,7 @@ import {
   vinciTaskIdOf,
 } from "./lib/hard-stop.ts";
 import { isVinciFinalizationCommand, isVinciUnattended } from "./lib/unattended.ts";
-import { currentRequestForbidsEdits, RESUME_PROMPT } from "./lib/grader.ts";
+import { currentRequestForbidsEdits, NO_EDIT_STEER_LINE, RESUME_PROMPT } from "./lib/grader.ts";
 import { isPendingVinciSourceOwnershipInspection, pendingVinciSourceOwnershipPaths } from "./lib/source-ownership-state.ts";
 import { getVinciUiState } from "./lib/ui-state.ts";
 import {
@@ -421,6 +421,19 @@ const POST_MUTATION_STEER =
   "The code change is already in place. Stop broad investigation and use the remaining actions only for " +
   "the narrowest existing verification command, a repair directly justified by that check, or the final " +
   "answer. A targeted source read remains available if exact repair lines are still missing.";
+// While the current request forbids edits (CLI-110) the same steers point to answering, never to a change.
+const READ_RECOVERY_NO_EDIT =
+  "That exact read-only lookup has already returned the same information. Read the whole file once, use a " +
+  "different path/offset/range, or search for a different nearby pattern, then answer from the evidence. " +
+  NO_EDIT_STEER_LINE;
+const READ_CONVERGENCE_NO_EDIT =
+  "You've done many read-only lookups. Source navigation is still available if an exact region is missing; " +
+  "otherwise answer now from the evidence. " +
+  NO_EDIT_STEER_LINE;
+const POST_MUTATION_NO_EDIT =
+  "Stop broad investigation. Use the remaining actions only for the narrowest existing check or the final " +
+  "answer, and report any check that is not passing. " +
+  NO_EDIT_STEER_LINE;
 const RECENT_KEEP = 6; // recent (call, result) pairs kept for escalation context
 const ESCALATE_TIMEOUT_MS = 9000; // never let a stronger-model hand-off hang the session
 const TIER_ORDER = ["forte"];
@@ -1585,7 +1598,7 @@ export default function (pi: ExtensionAPI) {
     ) {
       postMutationInspections++;
       if (postMutationInspections > POST_MUTATION_INSPECTION_LIMIT) {
-        sendVinciControl(pi, "vinci-post-mutation-runway", POST_MUTATION_STEER);
+        sendVinciControl(pi, "vinci-post-mutation-runway", readOnlyRequest ? POST_MUTATION_NO_EDIT : POST_MUTATION_STEER);
         // Shown inside backticks on one line: no newlines or backticks, at most 80 characters.
         const fullCheck = (vinciRequiredVerificationCommand(verificationState) || vinciVerificationCommand(verificationState))
           .replace(/[`\s]+/g, " ")
@@ -1601,7 +1614,9 @@ export default function (pi: ExtensionAPI) {
               ? `required check \`${pendingCheck}\` failed`
               : "the latest check failed";
         // With a failed or unrun check, the answer must say so; a plain final answer is only offered otherwise.
-        const next = !unverified
+        const next = readOnlyRequest
+          ? `answer from the evidence${unverified ? " and say the check has not passed" : ""}. ${NO_EDIT_STEER_LINE.replace(/\.$/, "")}`
+          : !unverified
           ? "run the narrowest focused check directly or give your final answer"
           : pendingCheck
             ? `call \`rerun_check\` or run \`${pendingCheck}\` directly, or give a final answer that says this check has not passed`
@@ -1640,7 +1655,7 @@ export default function (pi: ExtensionAPI) {
     const n = (seen.get(key) ?? 0) + 1;
     seen.set(key, n);
     if (readOnlyNavigation && n >= IDENTICAL_LIMIT) {
-      sendVinciControl(pi, "vinci-read-recovery", `${READ_RECOVERY_STEER}\n\n(Exact lookup repeat #${n}.)`);
+      sendVinciControl(pi, "vinci-read-recovery", `${readOnlyRequest ? READ_RECOVERY_NO_EDIT : READ_RECOVERY_STEER}\n\n(Exact lookup repeat #${n}.)`);
       return {
         block: true,
         reason: "Vinci paused this identical lookup. Read the whole file, use another path/offset, or search a different pattern.",
@@ -1678,7 +1693,7 @@ export default function (pi: ExtensionAPI) {
       if (readOnlyStreak >= EXPLORE_LIMIT && !exploreSteerSent) {
         exploreSteerSent = true;
         if (ctx.hasUI) ctx.ui.notify("Vinci's inspected a lot — nudging it to use or refine the evidence.", "info");
-        sendVinciControl(pi, "vinci-read-convergence", READ_CONVERGENCE_STEER);
+        sendVinciControl(pi, "vinci-read-convergence", readOnlyRequest ? READ_CONVERGENCE_NO_EDIT : READ_CONVERGENCE_STEER);
       }
       return undefined;
     }

@@ -132,10 +132,38 @@ export function currentRequestForbidsEdits(ctx: ExtensionContext): boolean {
 			.replace(/`[^`\n]*(?:`|$)|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|“[^”]*”|‘[^’]*’/g, " ");
 		if (CONTINUEISH_PROMPT.test(text)) continue;
 		// These explicit declarations are supported, not a general natural-language intent classifier.
-		return /(?:^|[.!?;]\s+)This is a read-only (?:verification|review|assessment) request\s*[:,.]/i.test(prose) &&
+		const declared =
+			/(?:^|[.!?;]\s+)This is a read-only (?:verification|review|assessment) request\s*[:,.]/i.test(prose) &&
 			/\b(?:do|must) not edit(?:, write, stage, commit, restore, or remove)? any project files?\b/i.test(prose);
+		return declared || plainNoEditRequest(prose);
 	}
 	return false;
+}
+
+/** Line every automatic message adds while the current request forbids edits (CLI-110). */
+export const NO_EDIT_STEER_LINE = "The user asked for no changes in this task; do not edit files.";
+
+// A short list of plain no-edit wordings. A limit scoped to one thing ("do not change the API",
+// "no changes to the README") does not match: the object must be files/anything/the project as a
+// whole, and a following "to/in/outside/except …" scope cancels it.
+const PLAIN_NO_EDIT = [
+	/\b(?:do not|don['’]?t|never)\s+(?:change|edit|modify|touch)\s+(?:anything|any(?: of the| project| of my| of your)? files?|(?:the|my|project) files|files|the project|the repo(?:sitory)?)\b(?!\s+(?:in|under|outside|except|other than|besides|apart from)\b)/i,
+	/\b(?:do not|don['’]?t|never)\s+make\s+(?:any\s+)?(?:changes|edits)\b(?!\s+(?:to|in|under|outside|except|other than|besides|apart from)\b)/i,
+	/\bno (?:changes|edits)(?: please)?\s*(?:[.!;,]|$)/i,
+	/\b(?:this is a|keep (?:it|this)|stay|be)\s+read-only\b|\bread-only (?:request|task|question|review|look)\b/i,
+	/\bjust (?:look|looking|take a look)\b/i,
+	/\b(?:only (?:explain|an explanation)|(?:I|we) only want an? (?:explanation|answer|review))\b/i,
+];
+// Edit verbs that still ask for a change once negated clauses, paths and quotes are gone.
+const POSITIVE_EDIT = /\b(?:fix|repair|implement|update|refactor|rewrite|patch|add|create|edit|change|modify|apply|commit)\b/i;
+
+function plainNoEditRequest(prose: string): boolean {
+	if (!PLAIN_NO_EDIT.some((pattern) => pattern.test(prose))) return false;
+	// "Do not change any files, just fix the test" still asks for an edit.
+	const affirmative = prose
+		.replace(/[\w-]*(?:[\\/.][\w-]+)+[\\/]?|[\w-]+[\\/]/g, " ")
+		.replace(/\b(?:do not|don['’]?t|never|not|no|without)\b[^.;:!?,\n]*/gi, " ");
+	return !POSITIVE_EDIT.test(affirmative);
 }
 
 /** One-call grade for the auto-run path: gather the real state, grade it, return text + verdict. */
