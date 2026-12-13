@@ -73,7 +73,14 @@ import {
 export { vinciVerificationDisabled };
 import { redactSecrets } from "./lib/secrets.ts";
 import { recordVinciTaskCall } from "./lib/usage-accumulator.ts";
-import { currentRequestForbidsEdits, NO_EDIT_STEER_LINE, RESUME_PROMPT } from "./lib/grader.ts";
+import {
+  CONTINUEISH_PROMPT,
+  currentRequestForbidsEdits,
+  NO_EDIT_STEER_LINE,
+  RESUME_PROMPT,
+  requestIsQuestionOnly,
+} from "./lib/grader.ts";
+import { isAdvisoryRequest } from "./vinci-scope.ts";
 import { bashLooksMutating } from "./vinci-undo.ts";
 
 // ── Deviation check v2: model-graded completion claims vs. actual diff ──────────────────────────
@@ -972,6 +979,20 @@ function userMessageText(content: string | readonly { type: string; text?: strin
   return typeof content === "string" ? content : textContent(content);
 }
 
+/** CLI-112: the latest user request (a bare "continue" keeps the one before) only asks, with no edit
+ *  instruction (grader's requestIsQuestionOnly), or is one vinci-scope keeps read-only (isAdvisoryRequest). */
+function currentRequestIsQuestion(ctx: ExtensionContext): boolean {
+  const branch = ctx.sessionManager?.getBranch?.() ?? [];
+  for (let index = branch.length - 1; index >= 0; index--) {
+    const entry = branch[index];
+    if (entry.type !== "message" || entry.message.role !== "user") continue;
+    const text = userMessageText(entry.message.content);
+    if (CONTINUEISH_PROMPT.test(text)) continue;
+    return requestIsQuestionOnly(text) || isAdvisoryRequest(text);
+  }
+  return false;
+}
+
 function shortCommand(command: string): string {
   // Drop a leading `cd <dir> &&` navigation prefix so the receipt shows the REAL check (e.g. "node
   // test.js"), not an ugly truncated temp path — a `cd /private/var/folders/…/xyz && node test.js`
@@ -1761,6 +1782,7 @@ function recoveryMessage(
   summary: string,
   commandCwd: string | undefined,
   sessionCwd: string,
+  madeChanges: boolean,
 ): string {
   const directory = commandDirectorySuffix(commandCwd, sessionCwd);
   if (status === "failed") {
@@ -1770,12 +1792,33 @@ function recoveryMessage(
     return `The check that proves this works is still failing: ${summary} I’m going to fix what it’s complaining about and run ${shortCommand(command)} again${directory}.`;
   }
   const check = command ? shortCommand(command) : "the project’s own check";
-  return `I’ve made the change but haven’t confirmed it works yet — running ${check}${directory} now.`;
+  // CLI-112 (#360): only a recorded mutation in this task may be called a change.
+  return madeChanges
+    ? `I’ve made the change but haven’t confirmed it works yet — running ${check}${directory} now.`
+    : `I haven’t changed anything yet — running ${check}${directory} to see where things stand.`;
+}
+
+// CLI-112 (#360): a question the scope extension keeps read-only (it blocks edits for it), answered
+// with no change made. The check is reported under the model's answer; nothing is repaired.
+function questionCheckReport(
+  status: "stale" | "failed",
+  command: string,
+  summary: string,
+  commandCwd: string | undefined,
+  sessionCwd: string,
+): string {
+  const check = `The project’s check${command ? ` (${shortCommand(command)})${commandDirectorySuffix(commandCwd, sessionCwd)}` : ""}`;
+  if (status === "stale") return `${check} didn’t give a result I could confirm, so I can’t say whether it passes. I haven’t changed anything.`;
+  const evidence = summary ? ` What the check last reported: ${redactSecrets(summary)}` : "";
+  return `${check} is not passing; I haven’t changed anything.${evidence}`;
 }
 
 // The worst message a user can receive, at their lowest moment — it must answer, in order: what
-// happened, is my stuff okay, what do I do next. The FIRST LINE stays machine-readable ("Blocked: …"):
-// the outcome classifier and the receipt widget key on that prefix. Never "recovery attempts" or
+// happened, is my stuff okay, what do I do next. Its "Blocked: …" line is machine-readable: the outcome
+// classifier (task-outcome.ts via vinciBlockedStatusLine) takes the first Blocked line ANYWHERE in the
+// message, so the model's answer may sit above it (keepModelText drops the model's own Blocked and
+// WAITING lines so ours is the one read). The only first-line reader is task-outcome's `WAITING:`
+// check, and none of our closures is a WAITING message. Never "recovery attempts" or
 // "no success claim was recorded" — verifier internals read as bureaucratic self-exoneration.
 function blockedMessage(
   status: "stale" | "failed",
@@ -1890,7 +1933,11 @@ function staticUnverifiedNote(text: string, isWeb: boolean, ranTheCode = false):
   return clean ? `${clean}\n\n${suffix}` : suffix;
 }
 
-function zeroCollectionUnverifiedNote(text: string, command: string): string {
+function zeroCollectionUnverifiedNote(text: string, command: string, madeChanges: boolean): string {
+  // CLI-112: "Done" claims work; with nothing changed the note is a report under the answer.
+  if (!madeChanges) {
+    return keepModelText(text, `${shortCommand(command)} ran without executing tests, so nothing was verified. I haven’t changed anything.`);
+  }
   const warning = `Done — please check it: ${shortCommand(command)} ran without executing tests, so nothing was verified.`;
   const clean = text
     .replace(/^\s*Blocked\s*[:—].*$/gim, "")
@@ -1904,21 +1951,22 @@ function zeroCollectionUnverifiedNote(text: string, command: string): string {
  *  generic BLOCKED (which reads as total failure) and never a workaround around the gate. Names EVERY
  *  held step in the order they were attempted: naming only the last one (e.g. "deploy") invites the
  *  user to run it without its prerequisites (e.g. the migration). */
-export function confirmationGateHandoff(text: string, actions: readonly string[]): string {
-  const clean = text.trim();
+export function confirmationGateHandoff(text: string, actions: readonly string[], madeChanges = true): string {
+  // CLI-112: with no change made in this task, the model's own claim of one goes too.
+  const clean = (madeChanges ? text : dropSentences(text, isChangeClaim)).trim();
   // The model may already have explained it's waiting on the user; if so, keep its wording.
   if (
     /\b(?:your (?:go-ahead|confirmation|approval|permission|okay|ok)\b|confirm (?:it|this) yourself|waiting (?:on|for) (?:you|your)|approve (?:it|this|the)\b|run (?:it|this|that) yourself|in an interactive)/i.test(
       clean,
     )
   ) {
-    return text;
+    return madeChanges ? text : clean;
   }
   const named = actions.filter(Boolean);
   const plural = named.length > 1;
   const steps = named.length === 0 ? "one that needs your approval" : named.join(", then ");
   const suffix =
-    `I finished the code changes I could make on my own. ${plural ? "A few steps are" : "One step is"} left — ` +
+    `${madeChanges ? "I finished the code changes I could make on my own. " : ""}${plural ? "A few steps are" : "One step is"} left — ` +
     `${steps} — and ${plural ? "they need" : "it needs"} your go-ahead, which I can't ask for in this kind of run. ` +
     `When you're back in the Vinci window, tell me to do ${plural ? "them" : "it"} (or run ${plural ? "them" : "it"} yourself), and the job is done.`;
   return clean ? `${clean}\n\n${suffix}` : suffix;
@@ -1990,6 +2038,47 @@ function boundedCheckOutput(output: string): string {
 function replaceAssistantText(message: AssistantMessage, text: string): AssistantMessage {
   const content = message.content.filter((part) => part.type !== "text");
   return { ...message, content: [...content, { type: "text", text }] };
+}
+
+// CLI-112 (#360): sentences a "not confirmed / not passing / nothing changed" report contradicts.
+// A conditional ("once you change it, it works") is advice, not a claim, and stays.
+const SUCCESS_SENTENCE =
+  /^\W*(?:(?:all\s+)?(?:done|fixed|finished|complete[d]?|resolved)(?:\s+(?:it|now))*|all (?:good|set|done|fixed))\b\W*$|\b(?:it|this|that|everything|the (?:tests?|fix|code|bug|check))\s+(?:now\s+)?(?:works|is working|passes|is (?:all\s+)?(?:fixed|set|good|done|resolved|working))\b|\bworks now\b/i;
+const CONDITIONAL = /\b(?:if|once|after|when|then|would|will|should|could|until)\b/i;
+const CHANGE_CLAIM =
+  /\bI(?:['’]ve| have)?\s+(?:already\s+)?(?:made|changed|edited|updated|applied|modified|fixed|implemented)\b(?!\s+(?:nothing|no)\b)|\b(?:my )?changes are (?:in|done|made)\b/i;
+const isSuccessSentence = (sentence: string) =>
+  hasVerificationSuccessClaim(sentence) || (SUCCESS_SENTENCE.test(sentence) && !CONDITIONAL.test(sentence));
+const isChangeClaim = (sentence: string) => CHANGE_CLAIM.test(sentence);
+
+/** Drops matching sentences from prose lines; code (fenced or indented) is left alone. */
+function dropSentences(text: string, drop: (sentence: string) => boolean): string {
+  let fenced = false;
+  const lines: string[] = [];
+  for (const line of text.split("\n")) {
+    if (/^\s*(?:```|~~~)/.test(line)) fenced = !fenced;
+    if (fenced || /^\s*(?:```|~~~)|^(?: {4}|\t)/.test(line)) {
+      lines.push(line);
+      continue;
+    }
+    const sentences = line.trim().split(/(?<=[.!?])\s+/);
+    const kept = sentences.filter((sentence) => !drop(sentence));
+    if (kept.length === sentences.length) lines.push(line);
+    else if (kept.length > 0) lines.push(`${/^\s*/.exec(line)?.[0] ?? ""}${kept.join(" ")}`);
+  }
+  return lines.join("\n");
+}
+
+// CLI-112 (#360): our report is added under the model's answer, never put in its place. Every report it
+// carries says the work is not confirmed, so dropped are: the model's own Blocked/WAITING status lines
+// (the report is the status), and sentences claiming success or a passing check.
+function keepModelText(text: string, report: string): string {
+  const statusFree = text
+    .split("\n")
+    .filter((line) => !vinciBlockedStatusLine(line) && !/^\s*WAITING\s*[:—]/i.test(line))
+    .join("\n");
+  const kept = dropSentences(statusFree, isSuccessSentence).trim();
+  return kept ? `${kept}\n\n${report}` : report;
 }
 
 const COMPLETION_RECEIPT = /\b(?:completed|done|fixed|implemented|changed|updated)\b/i;
@@ -2125,7 +2214,7 @@ export function groundedCompletionReceipt(text: string): string {
     const warning = `Done — please check it: ${reason}`;
     // Do not append an unverified warning beneath a success claim. That produces two mutually
     // exclusive receipts in one answer and leaves the earlier "tests passed" language standing.
-    if (hasVerificationSuccessClaim(text)) return warning;
+    if (hasVerificationSuccessClaim(text)) return keepModelText(text, warning);
     if (/test suite couldn.t be run|done — please check it/i.test(text)) return text;
     return `${text.trim()}\n\n${warning}`;
   }
@@ -2946,6 +3035,7 @@ export default function (pi: ExtensionAPI) {
         zeroCollectionUnverifiedNote(
           text,
           state.behavioralAttemptCommand || state.command,
+          state.mutationRevision > 0,
         ),
       );
       const annotated = await maybeAnnotateDeviation(
@@ -2961,7 +3051,10 @@ export default function (pi: ExtensionAPI) {
     if (state.variant === "terminal-unverifiable") {
       continueAfterTurn = false;
       requestVinciAutomationStop(state.summary, "verification");
-      const blocked = replaceAssistantText(event.message, `Blocked: ${state.summary}`);
+      const blocked = replaceAssistantText(
+        event.message,
+        keepModelText(textContent(event.message.content), `Blocked: ${state.summary}`),
+      );
       const annotated = await maybeAnnotateDeviation(
         blocked,
         ctx,
@@ -3010,6 +3103,10 @@ export default function (pi: ExtensionAPI) {
     const recoveryCommand = state.requiredCommand || state.command;
     const recoverySummary = state.summary;
     const recoveryAttempts = state.recoveryAttempts;
+    // An edit that never applied (failed, no check command): the model's text describes a change that is
+    // not there, so that closure still stands alone (CLI-112 rule 1). Every other closure keeps the answer.
+    const withAnswer = (report: string) =>
+      recoveryStatus === "failed" && !recoveryCommand ? report : keepModelText(text, report);
     if (state.variant === "normal" && state.status === "failed" && currentRequestForbidsEdits(ctx)) {
       continueAfterTurn = false;
       setVinciContinuationPending(false);
@@ -3038,7 +3135,7 @@ export default function (pi: ExtensionAPI) {
       const held = [...gateActions];
       clearVinciConfirmationGate();
       const text = textContent(event.message.content);
-      const handoff = confirmationGateHandoff(text, held);
+      const handoff = confirmationGateHandoff(text, held, state.mutationRevision > 0);
       const rewritten = handoff === text
         ? event.message
         : replaceAssistantText(event.message, handoff);
@@ -3104,7 +3201,7 @@ export default function (pi: ExtensionAPI) {
       const closure = foreign
         ? `${blockedMessage(recoveryStatus, recoveryCommand, "", state.commandCwd, ctx.cwd, state.mutationRevision > 0)}\n\nWhy I stopped: ${stop.reason}`
         : blockedMessage(recoveryStatus, recoveryCommand, recoverySummary, state.commandCwd, ctx.cwd, state.mutationRevision > 0);
-      const blocked = replaceAssistantText(event.message, closure);
+      const blocked = replaceAssistantText(event.message, withAnswer(closure));
       const annotated = await maybeAnnotateDeviation(
         blocked,
         ctx,
@@ -3119,7 +3216,9 @@ export default function (pi: ExtensionAPI) {
       requestVinciAutomationStop(recoverySummary, "verification");
       const blocked = replaceAssistantText(
         event.message,
-        blockedMessage(recoveryStatus, recoveryCommand, recoverySummary, state.commandCwd, ctx.cwd, state.mutationRevision > 0),
+        withAnswer(
+          blockedMessage(recoveryStatus, recoveryCommand, recoverySummary, state.commandCwd, ctx.cwd, state.mutationRevision > 0),
+        ),
       );
       const annotated = await maybeAnnotateDeviation(
         blocked,
@@ -3132,13 +3231,31 @@ export default function (pi: ExtensionAPI) {
       };
     }
 
+    // CLI-112 (#360): a question answered without changing anything is not repaired: the check is
+    // reported under the answer (scope blocks edits for it, so a repair steer could only end blocked).
+    if (state.variant === "normal" && state.mutationRevision === 0 && currentRequestIsQuestion(ctx)) {
+      continueAfterTurn = false;
+      setVinciContinuationPending(false);
+      requestVinciAutomationStop(recoverySummary, "verification");
+      const report = questionCheckReport(
+        recoveryStatus,
+        recoveryCommand || state.behavioralAttemptCommand,
+        recoverySummary,
+        state.commandCwd,
+        ctx.cwd,
+      );
+      return { message: replaceAssistantText(event.message, keepModelText(text, report)) };
+    }
+
     recordVinciVerificationRecovery();
     persistVerificationState();
     continueAfterTurn = true;
     return {
       message: replaceAssistantText(
         event.message,
-        recoveryMessage(recoveryStatus, recoveryCommand, recoverySummary, state.commandCwd, ctx.cwd),
+        withAnswer(
+          recoveryMessage(recoveryStatus, recoveryCommand, recoverySummary, state.commandCwd, ctx.cwd, state.mutationRevision > 0),
+        ),
       ),
     };
   });
@@ -3174,7 +3291,7 @@ export default function (pi: ExtensionAPI) {
             ? `The change affects high-risk behavior (${state.behavioralEvidenceReason}). Before claiming completion, inspect the actual current git diff after the latest mutation and run a focused behavioral test that exercises the changed ${vinciBehavioralEvidenceScope()} decision matrix. Compare every material completion or PR claim against the diff: trace claims such as “every path,” “optional,” “unchanged,” and “falls back” through each relevant code/config branch. Build, typecheck, lint, diff summaries, and live-only spot checks do not satisfy this gate. Missing evidence: ${evidenceGaps.join("; ")}. Add or update a repository test when no focused test exists.`
             : command
               ? recoveryInstruction(status, command, state.summary, state.commandCwd, ctx.cwd)
-              : "The latest code mutation is unverified. Inspect the current diff, identify the repository's narrowest existing check, and run it directly with no output-filtering pipe. Continue until it passes or report a precise Blocked: reason that requires user or external action.",
+              : `${state.mutationRevision > 0 ? "The latest code mutation is unverified. Inspect the current diff, identify" : "Nothing has been changed yet. Identify"} the repository's narrowest existing check, and run it directly with no output-filtering pipe. Continue until it passes or report a precise Blocked: reason that requires user or external action.`,
         },
         { deliverAs: "followUp" },
       );

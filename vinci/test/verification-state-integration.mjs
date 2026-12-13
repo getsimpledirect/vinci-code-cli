@@ -2900,7 +2900,7 @@ await emit("tool_result", result("edit", { path: "src/auth.ts" }, "Applied chang
 control.requestVinciAutomationStop("Vinci was repeating the same invalid edit call.");
 const foreignStop = await emit("message_end", { type: "message_end", message: assistant("Everything is set.") });
 const foreignText = foreignStop.message.content.at(-1).text;
-assert.match(foreignText, /^Blocked:/, "foreign stop still closes machine-readable");
+assert.match(foreignText, /^Blocked:/m, "foreign stop still closes machine-readable");
 assert.match(foreignText, /Why I stopped: Vinci was repeating the same invalid edit call\./, "foreign stop names its own cause");
 assert.doesNotMatch(foreignText, /What the check last reported/, "foreign stop does not quote unrelated check evidence");
 control.clearVinciAutomationStop();
