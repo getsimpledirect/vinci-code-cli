@@ -3016,7 +3016,12 @@ export default function (pi: ExtensionAPI) {
       requestVinciAutomationStop(recoverySummary, "verification");
       const closure = noEditBlockedMessage(recoveryCommand, recoverySummary, state.commandCwd, ctx.cwd, state.mutationRevision > 0);
       const text = textContent(event.message.content);
-      const report = hasVerificationSuccessClaim(text) ? closure : `${text.trim()}\n\n${closure}`;
+      // The user asked for an explanation: keep it. Only lines that claim the check passed are dropped
+      // (CLI-110 r4: a whole how-to-fix answer was replaced by the report line).
+      const explanation = hasVerificationSuccessClaim(text)
+        ? text.split("\n").filter((line) => !hasVerificationSuccessClaim(line)).join("\n").trim()
+        : text.trim();
+      const report = explanation ? `${explanation}\n\n${closure}` : closure;
       return { message: replaceAssistantText(event.message, report) };
     }
     // Consequential steps were gated for the user's confirmation with no UI to ask (e.g. `prisma migrate

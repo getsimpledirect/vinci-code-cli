@@ -157,6 +157,11 @@ const RECOGNITION: Array<[input: string | string[], forbidsEdits: boolean, note:
 	["Don't change any files, just replace the bad value", false, "V1"],
 	[["Do not change any files.", "yes, fix it"], false, "B2: a new message is a new request"],
 	[["Do not change any files.", "continue"], true, "B2: a bare continue keeps it"],
+	// F1 (PL msg_15ef6584): "else" and "other" are scope words.
+	["Could you fix the bug? Don't touch anything else.", false, "F1 else"],
+	["Please update the README and don't change any other files.", false, "F1 other"],
+	["Don't change anything. What else could be wrong?", true, "F1 control"],
+	["Don't change any other files.", false, "F1 other, no instruction"],
 ];
 
 describe("Issue #355: plain no-edit words hold", () => {
@@ -244,6 +249,23 @@ describe("Issue #355: plain no-edit words hold", () => {
 				expect(steer).not.toMatch(/make the scoped change/);
 			} else expect(steer).toMatch(/make the scoped change/);
 		}
+	});
+
+	it("under no-edit the model's explanation is kept before the report; only a line claiming a pass is dropped", async () => {
+		vi.stubEnv("VINCI_CODE", "1");
+		const f = createFixture([verification]);
+		await f.type("Don't change anything, just tell me how to fix it.");
+		recordVinciVerification(CHECK, false, "1 failed: expected 5, got -1", true, "behavioral");
+		const report = await f.answer(
+			"The bug: add subtracts.\nHow to fix it: change `a - b` to `a + b` in sub/tracked.js.\nAll tests passed.",
+		);
+		expect(report).toMatch(
+			/^The bug: add subtracts\.\nHow to fix it: change `a - b` to `a \+ b` in sub\/tracked\.js\.\n\nBlocked: The project’s check/,
+		);
+		expect(report).toContain(
+			"You asked for no changes in this task, so I haven’t edited any files to repair it. If you want it fixed, say so.",
+		);
+		expect(report).not.toContain("All tests passed");
 	});
 
 	it("a failing required check under no-edit is reported, never repaired; a scoped limit still repairs", async () => {

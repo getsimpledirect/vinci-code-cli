@@ -150,9 +150,9 @@ export const NO_EDIT_STEER_LINE = "The user asked for no changes in this task; d
 
 // A short list of plain no-edit wordings. A limit scoped to one thing ("do not change the API",
 // "no changes to the README") does not match: the object must be files/anything/the project as a
-// whole, and a following "to/in/outside/except …" scope cancels it.
+// whole, and a following "else/to/in/outside/except …" scope or "any other …" cancels it.
 const PLAIN_NO_EDIT = [
-	/\b(?:do not|don['’]?t|never)\s+(?:change|edit|modify|touch)\s+(?:anything|any(?: of)?(?: the| my| your)?(?: project)? files?|(?:the|my|project) files|files|the project|the repo(?:sitory)?)\b(?!['’]s\b|\s+(?:in|under|outside|except|other than|besides|apart from)\b)/i,
+	/\b(?:do not|don['’]?t|never)\s+(?:change|edit|modify|touch)\s+(?!any\s+other\b)(?:anything|any(?: of)?(?: the| my| your)?(?: other| project)? files?|(?:the|my|project) files|files|the project|the repo(?:sitory)?)\b(?!['’]s\b|\s+(?:else|in|under|outside|except|other than|besides|apart from)\b)/i,
 	/\b(?:do not|don['’]?t|never)\s+make\s+(?:any\s+)?(?:changes|edits)\b(?!\s+(?:to|in|under|outside|except|other than|besides|apart from)\b)/i,
 	/(?:^\s*|[.!?;:]\s+)no (?:changes|edits)(?: please)?\s*(?:[.!;,]|$)/i,
 	/\b(?:this is a|keep (?:it|this)|stay|be)\s+read-only\b|\bread-only (?:request|task|question|review|look)\b/i,
