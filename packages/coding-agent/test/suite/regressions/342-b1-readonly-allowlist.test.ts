@@ -246,6 +246,23 @@ describe("Issue #342 B1: read-only allowlist and failed-read block", () => {
 		expect((await f.call("bash", failingCat))?.block).toBe(true);
 	});
 
+	it("(1a-ctx) a render without a context does not throw, collapsed or expanded", () => {
+		vi.stubEnv("VINCI_CODE", "1");
+		initTheme("dark");
+		let lsRenderer: ToolDefinition["renderResult"];
+		renderExtension({
+			registerTool(def: ToolDefinition) {
+				if (def.name === "ls") lsRenderer = def.renderResult;
+			},
+			on() {},
+		} as never);
+		const result = { content: [{ type: "text", text: "a.txt\nb.txt" }], details: {} } as never;
+		for (const expanded of [false, true]) {
+			const rendered = lsRenderer!(result, { expanded, isPartial: false }, theme, undefined as never);
+			expect(stripAnsi(rendered.render(120).join("\n"))).toContain(expanded ? "a.txt" : "2 items");
+		}
+	});
+
 	it("(1a) displays the real failure category for a failed bash call in collapsed and expanded views", () => {
 		vi.stubEnv("VINCI_CODE", "1");
 		initTheme("dark");
@@ -479,5 +496,25 @@ describe("Issue #342 B2: pacing refusals explain themselves", () => {
 		expect(f.controls).toContain("vinci-post-mutation-runway");
 		// The shared category table still files the new wording under "reserved actions".
 		expect(vinciBlockCategory(fourth?.reason ?? "")).toBe("reserved actions");
+	});
+
+	it("(2g-c) a long multi-line check is shown on one line, without backticks, cut to 80 characters", async () => {
+		vi.stubEnv("VINCI_CODE", "1");
+		const f = createLoopbreakFixture(createRepo());
+		await f.start("Fix pkg/src/app.mjs");
+		const edit = { path: "pkg/src/app.mjs", edits: [{ oldText: "x = 1", newText: "x = 2" }] };
+		expect(await f.call("edit", edit)).toBeUndefined();
+		await f.result("edit", edit, "Updated pkg/src/app.mjs", false);
+		recordVinciMutation();
+		const longCheck = `node --test \`echo test\`/focused.test.mjs\n  --test-name-pattern "${"x".repeat(120)}"`;
+		recordVinciVerification(longCheck, false, "1 failed", true, "behavioral");
+		for (let i = 1; i <= 3; i++) await f.call("bash", { command: `node -e "console.log(${i})"` });
+		const reason = (await f.call("bash", { command: `node -e "console.log(4)"` }))?.reason ?? "";
+		const shown = /required check `([^`]*)` failed/.exec(reason)?.[1] ?? "";
+		expect(shown.startsWith("node --test echo test /focused.test.mjs --test-name-pattern")).toBe(true);
+		expect(shown.endsWith("…")).toBe(true);
+		expect(shown.length).toBeLessThanOrEqual(80);
+		expect(reason).not.toContain("\n");
+		expect(reason).toContain(`run \`${shown}\` directly`);
 	});
 });

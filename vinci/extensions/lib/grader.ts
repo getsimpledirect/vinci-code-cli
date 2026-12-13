@@ -107,9 +107,16 @@ export function gatherTask(ctx: ExtensionContext): string {
 	return taskFromBranch(ctx.sessionManager.getBranch() as ReadonlyArray<{ type?: string; message?: { role?: string; content?: unknown } }>);
 }
 
-// Only a BARE continue-style prompt resumes the earlier request and keeps its constraint. An affirmation
-// ("sure, continue") or "finish it" may be accepting an offered fix, so it is a new request.
-const CONTINUEISH_PROMPT = /^\s*(?:continue|keep going|go on|resume)[\s.!…]*$/i;
+// EDIT CONSENT: only a BARE continue-style prompt keeps an earlier no-edit constraint. An affirmation
+// ("sure, continue") or "finish it" may be accepting an offered fix, so it is a new request here.
+// Used only by currentRequestForbidsEdits.
+export const CONTINUEISH_PROMPT = /^\s*(?:continue|keep going|go on|resume)[\s.!…]*$/i;
+
+// RESUME: a whole-message continue — the nudge people type at a stalled agent — resumes the same task,
+// with or without an affirmation. Loopbreak (budget carry, task capture, the action cap's continue
+// pattern, post-change pacing) and the verification prompt boundary share this one meaning.
+export const RESUME_PROMPT =
+	/^\s*(?:(?:ok(?:ay)?|yes|yeah|yep|sure)[,\s]+)?(?:continue|keep going|go on|carry on|resume|finish(?:\s+it)?)[\s.!…]*$/i;
 
 /** Explicit current-user constraint only; a plan, reviewer, quote or earlier request cannot set it. */
 export function currentRequestForbidsEdits(ctx: ExtensionContext): boolean {

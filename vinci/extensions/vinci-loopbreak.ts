@@ -42,7 +42,7 @@ import {
   vinciTaskIdOf,
 } from "./lib/hard-stop.ts";
 import { isVinciFinalizationCommand, isVinciUnattended } from "./lib/unattended.ts";
-import { currentRequestForbidsEdits } from "./lib/grader.ts";
+import { currentRequestForbidsEdits, RESUME_PROMPT } from "./lib/grader.ts";
 import { isPendingVinciSourceOwnershipInspection, pendingVinciSourceOwnershipPaths } from "./lib/source-ownership-state.ts";
 import { getVinciUiState } from "./lib/ui-state.ts";
 import {
@@ -820,8 +820,6 @@ export async function getUnstuck(ctx: ExtensionContext, stuckKey: string, recent
   return null;
 }
 
-// A whole-message "continue" (any casing/punctuation) — the nudge people type at a stalled agent.
-const CONTINUEISH = /^\s*(?:(?:ok(?:ay)?|yes|yeah|yep|sure)[,\s]+)?(?:continue|keep going|go on|carry on|resume|finish(?:\s+it)?)[\s.!…]*$/i;
 
 /** The one condition under which a continue-style message starts a fresh turn with fresh per-turn
  *  budgets: it was typed in an interactive session and is not a mid-stream steer. Every other
@@ -898,6 +896,7 @@ export default function (pi: ExtensionAPI) {
   let compoundStreakBlocks = 0;
   vinciCompoundCheckTestSeam.actionCalls = () => actionCalls;
   let task = ""; // the user's current request (for escalation context)
+  let continueWithPriorMutation = false; // a typed continue after an earlier change keeps post-change pacing
   const seen = new Map<string, number>(); // normalized call -> repeats since the last edit/write
   const lastResultSig = new Map<string, string>(); // normalized call -> its last RESULT text (result-aware fixation)
   const failedMutationCalls = new Set<string>(); // a byte-identical failed edit/write cannot succeed on retry
@@ -932,7 +931,7 @@ export default function (pi: ExtensionAPI) {
       ownershipSteerCall = 0;
       mutationRunwaySteerSent = false;
       preMutationVerificationUsed = false;
-      mutationSucceeded = false;
+      mutationSucceeded = continueWithPriorMutation;
       postMutationInspections = 0;
       finalVerificationUsed = false;
       fixationAdvisorExemption = false;
@@ -950,6 +949,7 @@ export default function (pi: ExtensionAPI) {
       failedMutationCalls.clear();
       failedReadOnlyShellCalls.clear();
     }
+    continueWithPriorMutation = false;
     carryRepeats = false;
   });
 
@@ -959,6 +959,7 @@ export default function (pi: ExtensionAPI) {
   pi.on("input", async (event, ctx) => {
     if (typeof event.text !== "string") {
       carryRepeats = true;
+      continueWithPriorMutation = false;
       return;
     }
     const text = event.text.trim();
@@ -971,11 +972,21 @@ export default function (pi: ExtensionAPI) {
     }
     // Read-only bash calls never touch `calls`, so recovery inputs mid-navigation must also see
     // the navigation counter or they reset the turn and re-grant the whole budget (round-12 P0).
-    const continueish = CONTINUEISH.test(text);
+    // A whole-message continue resumes the same task (lib/grader.ts RESUME_PROMPT).
+    const continueish = RESUME_PROMPT.test(text);
     carryRepeats =
       (continueish && !typedContinueGrantsFreshTurn(event)) ||
       (event.source === "extension" && (calls > 0 || readOnlyNavigationCalls > 0));
     if (!continueish && !carryRepeats) task = text;
+    // A typed continue gets a fresh budget but resumes the same task: if that task already
+    // changed the project, the new turn starts in post-change pacing (not pre-change ownership
+    // pacing), so the pending check stays the next step.
+    const verification = getVinciVerificationState();
+    continueWithPriorMutation =
+      continueish &&
+      typedContinueGrantsFreshTurn(event) &&
+      verification.variant === "normal" &&
+      verification.mutationRevision > 0;
   });
 
   // ── Invalid-call coach ─────────────────────────────────────────────────────────────────────────
@@ -1120,7 +1131,7 @@ export default function (pi: ExtensionAPI) {
   }
 
   function blockNavigationLimit(ctx: ExtensionContext) {
-    actionLimitStop ??= { continuePattern: CONTINUEISH };
+    actionLimitStop ??= { continuePattern: RESUME_PROMPT };
     const blocked = firmBlock(
       ctx,
       NAVIGATION_LIMIT_NOTE,
@@ -1436,7 +1447,7 @@ export default function (pi: ExtensionAPI) {
         return undefined;
       }
       if (tool === "bash") recordFinalizationRefusal(ctx, "ceiling", command, actionLimitStopReason(ctx));
-      actionLimitStop ??= { continuePattern: CONTINUEISH };
+      actionLimitStop ??= { continuePattern: RESUME_PROMPT };
       actionLimitStop.limit ??= TURN_CALL_CEILING;
       const blocked = firmBlock(
         ctx,
@@ -1575,7 +1586,11 @@ export default function (pi: ExtensionAPI) {
       postMutationInspections++;
       if (postMutationInspections > POST_MUTATION_INSPECTION_LIMIT) {
         sendVinciControl(pi, "vinci-post-mutation-runway", POST_MUTATION_STEER);
-        const pendingCheck = vinciRequiredVerificationCommand(verificationState) || vinciVerificationCommand(verificationState);
+        // Shown inside backticks on one line: no newlines or backticks, at most 80 characters.
+        const fullCheck = (vinciRequiredVerificationCommand(verificationState) || vinciVerificationCommand(verificationState))
+          .replace(/[`\s]+/g, " ")
+          .trim();
+        const pendingCheck = fullCheck.length > 80 ? `${fullCheck.slice(0, 79).trimEnd()}…` : fullCheck;
         const unverified =
           verificationState.variant === "normal" && (verificationState.status === "failed" || verificationState.status === "stale");
         const blocker = !unverified
