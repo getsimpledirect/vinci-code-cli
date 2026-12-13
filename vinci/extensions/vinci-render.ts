@@ -514,7 +514,9 @@ function friendly(
       if (options?.expanded) {
         // Expanded output can carry secrets (cat .env, read of a key file, grep for a token) — mask them.
         if (!nativeResult) return new Text("", 0, 0);
-        const last = nativeComponents.has(context.lastComponent) ? context.lastComponent : undefined;
+        // A missing, primitive or foreign (our collapsed Text) lastComponent is never handed to the native renderer.
+        const prior = context?.lastComponent;
+        const last = prior !== null && typeof prior === "object" && nativeComponents.has(prior) ? prior : undefined;
         const rendered = nativeResult(maskResult(result), options, thm, { ...context, lastComponent: last });
         if (rendered && typeof rendered === "object") nativeComponents.add(rendered);
         return rendered;

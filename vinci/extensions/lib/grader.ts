@@ -107,6 +107,10 @@ export function gatherTask(ctx: ExtensionContext): string {
 	return taskFromBranch(ctx.sessionManager.getBranch() as ReadonlyArray<{ type?: string; message?: { role?: string; content?: unknown } }>);
 }
 
+// Only a BARE continue-style prompt resumes the earlier request and keeps its constraint. An affirmation
+// ("sure, continue") or "finish it" may be accepting an offered fix, so it is a new request.
+const CONTINUEISH_PROMPT = /^\s*(?:continue|keep going|go on|resume)[\s.!…]*$/i;
+
 /** Explicit current-user constraint only; a plan, reviewer, quote or earlier request cannot set it. */
 export function currentRequestForbidsEdits(ctx: ExtensionContext): boolean {
 	const branch = ctx.sessionManager.getBranch();
@@ -119,6 +123,7 @@ export function currentRequestForbidsEdits(ctx: ExtensionContext): boolean {
 			.replace(/```[\s\S]*?(?:```|$)|~~~[\s\S]*?(?:~~~|$)/g, " ")
 			.replace(/^\s*>.*$/gm, " ")
 			.replace(/`[^`\n]*(?:`|$)|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|“[^”]*”|‘[^’]*’/g, " ");
+		if (CONTINUEISH_PROMPT.test(text)) continue;
 		// These explicit declarations are supported, not a general natural-language intent classifier.
 		return /(?:^|[.!?;]\s+)This is a read-only (?:verification|review|assessment) request\s*[:,.]/i.test(prose) &&
 			/\b(?:do|must) not edit(?:, write, stage, commit, restore, or remove)? any project files?\b/i.test(prose);
