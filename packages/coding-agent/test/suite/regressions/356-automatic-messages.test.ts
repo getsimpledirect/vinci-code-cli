@@ -6,6 +6,8 @@ import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
 	clearVinciAutomationStop,
+	proposalConcernsDeclinedAction,
+	recordVinciDeclinedAction,
 	resetVinciDeclinedActions,
 	sendVinciControl,
 	VINCI_AUTOMATIC_MARKER,
@@ -17,6 +19,7 @@ import {
 	resetVinciVerificationState,
 } from "../../../../../vinci/extensions/lib/verification-state.ts";
 import character from "../../../../../vinci/extensions/vinci-character.ts";
+import guard from "../../../../../vinci/extensions/vinci-guard.ts";
 import scope from "../../../../../vinci/extensions/vinci-scope.ts";
 import verification from "../../../../../vinci/extensions/vinci-verification.ts";
 import workspace from "../../../../../vinci/extensions/vinci-workspace.ts";
@@ -115,6 +118,39 @@ function createFixture(extensions: Array<(api: never) => void>, choice = SKIP) {
 	};
 }
 
+/** Every `.sendMessage(...)` call's argument text, cut at its matching close paren (strings and templates skipped). */
+function sendMessageCalls(source: string): string[] {
+	const calls: string[] = [];
+	for (const start of source.matchAll(/\.sendMessage\s*(?:<[^>]*>)?\s*\(/g)) {
+		let i = (start.index ?? 0) + start[0].length;
+		const from = i;
+		let depth = 1;
+		const templates: number[] = [];
+		while (i < source.length && depth > 0) {
+			const ch = source[i];
+			if (ch === '"' || ch === "'") {
+				for (i++; i < source.length && source[i] !== ch; i++) if (source[i] === "\\") i++;
+			} else if (ch === "`" || (ch === "}" && templates.length > 0 && templates[templates.length - 1] === depth)) {
+				if (ch === "}") templates.pop();
+				for (i++; i < source.length && source[i] !== "`"; i++) {
+					if (source[i] === "\\") i++;
+					else if (source[i] === "$" && source[i + 1] === "{") {
+						templates.push(depth);
+						i++;
+						break;
+					}
+				}
+			} else if (ch === "/" && source[i + 1] === "/") {
+				while (i < source.length && source[i] !== "\n") i++;
+			} else if (ch === "(" || ch === "{" || ch === "[") depth++;
+			else if (ch === ")" || ch === "}" || ch === "]") depth--;
+			i++;
+		}
+		calls.push(source.slice(from, i - 1));
+	}
+	return calls;
+}
+
 const OFFER = "The index is corrupt. The standard fix is `rm .git/index && git reset`. Want me to run it?";
 
 describe("Issue #356: automatic messages", () => {
@@ -151,16 +187,37 @@ describe("Issue #356: automatic messages", () => {
 		expect(started?.message?.content.startsWith(VINCI_AUTOMATIC_MARKER)).toBe(true);
 	});
 
-	it("census: every sendMessage and injected message in vinci/extensions goes through the marker", () => {
+	it("census: every sendMessage in vinci/extensions and vinci/extensions/lib goes through the marker", () => {
 		const unmarked: string[] = [];
-		for (const file of readdirSync(EXTENSIONS).filter((name) => name.endsWith(".ts"))) {
-			const source = readFileSync(join(EXTENSIONS, file), "utf8");
-			for (const match of source.matchAll(/pi\.sendMessage(?:<[^>]*>)?\(\s*\{([\s\S]*?)\n\s*\},/g)) {
-				if (!/content: vinciAutomaticMessage\(/.test(match[1] ?? "")) unmarked.push(file);
+		const seen = new Set<string>();
+		const files = [
+			...readdirSync(EXTENSIONS).filter((name) => name.endsWith(".ts")),
+			...readdirSync(join(EXTENSIONS, "lib"))
+				.filter((name) => name.endsWith(".ts"))
+				.map((name) => `lib/${name}`),
+		];
+		for (const file of files) {
+			for (const call of sendMessageCalls(readFileSync(join(EXTENSIONS, file), "utf8"))) {
+				seen.add(file);
+				if (!/\bcontent: vinciAutomaticMessage\(/.test(call)) unmarked.push(`${file}: ${call.slice(0, 80)}`);
 			}
 		}
-		const control = readFileSync(join(EXTENSIONS, "lib", "control.ts"), "utf8");
-		expect(control).toMatch(/content: vinciAutomaticMessage\(content\)/);
+		// The scan reaches lib/ and generic calls, and cuts each call at its own close paren.
+		expect([...seen]).toEqual(expect.arrayContaining(["lib/control.ts", "vinci-crew.ts", "vinci-character.ts"]));
+		expect(
+			sendMessageCalls(
+				"pi.sendMessage({ customType: 'a', content: `x $" +
+					"{f({ y: 1 })}`, details: { z: [1] } }, { deliverAs: 'steer' });\nother({ content: vinciAutomaticMessage(q) });",
+			),
+		).toHaveLength(1);
+		expect(
+			sendMessageCalls(
+				"pi.sendMessage(\n  {\n    content: `a $" + "{b}`,\n  },\n);\nx({ content: vinciAutomaticMessage(c) })",
+			)[0],
+		).not.toMatch(/vinciAutomaticMessage/);
+		expect(readFileSync(join(EXTENSIONS, "lib", "control.ts"), "utf8")).toMatch(
+			/content: vinciAutomaticMessage\(content\)/,
+		);
 		expect(unmarked).toEqual([]);
 	});
 
@@ -205,6 +262,55 @@ describe("Issue #356: automatic messages", () => {
 		);
 		characterCopy.resetVinciDeclinedActions();
 		expect(scopeCopy.vinciDeclinedActions()).toHaveLength(0);
+	});
+
+	it("a declined command longer than 60 characters is still recognised when proposed again verbatim", async () => {
+		const long = "npx --yes rimraf ./packages/coding-agent/dist ./packages/agent/dist ./packages/ai/dist";
+		expect(long.length).toBeGreaterThan(60);
+		const f = createFixture([scope, character]);
+		await f.type("Check what changed in this repo with git status --porcelain.");
+		recordVinciDeclinedAction("running this command", long);
+		expect(vinciDeclinedActions()[0]?.detail.endsWith("…")).toBe(true);
+		expect(proposalConcernsDeclinedAction(`To clean up, run\n\`${long}\``)).toBe(true);
+		const offer = `The build output is stale. The fix is \`${long}\`. Want me to run it?`;
+		expect(await f.answer(offer)).toBe(offer);
+		expect(f.sent).toEqual([]);
+	});
+
+	it("confirmRisky records only an explicit 'No, don't'; cancel blocks without recording", async () => {
+		const cancel = createFixture([guard], undefined as never);
+		const cancelled = await cancel.call("bash", { command: "git reset --hard HEAD" });
+		expect(cancelled?.block).toBe(true);
+		expect(vinciDeclinedActions()).toEqual([]);
+		const deny = createFixture([guard], "No, don't");
+		expect((await deny.call("bash", { command: "git reset --hard HEAD" }))?.block).toBe(true);
+		expect(vinciDeclinedActions().map((d) => [d.action, d.detail])).toEqual([
+			["running this command", "git reset --hard HEAD"],
+		]);
+	});
+
+	it("confirmSafely records the exact path on 'No, don't', and nothing on cancel", async () => {
+		const cancel = createFixture([guard], undefined as never);
+		expect((await cancel.call("read", { path: ".env" }))?.block).toBe(true);
+		expect(vinciDeclinedActions()).toEqual([]);
+		const deny = createFixture([guard], "No, don't");
+		expect((await deny.call("read", { path: ".env" }))?.block).toBe(true);
+		expect(vinciDeclinedActions().map((d) => [d.action, d.detail])).toEqual([["read a secrets file", ".env"]]);
+		expect(proposalConcernsDeclinedAction("I can read .env to check the token. Want me to?")).toBe(true);
+	});
+
+	it("a new session starts with no declines, even when its first prompt is a continue", async () => {
+		const f = createFixture([scope, character]);
+		await f.type("Check what changed in this repo with git status --porcelain.");
+		recordVinciDeclinedAction("a step that would delete files", "rm .git/index");
+		await f.emit("session_start", { type: "session_start", reason: "new" });
+		expect(vinciDeclinedActions()).toEqual([]);
+		recordVinciDeclinedAction("a step that would delete files", "rm .git/index");
+		await f.emit("session_start", { type: "session_start", reason: "resume" });
+		await f.type("continue");
+		expect(vinciDeclinedActions()).toEqual([]);
+		expect(await f.answer(OFFER)).not.toBe(OFFER);
+		expect(f.sent.some((m) => m.content.includes("declined"))).toBe(false);
 	});
 
 	it("a new request resets the declined list; a bare continue keeps it", async () => {

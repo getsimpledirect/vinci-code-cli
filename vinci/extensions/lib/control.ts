@@ -124,7 +124,8 @@ export function persistVinciVerificationState(): void {
 // CLI-111 (#356): every message an extension injects reaches the model as a user turn, so it says it is
 // automatic. While the user has declined an action in this task, it also says not to propose it again.
 export const VINCI_AUTOMATIC_MARKER = "[Automatic message from Vinci, not from the user]";
-type DeclinedAction = { action: string; detail: string };
+// `detail` is for display (shortened); `match` is the full normalized command or path used to spot a re-proposal.
+type DeclinedAction = { action: string; detail: string; match: string };
 // Each extension loads its own copy of this module; the list lives on globalThis like the stop store.
 const DECLINED_STORE_KEY = Symbol.for("vinci.declined-actions");
 type VinciDeclinedGlobal = typeof globalThis & { [DECLINED_STORE_KEY]?: DeclinedAction[] };
@@ -136,8 +137,8 @@ const declinedActions: DeclinedAction[] = declinedGlobal[DECLINED_STORE_KEY];
 export function recordVinciDeclinedAction(action: string, detail = ""): void {
   // The first command of a chain is what the model proposes ("rm .git/index && git reset" -> "rm .git/index").
   const first = detail.split(/&&|\|\||;|\n/)[0]?.replace(/\s+/g, " ").trim() ?? "";
-  const entry = { action: action.trim(), detail: first.length > 60 ? `${first.slice(0, 59)}…` : first };
-  if (!entry.action || declinedActions.some((d) => d.action === entry.action && d.detail === entry.detail)) return;
+  const entry = { action: action.trim(), detail: first.length > 60 ? `${first.slice(0, 59)}…` : first, match: first.toLowerCase() };
+  if (!entry.action || declinedActions.some((d) => d.action === entry.action && d.match === entry.match)) return;
   declinedActions.push(entry);
   if (declinedActions.length > 5) declinedActions.shift();
 }
@@ -162,7 +163,7 @@ export function proposalConcernsDeclinedAction(text: string): boolean {
   const flat = text.replace(/\s+/g, " ").toLowerCase();
   return declinedActions.some(
     (d) =>
-      (d.detail && flat.includes(d.detail.toLowerCase())) ||
+      (d.match && flat.includes(d.match)) ||
       DECLINED_VERBS.some(([inAction, inText]) => inAction.test(d.action) && inText.test(text)),
   );
 }

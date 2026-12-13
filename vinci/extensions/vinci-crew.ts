@@ -1457,6 +1457,7 @@ export async function messageRunningAgent(h: Helper | undefined, message: string
     const state = await client.getState();
     // Re-check the helper/client after the await: agent_end may have raced the get_state response.
     if (h.status !== "working" || h.client !== client || !state.isStreaming) return MESSAGE_REJECTED;
+    // No automatic marker (CLI-111): the lead agent writes this steer on purpose for its teammate, so it is the teammate's real instruction, not Vinci automation.
     await client.steer(instruction);
     h.messagedDuringRun = true;
     const stateAfterSteer = await client.getState();

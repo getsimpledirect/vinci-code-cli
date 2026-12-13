@@ -612,6 +612,9 @@ export default function (pi: ExtensionAPI) {
   let dependencyGuidanceSent = false;
   let dependencyName = "";
 
+  // CLI-111: the declined-action store is process-global; a new, resumed or forked session starts with none.
+  pi.on("session_start", () => resetVinciDeclinedActions());
+
   // Track the user's request; a new request resets scope memory (fresh scope per task).
   pi.on("input", async (event, ctx) => {
     // CLI-111: declined actions last for the task; a new request (not a bare continue) resets them.
