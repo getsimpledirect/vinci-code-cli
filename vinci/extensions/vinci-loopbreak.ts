@@ -42,7 +42,8 @@ import {
   vinciTaskIdOf,
 } from "./lib/hard-stop.ts";
 import { isVinciFinalizationCommand, isVinciUnattended } from "./lib/unattended.ts";
-import { isPendingVinciSourceOwnershipInspection } from "./lib/source-ownership-state.ts";
+import { currentRequestForbidsEdits } from "./lib/grader.ts";
+import { isPendingVinciSourceOwnershipInspection, pendingVinciSourceOwnershipPaths } from "./lib/source-ownership-state.ts";
 import { getVinciUiState } from "./lib/ui-state.ts";
 import {
   installVinciUsageAccumulator,
@@ -1492,9 +1493,17 @@ export default function (pi: ExtensionAPI) {
     // Plan mode is read-only BY DESIGN: steering toward "make one small edit" or reserving calls for
     // a mutation contradicts the mode and deadlocks against the plan gate (round-2 audit P1-1) — the
     // ownership/runway machinery is implementation pacing, so it is skipped entirely while planning.
+    // A current request that explicitly forbids edits is read-only work too: no implementation pacing.
     const planningMode = getVinciUiState().mode === "plan";
+    let readOnlyRequest = false;
+    try {
+      readOnlyRequest = typeof ctx.sessionManager?.getBranch === "function" && currentRequestForbidsEdits(ctx);
+    } catch {
+      readOnlyRequest = false;
+    }
+    const implementationPending = !planningMode && !readOnlyRequest;
     if (
-      !planningMode &&
+      implementationPending &&
       !mutationSucceeded &&
       !ownershipSteerSent &&
       calls >= PRE_MUTATION_STEER &&
@@ -1515,7 +1524,7 @@ export default function (pi: ExtensionAPI) {
     const preMutationVerification = verificationCall;
     const requiredOwnershipInspection = isPendingVinciSourceOwnershipInspection(tool, event.input);
     if (
-      !planningMode &&
+      implementationPending &&
       !mutationSucceeded &&
       ownershipSteerCall > 0 &&
       calls > ownershipSteerCall + PRE_MUTATION_GRACE_CALLS &&
@@ -1534,7 +1543,13 @@ export default function (pi: ExtensionAPI) {
           if (ctx.hasUI) ctx.ui.notify("Vinci has enough evidence — reserving the remaining actions for the fix.", "info");
           sendVinciControl(pi, "vinci-mutation-runway", MUTATION_RUNWAY_STEER);
         }
-        return refuseFinalization(ctx, "reserve", command, "Vinci reserved the remaining actions for implementation or an answer.");
+        // Keep the prefix (categories and tests match it) and say what blocks and what to do next.
+        const pendingOwnership = pendingVinciSourceOwnershipPaths();
+        const refusal =
+          pendingOwnership.length > 0
+            ? `Vinci reserved the remaining actions for implementation or an answer. Blocker: pending dependency ownership reads (${pendingOwnership.slice(0, 3).join(", ")}). Next: read those owning source files, then make the edit or answer.`
+            : "Vinci reserved the remaining actions for implementation or an answer. Blocker: pre-mutation investigation runway is exhausted before any project change. Next: apply a targeted edit/write at the owning file, run a direct focused check, or answer from what you found.";
+        return refuseFinalization(ctx, "reserve", command, refusal);
       }
     }
 
@@ -1560,7 +1575,25 @@ export default function (pi: ExtensionAPI) {
       postMutationInspections++;
       if (postMutationInspections > POST_MUTATION_INSPECTION_LIMIT) {
         sendVinciControl(pi, "vinci-post-mutation-runway", POST_MUTATION_STEER);
-        return refuseFinalization(ctx, "reserve", command, "Vinci reserved the remaining actions for verification or the final answer.");
+        const pendingCheck = vinciRequiredVerificationCommand(verificationState) || vinciVerificationCommand(verificationState);
+        const unverified =
+          verificationState.variant === "normal" && (verificationState.status === "failed" || verificationState.status === "stale");
+        const blocker = !unverified
+          ? "post-mutation inspection limit reached"
+          : verificationState.status === "stale"
+            ? "the latest change has not been verified yet"
+            : pendingCheck
+              ? `required check \`${pendingCheck}\` failed`
+              : "the latest check failed";
+        const next = unverified && pendingCheck
+          ? `call \`rerun_check\` or run \`${pendingCheck}\` directly, or give your final answer`
+          : "run the narrowest focused check directly or give your final answer";
+        return refuseFinalization(
+          ctx,
+          "reserve",
+          command,
+          `Vinci reserved the remaining actions for verification or the final answer. Blocker: ${blocker}. Next: ${next}.`,
+        );
       }
     }
 
