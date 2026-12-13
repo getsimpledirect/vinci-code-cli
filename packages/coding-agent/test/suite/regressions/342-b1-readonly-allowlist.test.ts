@@ -21,6 +21,7 @@ import loopbreak, { isReadOnlyShellCommand } from "../../../../../vinci/extensio
 import renderExtension from "../../../../../vinci/extensions/vinci-render.ts";
 import type { ToolDefinition } from "../../../src/core/extensions/types.ts";
 import { createBashTool } from "../../../src/core/tools/bash.ts";
+import { vinciBlockCategory } from "../../../src/core/vinci-block-category.ts";
 import { ToolExecutionComponent } from "../../../src/modes/interactive/components/tool-execution.ts";
 import { initTheme, theme } from "../../../src/modes/interactive/theme/theme.ts";
 
@@ -356,15 +357,19 @@ describe("Issue #342 B2: pacing refusals explain themselves", () => {
 		const compound = await f.call("bash", { command: "cd pkg && sed -n '1,10p' src/app.mjs" });
 		expect(compound?.block).toBe(true);
 		expect(compound?.reason).toContain(
-			"Vinci reserved the remaining actions for implementation or an answer. Blocker: pre-mutation investigation runway is exhausted",
+			"Vinci reserved the remaining actions for implementation or an answer. Blocker: many look-ups and no change to the project yet",
 		);
 		expect(compound?.reason).toMatch(/Next: apply a targeted edit\/write/);
 
 		addVinciSourceOwnershipCandidates(["pkg/src/owner.mjs"]);
 		const pending = await f.call("bash", { command: "node -e 'console.log(1)'" });
 		expect(pending?.block).toBe(true);
-		expect(pending?.reason).toContain("Blocker: pending dependency ownership reads (pkg/src/owner.mjs)");
+		expect(pending?.reason).toContain(
+			"Blocker: the files that define this code have not been read yet (pkg/src/owner.mjs)",
+		);
 		expect(pending?.reason).toContain("Next: read those owning source files");
+		for (const reason of [compound?.reason, pending?.reason])
+			expect(vinciBlockCategory(reason ?? "")).toBe("reserved actions");
 	});
 
 	it("(2d) a request that forbids edits gets no implementation pacing; an ordinary request does", async () => {
@@ -399,6 +404,54 @@ describe("Issue #342 B2: pacing refusals explain themselves", () => {
 		expect(f.controls).toContain("vinci-source-ownership");
 	});
 
+	it("(2p-b) an affirmed continue or 'finish it' after a read-only request is a new request and gets pacing", async () => {
+		vi.stubEnv("VINCI_CODE", "1");
+		const repo = createRepo();
+		for (const reply of ["sure, continue", "ok, finish it", "finish", "yes continue", "yes, go on"]) {
+			const f = createLoopbreakFixture(repo);
+			await f.start(readOnlyPrompt);
+			await f.start(reply);
+			const results = [];
+			for (let i = 0; i < 12; i++) results.push(await f.call("bash", { command: `after-${i}` }));
+			expect(f.controls, reply).toContain("vinci-source-ownership");
+			expect(results[10]?.reason, reply).toMatch(
+				/^Vinci reserved the remaining actions for implementation or an answer\. Blocker:/,
+			);
+		}
+		// Bare forms still resume the read-only request.
+		for (const reply of ["keep going.", "Proceed!", " resume "]) {
+			const f = createLoopbreakFixture(repo);
+			await f.start(readOnlyPrompt);
+			await f.start(reply);
+			for (let i = 0; i < 12; i++) expect(await f.call("bash", { command: `bare-${i}` }), reply).toBeUndefined();
+		}
+	});
+
+	it("(2p-c) 'do not change anything, just look' then 'yes, go on' paces as an ordinary request", async () => {
+		vi.stubEnv("VINCI_CODE", "1");
+		const f = createLoopbreakFixture(createRepo());
+		await f.start("do not change anything, just look");
+		await f.start("yes, go on");
+		const results = [];
+		for (let i = 0; i < 12; i++) results.push(await f.call("bash", { command: `look-${i}` }));
+		expect(f.controls).toContain("vinci-source-ownership");
+		expect(results[10]?.reason).toContain("Blocker: many look-ups and no change to the project yet");
+	});
+
+	it("(2g-b) with no pending check the post-mutation refusal keeps the plain final-answer option", async () => {
+		vi.stubEnv("VINCI_CODE", "1");
+		const f = createLoopbreakFixture(createRepo());
+		await f.start("Fix pkg/src/app.mjs");
+		const edit = { path: "pkg/src/app.mjs", edits: [{ oldText: "x = 1", newText: "x = 2" }] };
+		expect(await f.call("edit", edit)).toBeUndefined();
+		await f.result("edit", edit, "Updated pkg/src/app.mjs", false);
+		for (let i = 1; i <= 3; i++)
+			expect(await f.call("bash", { command: `node -e "console.log(${i})"` })).toBeUndefined();
+		expect((await f.call("bash", { command: `node -e "console.log(4)"` }))?.reason).toBe(
+			"Vinci reserved the remaining actions for verification or the final answer. Blocker: many look-ups since the last change. Next: run the narrowest focused check directly or give your final answer.",
+		);
+	});
+
 	it("(2g) the post-mutation refusal names the failed check and rerun_check", async () => {
 		vi.stubEnv("VINCI_CODE", "1");
 		const f = createLoopbreakFixture(createRepo());
@@ -413,8 +466,10 @@ describe("Issue #342 B2: pacing refusals explain themselves", () => {
 		const fourth = await f.call("bash", { command: `node -e "console.log(4)"` });
 		expect(fourth?.block).toBe(true);
 		expect(fourth?.reason).toBe(
-			"Vinci reserved the remaining actions for verification or the final answer. Blocker: required check `node --test test/focused.test.mjs` failed. Next: call `rerun_check` or run `node --test test/focused.test.mjs` directly, or give your final answer.",
+			"Vinci reserved the remaining actions for verification or the final answer. Blocker: required check `node --test test/focused.test.mjs` failed. Next: call `rerun_check` or run `node --test test/focused.test.mjs` directly, or give a final answer that says this check has not passed.",
 		);
 		expect(f.controls).toContain("vinci-post-mutation-runway");
+		// The shared category table still files the new wording under "reserved actions".
+		expect(vinciBlockCategory(fourth?.reason ?? "")).toBe("reserved actions");
 	});
 });

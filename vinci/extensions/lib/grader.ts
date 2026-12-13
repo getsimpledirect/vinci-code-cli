@@ -107,9 +107,9 @@ export function gatherTask(ctx: ExtensionContext): string {
 	return taskFromBranch(ctx.sessionManager.getBranch() as ReadonlyArray<{ type?: string; message?: { role?: string; content?: unknown } }>);
 }
 
-// A bare "continue"-style prompt resumes the earlier request; it does not replace that request's constraint.
-const CONTINUEISH_PROMPT =
-	/^\s*(?:(?:ok(?:ay)?|yes|yeah|yep|sure)[,\s]+)?(?:continue|keep going|go on|carry on|resume|finish(?:\s+it)?)[\s.!…]*$/i;
+// Only a BARE continue-style prompt resumes the earlier request and keeps its constraint. An affirmation
+// ("sure, continue") or "finish it" may be accepting an offered fix, so it is a new request.
+const CONTINUEISH_PROMPT = /^\s*(?:continue|keep going|go on|resume|proceed)[\s.!…]*$/i;
 
 /** Explicit current-user constraint only; a plan, reviewer, quote or earlier request cannot set it. */
 export function currentRequestForbidsEdits(ctx: ExtensionContext): boolean {

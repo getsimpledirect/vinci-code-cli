@@ -1547,8 +1547,8 @@ export default function (pi: ExtensionAPI) {
         const pendingOwnership = pendingVinciSourceOwnershipPaths();
         const refusal =
           pendingOwnership.length > 0
-            ? `Vinci reserved the remaining actions for implementation or an answer. Blocker: pending dependency ownership reads (${pendingOwnership.slice(0, 3).join(", ")}). Next: read those owning source files, then make the edit or answer.`
-            : "Vinci reserved the remaining actions for implementation or an answer. Blocker: pre-mutation investigation runway is exhausted before any project change. Next: apply a targeted edit/write at the owning file, run a direct focused check, or answer from what you found.";
+            ? `Vinci reserved the remaining actions for implementation or an answer. Blocker: the files that define this code have not been read yet (${pendingOwnership.slice(0, 3).join(", ")}). Next: read those owning source files, then make the edit or answer.`
+            : "Vinci reserved the remaining actions for implementation or an answer. Blocker: many look-ups and no change to the project yet. Next: apply a targeted edit/write at the owning file, run a direct focused check, or answer from what you found.";
         return refuseFinalization(ctx, "reserve", command, refusal);
       }
     }
@@ -1579,15 +1579,18 @@ export default function (pi: ExtensionAPI) {
         const unverified =
           verificationState.variant === "normal" && (verificationState.status === "failed" || verificationState.status === "stale");
         const blocker = !unverified
-          ? "post-mutation inspection limit reached"
+          ? "many look-ups since the last change"
           : verificationState.status === "stale"
             ? "the latest change has not been verified yet"
             : pendingCheck
               ? `required check \`${pendingCheck}\` failed`
               : "the latest check failed";
-        const next = unverified && pendingCheck
-          ? `call \`rerun_check\` or run \`${pendingCheck}\` directly, or give your final answer`
-          : "run the narrowest focused check directly or give your final answer";
+        // With a failed or unrun check, the answer must say so; a plain final answer is only offered otherwise.
+        const next = !unverified
+          ? "run the narrowest focused check directly or give your final answer"
+          : pendingCheck
+            ? `call \`rerun_check\` or run \`${pendingCheck}\` directly, or give a final answer that says this check has not passed`
+            : "run the narrowest focused check directly, or give a final answer that says the change has not been verified";
         return refuseFinalization(
           ctx,
           "reserve",
