@@ -340,6 +340,8 @@ export interface ExtensionContext {
 	/** Declare an exit code for a successful headless run. Ignored when the host exits for another
 	 * reason. Last writer wins across extensions; the hint resets at each agent_start. */
 	declareHeadlessExitHint?(exitCode: number): void;
+	/** Record that a deferred cap turnstop aborted the active run so print/JSON modes preserve exit hint 3. */
+	declareDeferredCapAbort?(): void;
 	/** Get current context usage for the active model. */
 	getContextUsage(): ContextUsage | undefined;
 	/** Trigger compaction without awaiting completion. */

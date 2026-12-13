@@ -59,6 +59,7 @@ export interface BashToolDetails {
 	fullOutputPath?: string;
 	sandboxDenied?: boolean;
 	sandboxDenialReason?: VinciSandboxDenialReason;
+	hasStdout?: boolean;
 	/** Observed completion only; no command text or child environment is retained here. */
 	execution?: {
 		exitCode: number | null;
@@ -107,6 +108,8 @@ export interface BashOperations {
 		sandboxDenialReason?: VinciSandboxDenialReason;
 	}>;
 }
+
+const localExecHasStdout = new WeakMap<object, boolean>();
 
 /**
  * Create bash operations using pi's built-in local shell execution backend.
@@ -194,8 +197,14 @@ export function createLocalBashOperations(options?: { shellPath?: string }): Bas
 						if (child?.pid) killProcessTree(child.pid);
 					}, timeoutMs);
 				}
-				// Stream stdout and stderr.
-				child.stdout?.on("data", onData);
+				// Stream stdout and stderr, tracking whether stdout carried any non-whitespace output.
+				let sawStdoutText = false;
+				child.stdout?.on("data", (chunk: Buffer) => {
+					if (!sawStdoutText && /\S/.test(chunk.toString("utf8"))) {
+						sawStdoutText = true;
+					}
+					onData(chunk);
+				});
 				child.stderr?.on("data", onData);
 				// Handle abort signal by killing the entire process tree.
 				if (signal) {
@@ -226,14 +235,20 @@ export function createLocalBashOperations(options?: { shellPath?: string }): Bas
 				if (exitCode !== 0 && exitCode !== null) {
 					if (sandbox?.startupToken && startupOutput.trim() !== sandbox.startupToken) {
 						seatbeltMonitor?.stop();
-						return { exitCode, sandboxDenied: true, sandboxDenialReason: "startup" };
+						const result = { exitCode, sandboxDenied: true, sandboxDenialReason: "startup" as const };
+						localExecHasStdout.set(result, sawStdoutText);
+						return result;
 					}
 					if (seatbeltMonitor) {
-						return { exitCode, ...(await seatbeltMonitor.finish(true)) };
+						const result = { exitCode, ...(await seatbeltMonitor.finish(true)) };
+						localExecHasStdout.set(result, sawStdoutText);
+						return result;
 					}
 				}
 				seatbeltMonitor?.stop();
-				return { exitCode };
+				const result = { exitCode };
+				localExecHasStdout.set(result, sawStdoutText);
+				return result;
 			} finally {
 				seatbeltMonitor?.stop();
 				if (startupPipe) {
@@ -528,6 +543,7 @@ export function createBashToolDefinition(
 
 			try {
 				let exitCode: number | null;
+				let hasStdout: boolean | undefined;
 				let sandboxDenied: boolean | undefined;
 				let sandboxDenialReason: VinciSandboxDenialReason | undefined;
 				try {
@@ -539,6 +555,7 @@ export function createBashToolDefinition(
 						sandbox: spawnContext.sandbox,
 					});
 					exitCode = result.exitCode;
+					hasStdout = localExecHasStdout.get(result);
 					sandboxDenied = result.sandboxDenied;
 					sandboxDenialReason = result.sandboxDenialReason;
 				} catch (err) {
@@ -574,6 +591,7 @@ export function createBashToolDefinition(
 					content: [{ type: "text", text: outputText }],
 					details: {
 						...details,
+						...(hasStdout !== undefined ? { hasStdout } : {}),
 						execution: {
 							exitCode,
 							cwd: spawnContext.cwd,

@@ -335,6 +335,7 @@ export class ExtensionRunner {
 	private staleMessage: string | undefined;
 	private stopEmitOnStale = false;
 	private headlessExitHint: number | undefined;
+	private deferredCapAbort = false;
 
 	constructor(
 		extensions: Extension[],
@@ -687,6 +688,10 @@ export class ExtensionRunner {
 		return this.headlessExitHint;
 	}
 
+	isDeferredCapAbort(): boolean {
+		return this.deferredCapAbort;
+	}
+
 	/**
 	 * Create an ExtensionContext for use in event handlers and tool execution.
 	 * Context values are resolved at call time, so changes via bindCore/bindUI are reflected.
@@ -757,6 +762,10 @@ export class ExtensionRunner {
 					throw new Error("Headless exit hint must be an integer from 1 to 255");
 				}
 				runner.headlessExitHint = exitCode;
+			},
+			declareDeferredCapAbort: () => {
+				runner.assertActive();
+				runner.deferredCapAbort = true;
 			},
 			getContextUsage: () => {
 				runner.assertActive();
@@ -879,7 +888,10 @@ export class ExtensionRunner {
 	async emit<TEvent extends RunnerEmitEvent>(event: TEvent): Promise<RunnerEmitResult<TEvent>> {
 		let result: SessionBeforeEventResult | undefined;
 		if (this.stopEmitOnStale) return result as RunnerEmitResult<TEvent>;
-		if (event.type === "agent_start") this.headlessExitHint = undefined;
+		if (event.type === "agent_start") {
+			this.headlessExitHint = undefined;
+			this.deferredCapAbort = false;
+		}
 		const ctx = this.createContext();
 
 		for (const ext of this.extensions) {
