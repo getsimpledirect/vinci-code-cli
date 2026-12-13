@@ -254,4 +254,65 @@ describe("Issue #360: no false change claim; the answer is kept", () => {
 		expect(receipt).toMatch(/^Implemented the runtime fix\.\n\nDone — please check it:/);
 		expect(receipt).not.toContain("All tests passed");
 	});
+
+	it.each([
+		["Why does the test fail?", true],
+		["What is wrong with this function?", true],
+		["Is this build broken?", true],
+		["How would I fix the failing test?", true],
+		["Can you fix the failing test?", false],
+		["Could you update the README?", false],
+		["Why does the test fail? Fix it.", false],
+		["Fix the failing test.", false],
+	])("a question alone never starts a repair: %j -> question %s", async (prompt, question) => {
+		vi.stubEnv("VINCI_CODE", "1");
+		const f = createFixture();
+		await f.type(prompt);
+		recordVinciVerification(CHECK, false, "1 failed: expected 5, got -1", true, "behavioral");
+		const final = await f.answer("The check fails because add subtracts.");
+		expect(final.startsWith("The check fails because add subtracts.")).toBe(true);
+		if (question) {
+			expect(final).toContain(`The project’s check (${CHECK}) is not passing; I haven’t changed anything.`);
+			expect(final).not.toMatch(REPAIR);
+			expect(f.sent).toEqual([]);
+		} else {
+			expect(final).toContain("The check that proves this works is still failing");
+			expect(f.sent.at(-1)).toMatch(/make one targeted repair/);
+		}
+	});
+
+	it("success-claim sentences are dropped from the kept answer; the rest of the explanation stays", async () => {
+		vi.stubEnv("VINCI_CODE", "1");
+		for (const claim of ["It works now.", "Fixed it — everything works.", "Everything is set.", "All good."]) {
+			resetVinciVerificationState();
+			const f = createFixture();
+			await f.type(QUESTION);
+			recordVinciVerification(CHECK, false, "1 failed", true, "behavioral");
+			const final = await f.answer(
+				`The bug is in add. ${claim} Change \`a - b\` to \`a + b\`.\nOnce you change it, it works.`,
+			);
+			expect(final, claim).toMatch(
+				/^The bug is in add\. Change `a - b` to `a \+ b`\.\nOnce you change it, it works\.\n\nThe project’s check/,
+			);
+			expect(final, claim).not.toContain(claim);
+		}
+	});
+
+	it("with nothing changed, the model's change claim leaves the held-step handoff and the zero-test note claims no work", async () => {
+		vi.stubEnv("VINCI_CODE", "1");
+		const waiting = "I've made the change. Waiting for your go-ahead to run the migration.";
+		expect(confirmationGateHandoff(waiting, ["prisma migrate dev"], false)).toBe(
+			"Waiting for your go-ahead to run the migration.",
+		);
+		expect(confirmationGateHandoff(waiting, ["prisma migrate dev"], true)).toBe(waiting);
+
+		const f = createFixture();
+		await f.type(QUESTION);
+		recordVinciVerification("npm test", false, "no tests ran", false, "behavioral", undefined, true, undefined, true);
+		expect(getVinciVerificationState().mutationRevision).toBe(0);
+		const final = await f.answer("There are no tests wired to npm test.");
+		expect(final).toBe(
+			"There are no tests wired to npm test.\n\nnpm test ran without executing tests, so nothing was verified. I haven’t changed anything.",
+		);
+	});
 });

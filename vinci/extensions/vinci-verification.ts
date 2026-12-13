@@ -73,7 +73,13 @@ import {
 export { vinciVerificationDisabled };
 import { redactSecrets } from "./lib/secrets.ts";
 import { recordVinciTaskCall } from "./lib/usage-accumulator.ts";
-import { CONTINUEISH_PROMPT, currentRequestForbidsEdits, NO_EDIT_STEER_LINE, RESUME_PROMPT } from "./lib/grader.ts";
+import {
+  CONTINUEISH_PROMPT,
+  currentRequestForbidsEdits,
+  NO_EDIT_STEER_LINE,
+  RESUME_PROMPT,
+  requestIsQuestionOnly,
+} from "./lib/grader.ts";
 import { isAdvisoryRequest } from "./vinci-scope.ts";
 import { bashLooksMutating } from "./vinci-undo.ts";
 
@@ -973,8 +979,8 @@ function userMessageText(content: string | readonly { type: string; text?: strin
   return typeof content === "string" ? content : textContent(content);
 }
 
-/** CLI-112: the latest user request (a bare "continue" keeps the one before) is one vinci-scope treats as
- *  read-only (an explanation, plan or how-to question), so it blocks edits for it. */
+/** CLI-112: the latest user request (a bare "continue" keeps the one before) only asks, with no edit
+ *  instruction (grader's requestIsQuestionOnly), or is one vinci-scope keeps read-only (isAdvisoryRequest). */
 function currentRequestIsQuestion(ctx: ExtensionContext): boolean {
   const branch = ctx.sessionManager?.getBranch?.() ?? [];
   for (let index = branch.length - 1; index >= 0; index--) {
@@ -982,7 +988,7 @@ function currentRequestIsQuestion(ctx: ExtensionContext): boolean {
     if (entry.type !== "message" || entry.message.role !== "user") continue;
     const text = userMessageText(entry.message.content);
     if (CONTINUEISH_PROMPT.test(text)) continue;
-    return isAdvisoryRequest(text);
+    return requestIsQuestionOnly(text) || isAdvisoryRequest(text);
   }
   return false;
 }
@@ -1808,8 +1814,11 @@ function questionCheckReport(
 }
 
 // The worst message a user can receive, at their lowest moment — it must answer, in order: what
-// happened, is my stuff okay, what do I do next. The FIRST LINE stays machine-readable ("Blocked: …"):
-// the outcome classifier and the receipt widget key on that prefix. Never "recovery attempts" or
+// happened, is my stuff okay, what do I do next. Its "Blocked: …" line is machine-readable: the outcome
+// classifier (task-outcome.ts via vinciBlockedStatusLine) takes the first Blocked line ANYWHERE in the
+// message, so the model's answer may sit above it (keepModelText drops the model's own Blocked and
+// WAITING lines so ours is the one read). The only first-line reader is task-outcome's `WAITING:`
+// check, and none of our closures is a WAITING message. Never "recovery attempts" or
 // "no success claim was recorded" — verifier internals read as bureaucratic self-exoneration.
 function blockedMessage(
   status: "stale" | "failed",
@@ -1924,7 +1933,11 @@ function staticUnverifiedNote(text: string, isWeb: boolean, ranTheCode = false):
   return clean ? `${clean}\n\n${suffix}` : suffix;
 }
 
-function zeroCollectionUnverifiedNote(text: string, command: string): string {
+function zeroCollectionUnverifiedNote(text: string, command: string, madeChanges: boolean): string {
+  // CLI-112: "Done" claims work; with nothing changed the note is a report under the answer.
+  if (!madeChanges) {
+    return keepModelText(text, `${shortCommand(command)} ran without executing tests, so nothing was verified. I haven’t changed anything.`);
+  }
   const warning = `Done — please check it: ${shortCommand(command)} ran without executing tests, so nothing was verified.`;
   const clean = text
     .replace(/^\s*Blocked\s*[:—].*$/gim, "")
@@ -1939,14 +1952,15 @@ function zeroCollectionUnverifiedNote(text: string, command: string): string {
  *  held step in the order they were attempted: naming only the last one (e.g. "deploy") invites the
  *  user to run it without its prerequisites (e.g. the migration). */
 export function confirmationGateHandoff(text: string, actions: readonly string[], madeChanges = true): string {
-  const clean = text.trim();
+  // CLI-112: with no change made in this task, the model's own claim of one goes too.
+  const clean = (madeChanges ? text : dropSentences(text, isChangeClaim)).trim();
   // The model may already have explained it's waiting on the user; if so, keep its wording.
   if (
     /\b(?:your (?:go-ahead|confirmation|approval|permission|okay|ok)\b|confirm (?:it|this) yourself|waiting (?:on|for) (?:you|your)|approve (?:it|this|the)\b|run (?:it|this|that) yourself|in an interactive)/i.test(
       clean,
     )
   ) {
-    return text;
+    return madeChanges ? text : clean;
   }
   const named = actions.filter(Boolean);
   const plural = named.length > 1;
@@ -2026,16 +2040,44 @@ function replaceAssistantText(message: AssistantMessage, text: string): Assistan
   return { ...message, content: [...content, { type: "text", text }] };
 }
 
+// CLI-112 (#360): sentences a "not confirmed / not passing / nothing changed" report contradicts.
+// A conditional ("once you change it, it works") is advice, not a claim, and stays.
+const SUCCESS_SENTENCE =
+  /^\W*(?:(?:all\s+)?(?:done|fixed|finished|complete[d]?|resolved)(?:\s+(?:it|now))*|all (?:good|set|done|fixed))\b\W*$|\b(?:it|this|that|everything|the (?:tests?|fix|code|bug|check))\s+(?:now\s+)?(?:works|is working|passes|is (?:all\s+)?(?:fixed|set|good|done|resolved|working))\b|\bworks now\b/i;
+const CONDITIONAL = /\b(?:if|once|after|when|then|would|will|should|could|until)\b/i;
+const CHANGE_CLAIM =
+  /\bI(?:['’]ve| have)?\s+(?:already\s+)?(?:made|changed|edited|updated|applied|modified|fixed|implemented)\b(?!\s+(?:nothing|no)\b)|\b(?:my )?changes are (?:in|done|made)\b/i;
+const isSuccessSentence = (sentence: string) =>
+  hasVerificationSuccessClaim(sentence) || (SUCCESS_SENTENCE.test(sentence) && !CONDITIONAL.test(sentence));
+const isChangeClaim = (sentence: string) => CHANGE_CLAIM.test(sentence);
+
+/** Drops matching sentences from prose lines; code (fenced or indented) is left alone. */
+function dropSentences(text: string, drop: (sentence: string) => boolean): string {
+  let fenced = false;
+  const lines: string[] = [];
+  for (const line of text.split("\n")) {
+    if (/^\s*(?:```|~~~)/.test(line)) fenced = !fenced;
+    if (fenced || /^\s*(?:```|~~~)|^(?: {4}|\t)/.test(line)) {
+      lines.push(line);
+      continue;
+    }
+    const sentences = line.trim().split(/(?<=[.!?])\s+/);
+    const kept = sentences.filter((sentence) => !drop(sentence));
+    if (kept.length === sentences.length) lines.push(line);
+    else if (kept.length > 0) lines.push(`${/^\s*/.exec(line)?.[0] ?? ""}${kept.join(" ")}`);
+  }
+  return lines.join("\n");
+}
+
 // CLI-112 (#360): our report is added under the model's answer, never put in its place. Every report it
-// carries says the work is not confirmed, so dropped are: lines claiming a check passed, a bare "Done."
-// line, and the model's own Blocked status lines (the report is the status).
-const BARE_DONE_LINE = /^\s*(?:all\s+)?(?:done|fixed|finished|complete[d]?|all set)(?:\s+now)?\s*[.!]*\s*$/i;
+// carries says the work is not confirmed, so dropped are: the model's own Blocked/WAITING status lines
+// (the report is the status), and sentences claiming success or a passing check.
 function keepModelText(text: string, report: string): string {
-  const kept = text
+  const statusFree = text
     .split("\n")
-    .filter((line) => !hasVerificationSuccessClaim(line) && !BARE_DONE_LINE.test(line) && !vinciBlockedStatusLine(line))
-    .join("\n")
-    .trim();
+    .filter((line) => !vinciBlockedStatusLine(line) && !/^\s*WAITING\s*[:—]/i.test(line))
+    .join("\n");
+  const kept = dropSentences(statusFree, isSuccessSentence).trim();
   return kept ? `${kept}\n\n${report}` : report;
 }
 
@@ -2993,6 +3035,7 @@ export default function (pi: ExtensionAPI) {
         zeroCollectionUnverifiedNote(
           text,
           state.behavioralAttemptCommand || state.command,
+          state.mutationRevision > 0,
         ),
       );
       const annotated = await maybeAnnotateDeviation(

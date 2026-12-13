@@ -179,6 +179,24 @@ function plainNoEditRequest(prose: string): boolean {
 	return !POSITIVE_EDIT.test(affirmative);
 }
 
+// CLI-112 (#360): a question alone never starts a repair. "Can/could/would/will you … <edit verb>" or
+// "please <edit verb>" at a clause start is an edit request, as is an edit verb in a non-question clause
+// (POSITIVE_EDIT); a message that asks something and gives no such instruction is only a question.
+const POLITE_EDIT =
+	/^\W*(?:please\s+)?(?:(?:can|could|would|will)\s+you\s+(?:please\s+)?|please\s+)(?:fix|repair|implement|update|refactor|rewrite|patch|add|create|edit|change|modify|apply|commit|write|delete|remove|replace|insert|append|revert)\b/i;
+
+/** True when the user's message only asks (has a question, no edit instruction). */
+export function requestIsQuestionOnly(text: string): boolean {
+	const clauses = text
+		.replace(/```[\s\S]*?(?:```|$)|`[^`\n]*(?:`|$)/g, " ")
+		.split(/(?<=[.;:!?\n])/)
+		.filter((clause) => clause.trim());
+	if (!clauses.some((clause) => QUESTION_CLAUSE.test(clause.trim()))) return false;
+	return clauses.every(
+		(clause) => !POLITE_EDIT.test(clause) && (QUESTION_CLAUSE.test(clause.trim()) || !POSITIVE_EDIT.test(clause)),
+	);
+}
+
 /** One-call grade for the auto-run path: gather the real state, grade it, return text + verdict. */
 export async function gradeChanges(ctx: ExtensionContext, taskOverride?: string): Promise<{ text: string; verdict: Verdict } | null> {
 	if (vinciVerificationDisabled()) return null;
