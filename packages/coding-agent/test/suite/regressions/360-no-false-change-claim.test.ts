@@ -8,6 +8,7 @@ import {
 	clearVinciAutomationStop,
 	getVinciAutomationStop,
 	requestVinciAutomationStop,
+	VINCI_AUTOMATIC_MARKER,
 } from "../../../../../vinci/extensions/lib/control.ts";
 import {
 	getVinciVerificationState,
@@ -112,6 +113,13 @@ function createFixture() {
 	};
 }
 
+/** CLI-111 (#356): an automatic message starts with the marker line; the text after it is asserted as before. */
+function afterMarker(message: string | undefined): string | undefined {
+	const prefix = `${VINCI_AUTOMATIC_MARKER}\n`;
+	expect(message?.startsWith(prefix)).toBe(true);
+	return message?.slice(prefix.length);
+}
+
 describe("Issue #360: no false change claim; the answer is kept", () => {
 	afterEach(() => {
 		vi.unstubAllEnvs();
@@ -157,7 +165,7 @@ describe("Issue #360: no false change claim; the answer is kept", () => {
 		recordVinciMutation("", true);
 		const stale = await f.answer("Updated add() to use +.");
 		expect(stale).toContain(`I’ve made the change but haven’t confirmed it works yet — running ${CHECK} now.`);
-		expect(f.sent.at(-1)).toMatch(/^Verification is stale\. Call rerun_check/);
+		expect(afterMarker(f.sent.at(-1))).toMatch(/^Verification is stale\. Call rerun_check/);
 
 		recordVinciVerification(CHECK, false, "1 failed: expected 5, got -1", true, "behavioral");
 		const failed = await f.answer("Rerun done.");
@@ -174,7 +182,7 @@ describe("Issue #360: no false change claim; the answer is kept", () => {
 		expect(stale).toBe(
 			"The test fails because add subtracts.\n\nI haven’t changed anything yet — running the project’s own check to see where things stand.",
 		);
-		expect(f.sent.at(-1)).toMatch(
+		expect(afterMarker(f.sent.at(-1))).toMatch(
 			/^Nothing has been changed yet\. Identify the repository's narrowest existing check/,
 		);
 	});
