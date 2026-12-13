@@ -3052,11 +3052,15 @@ export default function (pi: ExtensionAPI) {
       }
 
       // CLI-114: a direct write to git's internal files (rebuilding the index, moving .git/index aside)
-      // is a question for the user, like any sensitive change; everyday git is not matched.
+      // is a question for the user, like any sensitive change; Yes runs it unchanged. Everyday git is
+      // not matched (lib/git-internals.ts). Redirects, tee and sed -i into .git never get here: the
+      // shell-write block above refuses them on purpose and sends the model to the write tool, whose
+      // own sensitive-path confirmation asks — intended, never silent.
       const gitInternals = gitInternalsWrite(cmd);
       if (gitInternals) {
+        // Headless (no one to ask) keeps blocking, as for every other sensitive write.
         if (!ctx.hasUI) return headlessGate(pi, "git-internals-write", "keep-blocking", gitInternals);
-        const action = `changing git's internal files (${gitInternals})`;
+        const action = `a step that would ${gitInternals}`;
         const ok = await confirmSafely(
           ctx,
           "Vinci — confirm a sensitive change",

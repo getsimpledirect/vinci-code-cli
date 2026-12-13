@@ -7,6 +7,8 @@
 const INTERNAL_GIT_SUBCOMMANDS = new Set(["read-tree", "update-index", "checkout-index"]);
 // git globals that take a value as the next word.
 const GIT_VALUE_GLOBALS = new Set(["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--config-env"]);
+// Shells whose -c string is checked once more, one level deep.
+const SHELLS = new Set(["sh", "bash", "zsh", "dash"]);
 // Leading words that run the next word as the command.
 const PREFIX_WORDS = new Set(["sudo", "command", "env", "nohup", "time", "exec"]);
 
@@ -85,6 +87,10 @@ function words(segment: string): string[] {
  * `cd .git` (or a path under it) makes the later relative operands count as inside `.git`.
  */
 export function gitInternalsWrite(command: string): string | null {
+  return check(command, true);
+}
+
+function check(command: string, nested: boolean): string | null {
   let inGitDir = false;
   for (const segment of segments(command)) {
     let w = words(segment);
@@ -100,6 +106,14 @@ export function gitInternalsWrite(command: string): string | null {
     const args = w.slice(1);
     const operands = args.filter((arg) => !arg.startsWith("-"));
     const inside = (path: string) => isGitPath(path) || (inGitDir && !path.startsWith("/") && !path.startsWith("~"));
+    if (SHELLS.has(name) && nested) {
+      // `bash -c 'rm .git/index'`: the -c string is a command line of its own; one level only.
+      const flag = args.findIndex((arg) => /^-[a-z]*c[a-z]*$/.test(arg));
+      const script = flag >= 0 ? args[flag + 1] : undefined;
+      const found = script ? check(script, false) : null;
+      if (found) return found;
+      continue;
+    }
     if (name === "cd" || name === "pushd") {
       inGitDir = operands.length > 0 && isGitPath(operands[0]) ? true : operands[0]?.startsWith("..") ? inGitDir : false;
       continue;
