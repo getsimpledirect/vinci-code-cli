@@ -9,7 +9,11 @@ import {
 	requestVinciAutomationStop,
 	VINCI_AUTOMATIC_MARKER,
 } from "../../../../../vinci/extensions/lib/control.ts";
-import { currentRequestForbidsEdits, NO_EDIT_STEER_LINE } from "../../../../../vinci/extensions/lib/grader.ts";
+import {
+	currentRequestForbidsEdits,
+	NO_EDIT_STEER_LINE,
+	requestTextForbidsEdits,
+} from "../../../../../vinci/extensions/lib/grader.ts";
 import { clearVinciHardStop } from "../../../../../vinci/extensions/lib/hard-stop.ts";
 import { resetVinciSourceOwnership } from "../../../../../vinci/extensions/lib/source-ownership-state.ts";
 import {
@@ -409,7 +413,48 @@ describe("Issue #355: plain no-edit words hold", () => {
 				expect(steer).toContain(NO_EDIT_STEER_LINE);
 				expect(steer).not.toMatch(/anchored|targeted edit/);
 				expect(result?.reason).toContain(NO_EDIT_STEER_LINE);
+				expect(result?.reason).toContain("sub/tracked.js");
 			} else expect(steer).toMatch(/make the edit anchored only on nearby lines/);
+		}
+	});
+
+	it("CLI-110 follow-ups (#359): handles apostrophes in quotes, negated write, scoped else, and empty checkpoint prompt", async () => {
+		expect(requestTextForbidsEdits("Could you fix the bug? Don't touch anything else.")).toBe(false);
+		expect(requestTextForbidsEdits("Could you fix the bug? Don't touch any other files.")).toBe(false);
+		expect(requestTextForbidsEdits("the log says 'don't change any files'")).toBe(false);
+		expect(requestTextForbidsEdits("the log says ‘don’t change any files’")).toBe(false);
+		expect(requestTextForbidsEdits("Do not change files; read the docs and write nothing")).toBe(true);
+		expect(requestTextForbidsEdits("Do not change files; read the docs and write a summary")).toBe(false);
+
+		const editInput = { path: "sub/tracked.js", edits: [{ oldText: "never-there", newText: "a + b" }] };
+		for (const emptyPrompt of ["", "   ", undefined]) {
+			const before = createFixture([checkpoint]);
+			before.branch.push({ type: "message", message: { role: "user", content: NO_EDIT } });
+			before.branch.push({
+				type: "message",
+				message: {
+					role: "assistant",
+					content: [{ type: "toolCall", id: "edit-1", name: "edit", arguments: editInput }],
+				},
+			});
+			await before.emit("session_start", { type: "session_start", reason: "startup" });
+			await before.emit("tool_call", {
+				type: "tool_call",
+				toolCallId: "edit-1",
+				toolName: "edit",
+				input: editInput,
+			});
+			const resumed = createFixture([checkpoint]);
+			resumed.branch.push(...before.branch);
+			resumed.ctx.cwd = before.ctx.cwd;
+			await resumed.emit("session_start", { type: "session_start", reason: "resume" });
+			const started = (await resumed.emit("before_agent_start", {
+				type: "before_agent_start",
+				prompt: emptyPrompt,
+				systemPrompt: "base",
+			})) as { systemPrompt: string };
+			expect(started.systemPrompt).toContain(NO_EDIT_STEER_LINE);
+			expect(started.systemPrompt).not.toMatch(/repair/);
 		}
 	});
 });

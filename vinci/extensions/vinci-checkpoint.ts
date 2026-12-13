@@ -394,8 +394,12 @@ export default function (pi: ExtensionAPI) {
 
   pi.on("before_agent_start", (event, ctx) => {
     if (process.env.VINCI_NO_CHECKPOINT === "1" || (recovered.size === 0 && uncertain.size === 0)) return undefined;
-    // The prompt is not on the branch yet; a bare continue keeps the earlier request (CLI-110).
-    const noEdit = CONTINUEISH_PROMPT.test(event.prompt ?? "") ? forbidsEdits(ctx) : requestTextForbidsEdits(event.prompt ?? "");
+    // The prompt is not on the branch yet; an empty/non-string or bare continue prompt keeps the earlier request (CLI-110 / #359).
+    const promptText = typeof event.prompt === "string" ? event.prompt : "";
+    const noEdit =
+      !promptText.trim() || CONTINUEISH_PROMPT.test(promptText)
+        ? forbidsEdits(ctx)
+        : requestTextForbidsEdits(promptText);
     const completedLabels = [...recovered.values()].slice(0, 5).map(mutationLabel);
     const uncertainLabels = [...uncertain.values()].slice(0, 5).map(mutationLabel);
     const lines = [

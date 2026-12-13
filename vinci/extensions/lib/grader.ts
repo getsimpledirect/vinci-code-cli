@@ -137,7 +137,7 @@ export function requestTextForbidsEdits(text: string): boolean {
 	const prose = text
 		.replace(/```[\s\S]*?(?:```|$)|~~~[\s\S]*?(?:~~~|$)/g, " ")
 		.replace(/^\s*>.*$/gm, " ")
-		.replace(/`[^`\n]*(?:`|$)|"(?:\\.|[^"\\])*"|(?<!\w)'(?:\\.|[^'\\])*'(?!\w)|“[^”]*”|‘[^’]*’/g, " ");
+		.replace(/`[^`\n]*(?:`|$)|"(?:\\.|[^"\\])*"|(?<!\w)'(?:\\.|[^'\\]|(?<=\w)'(?=\w))*'(?!\w)|“[^”]*”|‘(?:[^’]|(?<=\w)’(?=\w))*’/g, " ");
 	// These explicit declarations are supported, not a general natural-language intent classifier.
 	const declared =
 		/(?:^|[.!?;]\s+)This is a read-only (?:verification|review|assessment) request\s*[:,.]/i.test(prose) &&
@@ -164,19 +164,19 @@ const PLAIN_NO_EDIT = [
 // directly after "and" ("just fix the test", "look at it and fix it"). Questions and how-to clauses never cancel it ("how would I fix it?",
 // "I'll fix it myself"); when unsure, the no-edit holds and only our steers stay quiet.
 const POSITIVE_EDIT =
-	/(?:^|[.;:!?,\n]|\b(?:just|but|and|then|please|now))\s*(?:(?:just|but|then|please|now)\s+)*(?:fix|repair|implement|update|refactor|rewrite|patch|add|create|edit|change|modify|apply|commit|write|delete|remove|replace|insert|append|revert)\b/i;
+	/(?:^|[.;:!?,\n]|\b(?:just|but|and|then|please|now))\s*(?:(?:just|but|then|please|now)\s+)*(?:fix|repair|implement|update|refactor|rewrite|patch|add|create|edit|change|modify|apply|commit|write|delete|remove|replace|insert|append|revert)\b(?!\s+(?:nothing|no\s+(?:files?|changes?|edits?|code|patches?))\b)/i;
 const QUESTION_CLAUSE =
 	/\?\s*$|^\W*(?:how|what|why|which|where|when|should|would|could|can|tell me|explain|describe|suggest|show me)\b/i;
 
 function plainNoEditRequest(prose: string): boolean {
 	if (!PLAIN_NO_EDIT.some((pattern) => pattern.test(prose))) return false;
-	const affirmative = prose
+	const clauses = prose
 		.replace(/[\w-]*(?:[\\/.][\w-]+)+[\\/]?|[\w-]+[\\/]/g, " ")
 		.replace(/\b(?:do not|don['’]?t|never|not|no|without)\b.*?(?=\b(?:but|and|then|instead|just)\b|[.;:!?,\n]|$)/gim, " ")
-		.split(/(?<=[.;:!?\n])/)
-		.filter((clause) => !QUESTION_CLAUSE.test(clause))
-		.join(" ");
-	return !POSITIVE_EDIT.test(affirmative);
+		.split(/(?<=[.;:!?\n])/);
+	return !clauses.some(
+		(clause) => POLITE_EDIT.test(clause) || (!QUESTION_CLAUSE.test(clause) && POSITIVE_EDIT.test(clause)),
+	);
 }
 
 // CLI-112 (#360): a question alone never starts a repair. "Can/could/would/will you … <edit verb>" or
