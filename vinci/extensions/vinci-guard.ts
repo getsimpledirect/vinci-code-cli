@@ -23,7 +23,7 @@ import {
   vinciSensitiveNoWrite,
   vinciWritableRoots,
 } from "@earendil-works/pi-coding-agent";
-import { recordVinciConfirmationGate, sendVinciControl } from "./lib/control.ts";
+import { recordVinciConfirmationGate, recordVinciDeclinedAction, sendVinciControl } from "./lib/control.ts";
 import { currentRequestForbidsEdits, NO_EDIT_STEER_LINE } from "./lib/grader.ts";
 import { recordFinalizationRefusal, vinciTaskIdOf } from "./lib/hard-stop.ts";
 import { clearVinciGitCheckpointDeclines, recordVinciGitCheckpointDecline, recordVinciGitCheckpointDeclinedToolCall, recordVinciShellWriteRedirectToolCall } from "./lib/task-outcome.ts";
@@ -168,14 +168,20 @@ async function confirmRisky(ctx: ExtensionContext, title: string, detail: string
     pendingGrants.push(c);
     return true;
   }
+  // Only the explicit "No, don't" is a decline; cancel/Esc/dismiss blocks this call but records nothing.
+  if (choice === NO) recordVinciDeclinedAction("running this command", c);
   return choice === YES;
 }
 
 /** Consequential dialogs fail safe: pressing Enter without deliberation chooses No. */
-async function confirmSafely(ctx: ExtensionContext, title: string, detail: string): Promise<boolean> {
+// `subject` is the exact command or path asked about, so a declined one can be recognised if proposed again.
+async function confirmSafely(ctx: ExtensionContext, title: string, detail: string, subject: string): Promise<boolean> {
   const YES = "Yes, allow it";
   const NO = "No, don't";
-  return (await ctx.ui.select(`${title}\n\n${detail}`, [NO, YES], { vinciReviewContext: true })) === YES;
+  const choice = await ctx.ui.select(`${title}\n\n${detail}`, [NO, YES], { vinciReviewContext: true });
+  // Only the explicit "No, don't" is a decline; cancel/Esc/dismiss blocks this call but records nothing.
+  if (choice === NO) recordVinciDeclinedAction(title.replace(/^Vinci\s+[—-]\s+/i, "").replace(/\?$/, "").trim() || "this action", subject);
+  return choice === YES;
 }
 
 /** rm with BOTH a recursive and a force flag (any order, combined like -rf or separate). */
@@ -2764,7 +2770,7 @@ export default function (pi: ExtensionAPI) {
           headlessGate(pi, "additional-write-scope", "keep-blocking", "grant additional filesystem write authority", "Use an interactive confirmation or explicit launch configuration for deliberate additional scope.");
           return;
         }
-        if (!(await confirmSafely(ctx, "Vinci — grant write scope?", `Allow ${file ? "this exact file" : "this directory and its descendants"} for this session?\n\n  ${target}\n\n${file ? "A file grant can authorize a protected startup or credential file. Other files remain protected." : "Startup and credential files remain independently protected. Granting HOME is broad authority over your personal files."}`))) {
+        if (!(await confirmSafely(ctx, "Vinci — grant write scope?", `Allow ${file ? "this exact file" : "this directory and its descendants"} for this session?\n\n  ${target}\n\n${file ? "A file grant can authorize a protected startup or credential file. Other files remain protected." : "Startup and credential files remain independently protected. Granting HOME is broad authority over your personal files."}`, target))) {
           ctx.ui.notify("Additional write scope was declined; no grant was created. Choose an approved project path to continue.", "info");
           sendVinciControl(pi, "vinci-write-scope-declined", "Additional filesystem write scope was declined. Use an already approved project path; do not retry equivalent grants.");
           return;
@@ -3073,6 +3079,7 @@ export default function (pi: ExtensionAPI) {
           ctx,
           "Vinci — expose credentials to this session?",
           `This command may print credentials into Vinci's model context:\n\n  ${displayCommand}\n\nRun this exact command once? Detected values will be redacted.`,
+          displayCommand,
         );
         if (!ok) return { block: true, reason: "Blocked — the user declined the shell credential read. Do not retry it or read the file another way; use .env.example or code references, or ask them." };
         securityScopes.push("read");
@@ -3267,6 +3274,7 @@ export default function (pi: ExtensionAPI) {
               ctx,
               "Vinci — allow this network command once?",
               `This command can connect to an external service or transfer data:\n\n  ${displayCommand}${effect}${toolConfigScopes(cmd).length ? `\n\nIt may also update operational ${toolConfigScopes(cmd).join(", ")} configuration and caches for this invocation. Credential and startup files remain protected.` : ""}\n\nAllow this exact invocation once?`,
+              displayCommand,
             );
             if (!ok) return { block: true, reason: "Blocked — the user declined THIS network command. Don't retry it or run an equivalent that goes online. This applies to this one command only — a different network action the user asks for (e.g. `git push`) is NOT blocked; attempt it and it will prompt for approval. Do what they asked locally, or ask them." };
             securityScopes.push("network");
@@ -3324,6 +3332,7 @@ export default function (pi: ExtensionAPI) {
             ctx,
             "Vinci — save a git checkpoint?",
             `You didn't ask Vinci to stage or commit changes in this request:\n\n  ${displayCommand}\n\nCreate a git checkpoint now?`,
+            displayCommand,
           );
           if (!ok) {
             gitCheckpointDeclined = true;
@@ -3436,6 +3445,7 @@ export default function (pi: ExtensionAPI) {
           ctx,
           "Vinci — put secrets into git?",
           `This would add secret files to git, which leaks them once the repo is pushed:\n\n  ${displayCommand}${which}\n\nAre you sure?`,
+          displayCommand,
         );
         if (!ok) {
           ctx.ui.notify("Kept your secrets out of git.", "info");
@@ -3469,6 +3479,7 @@ export default function (pi: ExtensionAPI) {
         ctx,
         "Vinci — read a secrets file?",
         `${path} may contain live credentials. Vinci can usually inspect the template or code references instead.\n\nRead it anyway?`,
+        path,
       );
       if (!ok) {
         sendVinciControl(
@@ -3579,6 +3590,7 @@ export default function (pi: ExtensionAPI) {
               ctx,
               "Vinci — overwrite and lose content?",
               `${path} already has ${existingSize} bytes and Vinci wants to replace the whole file with much less (${newLen} bytes) — you'd lose most of what's there.\n\nOverwrite it?`,
+              path,
             );
           } catch {
             ok = false;
@@ -3639,6 +3651,7 @@ export default function (pi: ExtensionAPI) {
           ctx,
           "Vinci — work outside this project?",
           `Vinci wants to change:\n\n  ${abs}\n\nAllow writes in this directory and its descendants for this session?\n\n  ${directory}\n\nIt's working in ${ctx.cwd}. Other directories will still ask. Startup and credential files remain protected; granting HOME includes your personal files.`,
+          abs,
         );
         if (!ok) {
           ctx.ui.notify("Change blocked.", "info");
@@ -3663,6 +3676,7 @@ export default function (pi: ExtensionAPI) {
           ctx,
           "Vinci — confirm a sensitive change",
           `Vinci wants to change ${hit[1]}:\n\n  ${path}\n\nThat's usually not something to edit by hand. Let it?`,
+          path,
         );
         if (!ok) {
           ctx.ui.notify("Change blocked.", "info");

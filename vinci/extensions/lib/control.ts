@@ -121,12 +121,73 @@ export function persistVinciVerificationState(): void {
   }
 }
 
+// CLI-111 (#356): every message an extension injects reaches the model as a user turn, so it says it is
+// automatic. While the user has declined an action in this task, it also says not to propose it again.
+export const VINCI_AUTOMATIC_MARKER = "[Automatic message from Vinci, not from the user]";
+// `detail` is for display (shortened); `match` is the full normalized command or path used to spot a re-proposal.
+type DeclinedAction = { action: string; detail: string; match: string };
+// Each extension loads its own copy of this module; the list lives on globalThis like the stop store.
+const DECLINED_STORE_KEY = Symbol.for("vinci.declined-actions");
+type VinciDeclinedGlobal = typeof globalThis & { [DECLINED_STORE_KEY]?: DeclinedAction[] };
+const declinedGlobal = globalThis as VinciDeclinedGlobal;
+if (!declinedGlobal[DECLINED_STORE_KEY]) declinedGlobal[DECLINED_STORE_KEY] = [];
+const declinedActions: DeclinedAction[] = declinedGlobal[DECLINED_STORE_KEY];
+
+/** The user declined an action in an approval prompt ("Skip it", "No, don't"). Kept for this task. */
+export function recordVinciDeclinedAction(action: string, detail = ""): void {
+  // The first command of a chain is what the model proposes ("rm .git/index && git reset" -> "rm .git/index").
+  const first = detail.split(/&&|\|\||;|\n/)[0]?.replace(/\s+/g, " ").trim() ?? "";
+  const entry = { action: action.trim(), detail: first.length > 60 ? `${first.slice(0, 59)}…` : first, match: first.toLowerCase() };
+  if (!entry.action || declinedActions.some((d) => d.action === entry.action && d.match === entry.match)) return;
+  declinedActions.push(entry);
+  if (declinedActions.length > 5) declinedActions.shift();
+}
+
+/** A new user request (not a bare continue) starts a new task. */
+export function resetVinciDeclinedActions(): void {
+  declinedActions.length = 0;
+}
+
+export function vinciDeclinedActions(): readonly DeclinedAction[] {
+  return declinedActions;
+}
+
+const DECLINED_VERBS: Array<[RegExp, RegExp]> = [
+  [/\b(?:delete|remove)/i, /\b(?:delet\w*|remov\w*|rm)\b/i],
+  [/\binstall|dependenc/i, /\b(?:install\w*|dependenc\w*)\b/i],
+  [/\bconfig/i, /\bconfig\w*/i],
+];
+
+/** True when the model's text proposes again an action the user declined in this task. */
+export function proposalConcernsDeclinedAction(text: string): boolean {
+  const flat = text.replace(/\s+/g, " ").toLowerCase();
+  return declinedActions.some(
+    (d) =>
+      (d.match && flat.includes(d.match)) ||
+      DECLINED_VERBS.some(([inAction, inText]) => inAction.test(d.action) && inText.test(text)),
+  );
+}
+
+/** One line per action the user declined in this task. */
+export function vinciDeclinedNotice(): string {
+  return declinedActions
+    .map((d) => `The user declined ${d.action}${d.detail ? ` (${d.detail})` : ""} in this task; do not propose it again or work around it.`)
+    .join("\n");
+}
+
+/** Content for any automatic message: the marker, the text, and the declined-action lines. */
+export function vinciAutomaticMessage(content: string): string {
+  const body = content.startsWith(VINCI_AUTOMATIC_MARKER) ? content.slice(VINCI_AUTOMATIC_MARKER.length).trimStart() : content;
+  const declined = vinciDeclinedNotice();
+  return `${VINCI_AUTOMATIC_MARKER}\n${body}${declined && !body.includes(declined) ? `\n\n${declined}` : ""}`;
+}
+
 export function sendVinciControl(pi: ExtensionAPI, customType: string, content: string): void {
   pi.sendMessage(
     {
       customType,
       display: false,
-      content,
+      content: vinciAutomaticMessage(content),
     },
     { triggerTurn: false, deliverAs: "steer" },
   );

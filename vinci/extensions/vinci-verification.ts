@@ -28,6 +28,7 @@ import {
   getVinciFactDisclaimer,
   requestVinciAutomationStop,
   setVinciPersistVerification,
+  vinciAutomaticMessage,
 } from "./lib/control.ts";
 import {
   getVinciVerificationState,
@@ -3285,13 +3286,13 @@ export default function (pi: ExtensionAPI) {
           customType: "vinci-verification-recovery",
           display: false,
           // No-edit (CLI-110): only rerun or report the check; no test to add, no repair to make.
-          content: noEdit
+          content: vinciAutomaticMessage(noEdit
             ? `${command && status === "stale" ? "Call rerun_check to replay the recorded check and report its result." : `Report that the project’s check${command ? ` (${shortCommand(command)})` : ""} has not passed, with the evidence you have.`} ${NO_EDIT_STEER_LINE}`
             : state.variant === "normal" && evidenceGaps.length > 0
             ? `The change affects high-risk behavior (${state.behavioralEvidenceReason}). Before claiming completion, inspect the actual current git diff after the latest mutation and run a focused behavioral test that exercises the changed ${vinciBehavioralEvidenceScope()} decision matrix. Compare every material completion or PR claim against the diff: trace claims such as “every path,” “optional,” “unchanged,” and “falls back” through each relevant code/config branch. Build, typecheck, lint, diff summaries, and live-only spot checks do not satisfy this gate. Missing evidence: ${evidenceGaps.join("; ")}. Add or update a repository test when no focused test exists.`
             : command
               ? recoveryInstruction(status, command, state.summary, state.commandCwd, ctx.cwd)
-              : `${state.mutationRevision > 0 ? "The latest code mutation is unverified. Inspect the current diff, identify" : "Nothing has been changed yet. Identify"} the repository's narrowest existing check, and run it directly with no output-filtering pipe. Continue until it passes or report a precise Blocked: reason that requires user or external action.`,
+              : `${state.mutationRevision > 0 ? "The latest code mutation is unverified. Inspect the current diff, identify" : "Nothing has been changed yet. Identify"} the repository's narrowest existing check, and run it directly with no output-filtering pipe. Continue until it passes or report a precise Blocked: reason that requires user or external action.`),
         },
         { deliverAs: "followUp" },
       );

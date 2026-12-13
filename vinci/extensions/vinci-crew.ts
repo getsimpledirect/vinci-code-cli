@@ -22,6 +22,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { lstatSync, mkdirSync, readFileSync, readlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { vinciAutomaticMessage } from "./lib/control.ts";
 import { formatDuration } from "./lib/format-duration.ts";
 import { shortPath } from "./vinci-header.ts";
 import {
@@ -1456,6 +1457,7 @@ export async function messageRunningAgent(h: Helper | undefined, message: string
     const state = await client.getState();
     // Re-check the helper/client after the await: agent_end may have raced the get_state response.
     if (h.status !== "working" || h.client !== client || !state.isStreaming) return MESSAGE_REJECTED;
+    // No automatic marker (CLI-111): the lead agent writes this steer on purpose for its teammate, so it is the teammate's real instruction, not Vinci automation.
     await client.steer(instruction);
     h.messagedDuringRun = true;
     const stateAfterSteer = await client.getState();
@@ -2298,7 +2300,7 @@ export function finalizeHelper(
       pi.sendMessage<AgentResult & { deliveryId: string }>(
         {
           customType: "vinci-crew-result",
-          content: formatAgentResult(h.result, Boolean(h.error || h.stoppedUnfinished)),
+          content: vinciAutomaticMessage(formatAgentResult(h.result, Boolean(h.error || h.stoppedUnfinished))),
           display: false,
           details: { ...h.result, deliveryId: h.deliveryId },
         },
