@@ -1,0 +1,257 @@
+// Issue #360 (CLI-112): never claim a change that was not made; our report is added to the answer, never put in its place.
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+	clearVinciAutomationStop,
+	getVinciAutomationStop,
+	requestVinciAutomationStop,
+} from "../../../../../vinci/extensions/lib/control.ts";
+import {
+	getVinciVerificationState,
+	recordVinciMutation,
+	recordVinciMutationFailure,
+	recordVinciTerminalUnverifiable,
+	recordVinciVerification,
+	recordVinciVerificationAttempt,
+	recordVinciVerificationRecovery,
+	resetVinciVerificationState,
+} from "../../../../../vinci/extensions/lib/verification-state.ts";
+import verification, {
+	confirmationGateHandoff,
+	groundedCompletionReceipt,
+} from "../../../../../vinci/extensions/vinci-verification.ts";
+
+const QUESTION = "How would I fix the failing test?";
+const EDIT = "Fix the failing test.";
+const CHECK = "node --test test/add.test.mjs";
+const PIPED = "node --test test/ 2>&1 | tail -20";
+const EXPLANATION =
+	"The bug: add subtracts.\nHow to fix it: change `a - b` to `a + b` in sub/tracked.js, then run node --test.";
+const FALSE_CHANGE = /I[’']ve made the change|my change|I changed|changes are in your files/i;
+const REPAIR = /targeted repair|fix what it/i;
+const tempDirs: string[] = [];
+
+function createRepo(): string {
+	const dir = realpathSync(mkdtempSync(join(tmpdir(), "vinci-360-")));
+	tempDirs.push(dir);
+	const git = (...args: string[]) => execFileSync("git", args, { cwd: dir, stdio: "ignore" });
+	git("init");
+	git("config", "user.email", "test@example.com");
+	git("config", "user.name", "Test User");
+	mkdirSync(join(dir, "test"), { recursive: true });
+	writeFileSync(join(dir, "package.json"), '{"scripts":{"test":"node --test"}}\n', "utf8");
+	writeFileSync(join(dir, "test", "add.test.mjs"), "// failing test\n", "utf8");
+	git("add", ".");
+	git("commit", "-m", "initial");
+	return dir;
+}
+
+function createFixture() {
+	const handlers: Record<string, Array<(event: unknown, ctx: unknown) => Promise<unknown>>> = {};
+	const branch: Array<{ type: string; message?: unknown; customType?: string; data?: unknown }> = [];
+	const sent: string[] = [];
+	const ctx = {
+		hasUI: false,
+		mode: "tui",
+		cwd: createRepo(),
+		sessionManager: { getSessionId: () => "session-360", getBranch: () => branch },
+		ui: { notify() {}, setWidget() {}, setWorkingMessage() {}, setWorkingIndicator() {} },
+		hasPendingMessages: () => false,
+		abort() {},
+	};
+	const api = {
+		on(name: string, fn: (event: unknown, ctx: unknown) => Promise<unknown>) {
+			if (!handlers[name]) handlers[name] = [];
+			handlers[name].push(fn);
+		},
+		sendMessage(message: { content: string }) {
+			sent.push(String(message.content));
+		},
+		registerCommand() {},
+		registerTool() {},
+		appendEntry(customType: string, data: unknown) {
+			branch.push({ type: "custom", customType, data });
+		},
+	};
+	verification(api as never);
+	const emit = async (name: string, event: unknown) => {
+		let last: unknown;
+		for (const fn of handlers[name] ?? []) {
+			const res = await fn(event, ctx);
+			if (res !== undefined) last = res;
+		}
+		return last;
+	};
+	return {
+		sent,
+		async type(text: string) {
+			branch.push({ type: "message", message: { role: "user", content: [{ type: "text", text }] } });
+			await emit("input", { text, source: "interactive" });
+			await emit("agent_start", {});
+		},
+		async bash(command: string, output: string, isError = false) {
+			const input = { command };
+			await emit("tool_call", { toolName: "bash", toolCallId: "b1", input });
+			await emit("tool_result", {
+				toolName: "bash",
+				toolCallId: "b1",
+				input,
+				isError,
+				content: [{ type: "text", text: output }],
+			});
+		},
+		async answer(text: string) {
+			const message = { role: "assistant", content: [{ type: "text", text }], stopReason: "stop" };
+			const res = (await emit("message_end", { message })) as { message?: typeof message } | undefined;
+			await emit("turn_end", {});
+			return (res?.message ?? message).content.map((part) => part.text ?? "").join("\n");
+		},
+	};
+}
+
+describe("Issue #360: no false change claim; the answer is kept", () => {
+	afterEach(() => {
+		vi.unstubAllEnvs();
+		clearVinciAutomationStop();
+		resetVinciVerificationState();
+		while (tempDirs.length > 0) rmSync(tempDirs.pop()!, { recursive: true, force: true });
+	});
+
+	it("a question answered after a piped check keeps the answer, claims no change and steers no repair", async () => {
+		vi.stubEnv("VINCI_CODE", "1");
+		const f = createFixture();
+		await f.type(QUESTION);
+		await f.bash(PIPED, "✖ add (1.2ms)\n  AssertionError: -1 !== 5\nℹ fail 1");
+		const state = getVinciVerificationState();
+		expect([state.status, state.mutationRevision]).toEqual(["stale", 0]);
+		const final = await f.answer(EXPLANATION);
+		expect(final.startsWith(EXPLANATION)).toBe(true);
+		expect(final).not.toMatch(FALSE_CHANGE);
+		expect(final).toContain("The project’s check (");
+		expect(final).toContain("I haven’t changed anything.");
+		expect(f.sent).toEqual([]);
+		expect(getVinciAutomationStop().stopped).toBe(true);
+	});
+
+	it("a question after a failing check is reported, not repaired", async () => {
+		vi.stubEnv("VINCI_CODE", "1");
+		const f = createFixture();
+		await f.type(QUESTION);
+		recordVinciVerification(CHECK, false, "1 failed: expected 5, got -1", true, "behavioral");
+		const final = await f.answer(`${EXPLANATION}\nAll tests passed.`);
+		expect(final).toBe(
+			`${EXPLANATION}\n\nThe project’s check (${CHECK}) is not passing; I haven’t changed anything. What the check last reported: 1 failed: expected 5, got -1`,
+		);
+		expect(final).not.toMatch(REPAIR);
+		expect(f.sent).toEqual([]);
+	});
+
+	it("control: an edit request with a real change keeps main's wording and repair flow", async () => {
+		vi.stubEnv("VINCI_CODE", "1");
+		const f = createFixture();
+		await f.type(EDIT);
+		recordVinciVerification(CHECK, true, "1 passed", false, "behavioral");
+		recordVinciMutation("", true);
+		const stale = await f.answer("Updated add() to use +.");
+		expect(stale).toContain(`I’ve made the change but haven’t confirmed it works yet — running ${CHECK} now.`);
+		expect(f.sent.at(-1)).toMatch(/^Verification is stale\. Call rerun_check/);
+
+		recordVinciVerification(CHECK, false, "1 failed: expected 5, got -1", true, "behavioral");
+		const failed = await f.answer("Rerun done.");
+		expect(failed).toContain("The check that proves this works is still failing");
+		expect(f.sent.at(-1)).toMatch(/make one targeted repair/);
+	});
+
+	it("an edit request with nothing changed yet keeps the repair flow but claims no change", async () => {
+		vi.stubEnv("VINCI_CODE", "1");
+		const f = createFixture();
+		await f.type(EDIT);
+		recordVinciVerificationAttempt(PIPED, "behavioral");
+		const stale = await f.answer("The test fails because add subtracts.");
+		expect(stale).toBe(
+			"The test fails because add subtracts.\n\nI haven’t changed anything yet — running the project’s own check to see where things stand.",
+		);
+		expect(f.sent.at(-1)).toMatch(
+			/^Nothing has been changed yet\. Identify the repository's narrowest existing check/,
+		);
+	});
+
+	it("every closure keeps the model's answer above the report", async () => {
+		vi.stubEnv("VINCI_CODE", "1");
+		const closures: Array<[name: string, setup: () => void, report: RegExp]> = [
+			[
+				"recovery",
+				() => {
+					recordVinciMutation("", true);
+				},
+				/\n\nI’ve made the change but haven’t confirmed it works yet/,
+			],
+			[
+				"exhausted recovery",
+				() => {
+					recordVinciMutation("", true);
+					recordVinciVerificationRecovery();
+					recordVinciVerificationRecovery();
+				},
+				/\n\nBlocked: I have to stop here/,
+			],
+			[
+				"stop",
+				() => {
+					recordVinciMutation("", true);
+					requestVinciAutomationStop("loop detected");
+				},
+				/\n\nBlocked: I have to stop here[\s\S]*Why I stopped: loop detected/,
+			],
+			[
+				"terminal-unverifiable",
+				() => {
+					recordVinciVerificationAttempt(PIPED, "behavioral");
+					recordVinciTerminalUnverifiable();
+				},
+				/\n\nBlocked: /,
+			],
+		];
+		for (const [name, setup, report] of closures) {
+			resetVinciVerificationState();
+			clearVinciAutomationStop();
+			const f = createFixture();
+			await f.type(EDIT);
+			setup();
+			const final = await f.answer(
+				`Here is what I found: add subtracts.\nBlocked: model's own status\nDone now.\n${EXPLANATION}`,
+			);
+			expect(final, name).toMatch(/^Here is what I found: add subtracts\.\nThe bug: add subtracts\./);
+			expect(final, name).not.toContain("model's own status");
+			expect(final, name).toMatch(report);
+		}
+
+		// An edit that never applied: the model's words describe a change that is not there, so they go.
+		resetVinciVerificationState();
+		const unapplied = createFixture();
+		await unapplied.type(EDIT);
+		recordVinciMutationFailure("Could not find the text to replace in sub/tracked.js.");
+		const final = await unapplied.answer("The helper is defined and ready.");
+		expect(final).toMatch(/^My last change didn’t go in cleanly/);
+		expect(final).not.toContain("defined and ready");
+	});
+
+	it("the held-step handoff and the unverified receipt claim no change that was not made and keep the answer", () => {
+		expect(confirmationGateHandoff("Explained the migration.", ["prisma migrate dev"], false)).toBe(
+			"Explained the migration.\n\nOne step is left — prisma migrate dev — and it needs your go-ahead, which I can't ask for in this kind of run. When you're back in the Vinci window, tell me to do it (or run it yourself), and the job is done.",
+		);
+		expect(confirmationGateHandoff("Explained.", ["prisma migrate dev"])).toContain(
+			"I finished the code changes I could make on my own.",
+		);
+
+		recordVinciMutation("", true);
+		recordVinciVerification("npx tsc --noEmit", true, "0 errors", false, "static");
+		recordVinciVerificationAttempt("npm test", "behavioral");
+		const receipt = groundedCompletionReceipt("Implemented the runtime fix.\nAll tests passed.");
+		expect(receipt).toMatch(/^Implemented the runtime fix\.\n\nDone — please check it:/);
+		expect(receipt).not.toContain("All tests passed");
+	});
+});
