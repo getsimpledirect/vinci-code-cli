@@ -14,12 +14,20 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
   createBashTool,
+  createBashToolDefinition,
   createEditTool,
+  createEditToolDefinition,
   createFindTool,
+  createFindToolDefinition,
   createGrepTool,
+  createGrepToolDefinition,
   createLsTool,
+  createLsToolDefinition,
   createReadTool,
+  createReadToolDefinition,
   createWriteTool,
+  createWriteToolDefinition,
+  vinciBlockCategory,
   vinciMaskEnabled,
   vinciMaskSecrets,
   type Theme,
@@ -377,6 +385,36 @@ export function bashIntent(command: string): string {
   }
 }
 
+/** Why a bash call failed, in a few words, for the collapsed row; undefined when nothing specific is known. */
+export function bashFailureCategory(result: unknown, text: string): string | undefined {
+  const details = (result as { details?: { vinciBlocked?: unknown; sandboxDenied?: unknown } } | undefined)?.details;
+  if (details?.vinciBlocked === true) {
+    // The interactive row replaces a guard's reason with "Vinci paused this action before it ran. (<category>)".
+    const tagged = /^Vinci paused this action before it ran\. \(([^)]+)\)$/.exec(text.trim());
+    return tagged?.[1] ?? vinciBlockCategory(text) ?? "paused by guard";
+  }
+  if (details?.sandboxDenied === true) return "sandbox denied";
+  if (/not a git repository/i.test(text)) return "not a git repository";
+  if (/Operation not permitted|Permission denied|\b(?:EACCES|EPERM)\b/i.test(text)) return "permission denied";
+  if (/command not found/i.test(text)) return "command not found";
+  if (/Command timed out/i.test(text)) return "timed out";
+  if (/Command aborted|Operation aborted/i.test(text)) return "aborted";
+  const exit = /Command exited with code (\d+)/i.exec(text)?.[1];
+  return exit ? `exit code ${exit}` : undefined;
+}
+
+// create*Tool wraps the definition and drops its renderResult; the native renderer lives on create*ToolDefinition.
+// biome-ignore lint/suspicious/noExplicitAny: definition factories are type-stripped in extensions.
+const NATIVE_DEFINITIONS: Record<string, (cwd: string) => any> = {
+  bash: createBashToolDefinition,
+  read: createReadToolDefinition,
+  grep: createGrepToolDefinition,
+  find: createFindToolDefinition,
+  ls: createLsToolDefinition,
+  edit: createEditToolDefinition,
+  write: createWriteToolDefinition,
+};
+
 /**
  * Wrap a built-in tool: same execute, friendly CALL header, NATIVE result rendering. `verb` is the
  * emphasized "what it's doing"; `arg` pulls the greyed detail (command / path / pattern) from args;
@@ -397,16 +435,21 @@ function friendly(
 ) {
   // biome-ignore lint/suspicious/noExplicitAny: see above.
   let original: any;
+  // biome-ignore lint/suspicious/noExplicitAny: see above.
+  let definition: any;
   try {
     original = create(cwd);
+    definition = NATIVE_DEFINITIONS[name]?.(cwd);
   } catch {
     return; // signature drift on a version bump — skip this one rather than break the extension.
   }
-  // Delegate the result/output renderer to Pi's native one (collapse is already good). Guard in
-  // case a version drops it, so we never blank the output.
-  const nativeResult = typeof original.renderResult === "function"
-    ? (original.renderResult as (...a: unknown[]) => unknown).bind(original)
+  // Delegate the expanded renderer to Pi's native one. Guard in case a version drops it, so we never
+  // blank the output.
+  const nativeResult = typeof definition?.renderResult === "function"
+    ? (definition.renderResult as (...a: unknown[]) => unknown).bind(definition)
     : undefined;
+  // The native renderer may reuse its own last component; never hand it our collapsed summary Text.
+  const nativeComponents = new WeakSet<object>();
 
   pi.registerTool({
     name,
@@ -470,14 +513,19 @@ function friendly(
       }
       if (options?.expanded) {
         // Expanded output can carry secrets (cat .env, read of a key file, grep for a token) — mask them.
-        return nativeResult ? nativeResult(maskResult(result), options, thm, context) : new Text("", 0, 0);
+        if (!nativeResult) return new Text("", 0, 0);
+        const last = nativeComponents.has(context.lastComponent) ? context.lastComponent : undefined;
+        const rendered = nativeResult(maskResult(result), options, thm, { ...context, lastComponent: last });
+        if (rendered && typeof rendered === "object") nativeComponents.add(rendered);
+        return rendered;
       }
       const parts = Array.isArray(result?.content) ? result.content : [];
       const text = parts.filter((c: any) => c?.type === "text").map((c: any) => String(c?.text ?? "")).join("\n");
       const n = text.trim() ? text.split("\n").filter((l: string) => l.trim()).length : 0;
       // Errors teach the affordance right where it matters; successes get plain words, not "lines".
+      const category = context.isError && name === "bash" ? bashFailureCategory(result, text) : undefined;
       const summary = context.isError
-        ? "didn't work · ctrl+o to see why"
+        ? `didn't work${category ? ` (${category})` : ""} · ctrl+o to see why`
         : summarize
           ? summarize(n)
           : n

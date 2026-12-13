@@ -294,8 +294,8 @@ ctx.cwd = priorCwd;
 await newTurn();
 for (let i = 0; i < 11; i++) await call("bash", { command: `inspect-before-readonly-${i}` });
 check(
-  "a read-only git-status chain is never blocked by the pre-mutation reservation",
-  (await call("bash", { command: "git status && echo inspection-complete" })) === undefined,
+  "a git-status chain is a compound, so it is not read-only (CLI-109 B1 allowlist)",
+  (await call("bash", { command: "git status && echo inspection-complete" }))?.block === true,
 );
 check(
   "a redirected git status is conservatively not classified as read-only",

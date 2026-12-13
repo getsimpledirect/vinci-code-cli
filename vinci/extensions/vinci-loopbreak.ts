@@ -457,44 +457,31 @@ function callKey(toolName: string, input: unknown): string {
   return toolName + " " + s.replace(/\s+/g, " ").trim();
 }
 
-function readOnlyShellSegments(command: string): string[] | undefined {
-  const segments: string[] = [];
+// True when the command is one plain simple command: no chaining (&&, ||, ;, newline), pipe, background,
+// redirection, command or process substitution, subshell/grouping, or variable expansion. Single-quoted
+// text is literal; double-quoted text may hold operators but not `$` or backticks.
+function isPlainSingleCommand(command: string): boolean {
   let quote: "'" | '"' | null = null;
-  let start = 0;
   for (let index = 0; index < command.length; index++) {
     const character = command[index];
+    if (quote === "'") {
+      if (character === "'") quote = null;
+      continue;
+    }
     if (character === "\\") {
+      if (command[index + 1] === "\n") return false;
       index++;
       continue;
     }
-    if (quote) {
-      if (quote === '"' && (character === "`" || (character === "$" && command[index + 1] === "("))) {
-        return undefined;
-      }
-      if (character === quote) quote = null;
+    if (quote === '"') {
+      if (character === '"') quote = null;
+      else if (character === "$" || character === "`") return false;
       continue;
     }
-    if (character === "'" || character === '"') {
-      quote = character;
-      continue;
-    }
-    if (character === "`" || character === "<" || character === ">" || character === "\n") return undefined;
-    if (character === "$" && command[index + 1] === "(") return undefined;
-    if (character === "|" || (character === "&" && command[index + 1] !== "&")) return undefined;
-    if (character === ";") return undefined;
-    if (character === "&" && command[index + 1] === "&") {
-      const segment = command.slice(start, index).trim();
-      if (!segment) return undefined;
-      segments.push(segment);
-      index++;
-      start = index + 1;
-    }
+    if (character === "'" || character === '"') quote = character;
+    else if (/[;&|<>()`$\n\r]/.test(character)) return false;
   }
-  if (quote) return undefined;
-  const segment = command.slice(start).trim();
-  if (!segment) return undefined;
-  segments.push(segment);
-  return segments;
+  return quote === null && command.trim().length > 0;
 }
 
 function shellWords(command: string): string[] | undefined {
@@ -618,33 +605,50 @@ function readOnlyGitSubcommand(words: readonly string[]): string | undefined {
   return undefined;
 }
 
-function isReadOnlyShellCommand(command: string, cwd: string): boolean {
-  const segments = readOnlyShellSegments(command);
-  if (!segments) return false;
-  return segments.every((segment) => {
-    const words = shellWords(segment);
-    if (!words || words.length === 0) return false;
-    const executable = words[0];
-    if (executable === "git") {
+const READ_ONLY_GIT_SUBCOMMANDS = new Set(["status", "log", "diff", "show", "rev-parse"]);
+// Print-only sed scripts: `Np`, `N,Mp`, `$p`, `N,$p`. Anything else (w, e, s///w, …) can write or execute.
+const PRINT_ONLY_SED_SCRIPT = /^(?:\d+|\$)(?:,(?:\d+|\$))?p$/;
+// find actions that run programs, delete, or write files.
+const MUTATING_FIND_ACTION = /^-(?:exec|execdir|ok|okdir|delete|fprint|fprint0|fprintf|fls)$/;
+
+/**
+ * Fixed allowlist of read-only shell commands (CLI-109 B1). Only a plain single command qualifies
+ * (see isPlainSingleCommand): any compound, redirection or substitution is not read-only.
+ * Exported for tests.
+ */
+export function isReadOnlyShellCommand(command: string, cwd: string): boolean {
+  if (!isPlainSingleCommand(command)) return false;
+  const words = shellWords(command.trim());
+  if (!words || words.length === 0) return false;
+  const tracked = (paths: readonly string[]) => paths.length > 0 && paths.every((path) => isTrackedFile(cwd, path));
+  switch (words[0]) {
+    case "git": {
       const subcommand = readOnlyGitSubcommand(words);
       return (
-        (subcommand === "status" ||
-          subcommand === "diff" ||
-          subcommand === "log" ||
-          subcommand === "show" ||
-          subcommand === "rev-parse") &&
-        !words.some((word) => /^--(?:output|ext-diff)(?:=|$)/.test(word))
+        subcommand !== undefined &&
+        READ_ONLY_GIT_SUBCOMMANDS.has(subcommand) &&
+        !words.some((word) => /^--(?:output|ext-diff|textconv)(?:=|$)/.test(word))
       );
     }
-    if (executable === "pwd") return words.length === 1 || (words.length === 2 && /^-[LP]$/.test(words[1]));
-    if (executable === "ls") return true;
-    if (executable === "echo") return true;
-    if (executable === "cat" || executable === "head" || executable === "tail" || executable === "wc") {
-      const operands = trackedReadOperands(words);
-      return operands.length > 0 && operands.every((path) => isTrackedFile(cwd, path));
-    }
-    return false;
-  });
+    case "pwd":
+      return words.length === 1 || (words.length === 2 && /^-[LP]$/.test(words[1]));
+    case "ls":
+    case "grep":
+      return true;
+    case "rg":
+      return !words.some((word) => word.startsWith("--pre"));
+    case "find":
+      return !words.some((word) => MUTATING_FIND_ACTION.test(word));
+    case "cat":
+    case "head":
+    case "tail":
+    case "wc":
+      return !words.some((word) => /^(?:-[fF]|--follow)/.test(word)) && tracked(trackedReadOperands(words));
+    case "sed":
+      return words.length >= 4 && words[1] === "-n" && PRINT_ONLY_SED_SCRIPT.test(words[2]) && tracked(words.slice(3));
+    default:
+      return false;
+  }
 }
 
 const clip = (v: unknown, n: number): string => {
@@ -877,6 +881,7 @@ export default function (pi: ExtensionAPI) {
   const seen = new Map<string, number>(); // normalized call -> repeats since the last edit/write
   const lastResultSig = new Map<string, string>(); // normalized call -> its last RESULT text (result-aware fixation)
   const failedMutationCalls = new Set<string>(); // a byte-identical failed edit/write cannot succeed on retry
+  const failedReadOnlyShellCalls = new Set<string>(); // an unchanged failed read-only shell command cannot succeed on retry
   const recent: Step[] = []; // rolling (call, result) history for escalation context
 
   pi.on("session_start", async (_event, ctx) => {
@@ -923,6 +928,7 @@ export default function (pi: ExtensionAPI) {
       seen.clear();
       lastResultSig.clear();
       failedMutationCalls.clear();
+      failedReadOnlyShellCalls.clear();
     }
     carryRepeats = false;
   });
@@ -1168,17 +1174,20 @@ export default function (pi: ExtensionAPI) {
       (event.details !== null &&
         typeof event.details === "object" &&
         (event.details as { applied?: unknown }).applied === true);
-    const failed =
-      !crewWorkApplied ||
-      (!isVerificationCall(event.toolName, event.input) &&
-        (!!event.isError ||
-          /could not find the exact text|no changes|validation failed|overlap|must match exactly|didn'?t match|required propert/i.test(result) ||
-          /page doesn'?t exist|couldn'?t (?:read|reach|resolve)|took too long to load|resolves to an internal/i.test(result)));
     // A read-only shell command (git status, ls, cat) that fails changed nothing: it neither feeds nor resets the
     // edit-failure streak, so a later edit is not refused for it. It has its own bound below (READ_ONLY_ERROR_LIMIT).
     const readOnlyShell =
       event.toolName === "bash" &&
       isReadOnlyShellCommand(String((event.input as { command?: unknown }).command ?? ""), ctx.cwd);
+    // The plain-text failure heuristics are for edit/web tools; successful read-only shell output (`git status`
+    // printing "no changes added to commit", `cat` of a source file) is not a failure.
+    const plainTextFailure =
+      !readOnlyShell &&
+      (/could not find the exact text|no changes|validation failed|overlap|must match exactly|didn'?t match|required propert/i.test(result) ||
+        /page doesn'?t exist|couldn'?t (?:read|reach|resolve)|took too long to load|resolves to an internal/i.test(result));
+    const failed =
+      !crewWorkApplied ||
+      (!isVerificationCall(event.toolName, event.input) && (!!event.isError || plainTextFailure));
     if (readOnlyShell && failed) {
       readOnlyFailStreak++;
     } else {
@@ -1205,11 +1214,21 @@ export default function (pi: ExtensionAPI) {
     const prevSig = lastResultSig.get(key);
     if (prevSig !== undefined && prevSig !== sig) seen.delete(key); // repeat made progress → restart streak
     lastResultSig.set(key, sig);
+    // A failed read-only shell command is blocked on its first unchanged repeat. The latch is cleared by a
+    // success of the same command, a successful edit/write, any successful non-read-only bash, or agent_start.
+    if (readOnlyShell) {
+      if (failed) failedReadOnlyShellCalls.add(key);
+      else failedReadOnlyShellCalls.delete(key);
+    } else if (!failed && event.toolName === "bash") {
+      trackedPathCache.delete(ctx.cwd);
+      failedReadOnlyShellCalls.clear();
+    }
     if (failed && MUTATION_TOOLS.has(event.toolName)) {
       failedMutationCalls.add(key);
     } else if (!failed && MUTATION_TOOLS.has(event.toolName)) {
       trackedPathCache.delete(ctx.cwd);
       failedMutationCalls.clear();
+      failedReadOnlyShellCalls.clear();
       mutationSucceeded = true;
       postMutationInspections = 0;
     }
@@ -1280,7 +1299,7 @@ export default function (pi: ExtensionAPI) {
       const key = callKey(tool, event.input);
       const n = (seen.get(key) ?? 0) + 1;
       seen.set(key, n);
-      if (n >= IDENTICAL_LIMIT) return fixation(key, n);
+      if (failedReadOnlyShellCalls.has(key) || n >= IDENTICAL_LIMIT) return fixation(key, Math.max(n, 2));
       if (readOnlyFailStreak >= READ_ONLY_ERROR_LIMIT) {
         readOnlyFailStreak = 0;
         sendVinciControl(pi, "vinci-readonly-error-streak", READ_ONLY_ERROR_STEER);
