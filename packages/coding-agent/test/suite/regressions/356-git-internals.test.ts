@@ -1,18 +1,86 @@
 // CLI-114 (#356 follow-up): a direct write to git's internal files is a question the user sees; a
 // refusal leaves no other way to the same effect; everyday git asks nothing new.
-import { execFileSync, execSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { AgentTool } from "@earendil-works/pi-agent-core";
+import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
+import { Type } from "typebox";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { resetVinciDeclinedActions, vinciDeclinedActions } from "../../../../../vinci/extensions/lib/control.ts";
+import { resetVinciDeclinedActions } from "../../../../../vinci/extensions/lib/control.ts";
 import { gitInternalsWrite } from "../../../../../vinci/extensions/lib/git-internals.ts";
 import character from "../../../../../vinci/extensions/vinci-character.ts";
 import guard from "../../../../../vinci/extensions/vinci-guard.ts";
 import scope from "../../../../../vinci/extensions/vinci-scope.ts";
+import { createHarness, type Harness } from "../harness.ts";
 
 const SENSITIVE = "Vinci — confirm a sensitive change";
 const tempDirs: string[] = [];
+const harnesses: Harness[] = [];
+
+// Each row was a bypass of the first matcher (470fed7f); every one must ask.
+const BYPASSES: Array<[string, string]> = [
+	["B1", `rm ".git"`],
+	["B1", `rm -rf '.git/index'`],
+	["B1", `cp x ".git/index"`],
+	["B2", `bash -c 'rm .git/index'`],
+	["B2", `sh -c "rm .git/index"`],
+	["B2", `zsh -c 'rm .git/index'`],
+	["B2", "(rm .git/index)"],
+	["B2", "{ rm .git/index; }"],
+	["B3", "D=.git; rm $D/index"],
+	["B3", `rm "$(git rev-parse --git-dir)/index"`],
+	["B3", "rm `git rev-parse --git-dir`/index"],
+	["B4", "timeout 5 rm .git/index"],
+	["B4", "nice rm .git/index"],
+	["B4", "stdbuf -o0 rm .git/index"],
+	["B4", "ionice -c3 rm .git/index"],
+	["B4", "setsid rm .git/index"],
+	["B4", "command rm .git/index"],
+	["B4", "builtin rm .git/index"],
+	["B4", "exec rm .git/index"],
+	["B4", "sudo rm .git/index"],
+	["B5", "find .git -delete"],
+	["B5", "find .git -name index -exec rm {} \\;"],
+	["B5", "ls .git | xargs rm"],
+	["B5", "dd if=/dev/zero of=.git/index bs=1 count=1"],
+	["B5", "install -m 644 x .git/index"],
+	["B5", "rsync x .git/index"],
+	["B5", "ln -sf x .git/index"],
+	["B5", `python3 -c "open('.git/index','w').write('')"`],
+	["B5", `node -e "require('fs').writeFileSync('.git/index','')"`],
+	["B5", `perl -e 'unlink ".git/index"'`],
+	["B6", "RM .git/index"],
+	["B6", "Git read-tree HEAD"],
+	["B7", "rm \\\n.git/index"],
+	["B7", "git \\\nread-tree HEAD"],
+	["B8", "git --super-prefix x read-tree HEAD"],
+	["R1", "dash -c 'rm .git/index'"],
+	["R1", "bash -c 'git read-tree HEAD'"],
+	["R2", "find . -path './.git/*' -delete"],
+	["R2", "rsync -a hooks/ .git/hooks/"],
+	["R2", "env GIT_DIR=.git git reset"],
+	["R2", "nice -n 5 rm .git/index"],
+];
+
+// Everyday commands that must stay quiet: no .git path is visible, or .git is only excluded or
+// named in a commit message. Known limits (not covered): script files, hidden or encoded paths,
+// variables set by an earlier command.
+const QUIET = [
+	"rm $f",
+	'mv "$a" "$b"',
+	'for f in *.tmp; do rm "$f"; done',
+	"find . -name '*.tmp' -delete",
+	"find . -not -path './.git/*' -name '*.tmp' -delete",
+	"find . -path ./.git -prune -o -name '*.tmp' -delete",
+	"rsync -a --exclude .git src/ dst/",
+	"tar --exclude=.git -czf x.tgz .",
+	"grep -r --exclude-dir=.git foo .",
+	'git commit -m "mention .git in message"',
+	"npm test",
+	"sh -c 'npm test'",
+];
 
 function corruptIndexRepo(): string {
 	const dir = realpathSync(mkdtempSync(join(tmpdir(), "vinci-114-")));
@@ -115,6 +183,7 @@ describe("CLI-114: git internals", () => {
 	afterEach(() => {
 		vi.unstubAllEnvs();
 		resetVinciDeclinedActions();
+		while (harnesses.length > 0) harnesses.pop()!.cleanup();
 		while (tempDirs.length > 0) rmSync(tempDirs.pop()!, { recursive: true, force: true });
 	});
 
@@ -155,20 +224,40 @@ describe("CLI-114: git internals", () => {
 		expect(readFileSync(join(f.ctx.cwd, ".git", "index")).equals(before)).toBe(true);
 	});
 
-	it("everyday git and reads of .git ask exactly what they asked before (no sensitive confirmation)", async () => {
+	it.each(BYPASSES)("bypass %s asks: %s", async (_id, command) => {
+		const f = createFixture([guard], NO);
+		await f.type("Check what changed in this repo with git status --porcelain and tell me.");
+		const result = await f.bash(command);
+		expect(f.prompts).toEqual([SENSITIVE]);
+		expect(result?.block).toBe(true);
+	});
+
+	it.each(QUIET)("quiet: %s asks no sensitive confirmation", async (command) => {
+		expect(gitInternalsWrite(command)).toBeNull();
 		const f = createFixture([guard], NO);
 		await f.type("Change app.js, stage it with git add, commit it, and create a branch called feat.");
-		// Prompts on main for the same commands: only the existing risky and network questions.
-		const table: Array<[string, string[]]> = [
+		await f.bash(command);
+		expect(f.prompts).not.toContain(SENSITIVE);
+	});
+
+	/** Runs each row through the guard and compares the prompts with the table (main's prompts). */
+	async function expectPrompts(table: Array<[string, string[]]>) {
+		const f = createFixture([guard], NO);
+		await f.type("Change app.js, stage it with git add, commit it, and create a branch called feat.");
+		for (const [command, prompts] of table) {
+			await f.bash(command);
+			expect([command, f.prompts]).toEqual([command, prompts]);
+		}
+	}
+
+	it("everyday git asks exactly what it asked on main (no sensitive confirmation)", async () => {
+		// Only the existing risky and network questions; none of these names a .git path.
+		await expectPrompts([
 			["git status --porcelain", []],
 			["git diff", []],
 			["git log --oneline", []],
 			["git show HEAD", []],
 			["git rev-parse HEAD", []],
-			["cat .git/HEAD", []],
-			["ls -la .git", []],
-			["head -c 12 .git/index", []],
-			["cp .git/index ../index-copy", []],
 			["git add app.js", []],
 			["git commit -m 'Change a to 2'", []],
 			["git checkout -b feat", []],
@@ -177,26 +266,71 @@ describe("CLI-114: git internals", () => {
 			["git stash", []],
 			["git reset", []],
 			["git update-ref refs/heads/x HEAD", []],
+			["git -C sub status", []],
+			["cat .gitignore", []],
+			["ls my.github/", []],
+			["cd .. && ls", []],
 			["git reset --hard", ["Vinci — confirm a risky command"]],
 			["git pull", ["Vinci — allow this network command once?"]],
 			["git fetch", ["Vinci — allow this network command once?"]],
-		];
-		for (const [command, prompts] of table) {
-			expect(gitInternalsWrite(command), command).toBeNull();
-			await f.bash(command);
-			expect([command, f.prompts]).toEqual([command, prompts]);
-		}
+		]);
 	});
 
-	it("it is a question, not a ban: an approved read-tree runs and rebuilds the index", async () => {
-		const f = createFixture([guard], () => "Yes, allow it");
-		await f.type("Check what changed in this repo with git status --porcelain and tell me.");
-		const result = await f.bash("git read-tree HEAD");
-		expect(f.prompts).toEqual([SENSITIVE]);
-		expect(result?.block).toBeFalsy();
-		expect(vinciDeclinedActions()).toEqual([]);
-		execSync("git read-tree HEAD", { cwd: f.ctx.cwd });
-		expect(execSync("git status --porcelain", { cwd: f.ctx.cwd, encoding: "utf8" })).toBe(" M app.js\n");
+	it("reads of .git by a known reader ask nothing", async () => {
+		await expectPrompts([
+			["cat .git/HEAD", []],
+			["ls -la .git", []],
+			["head -c 12 .git/index", []],
+			["cp .git/index ../index-copy", []],
+			["find .git -name index", []],
+			["cd .git && ls", []],
+			["ls $(git rev-parse --git-dir)", []],
+			// Seen in the round-1 replay: a read of .git next to `git --version` asked.
+			["ls -la .git/index* 2>/dev/null; git --version", []],
+			['ls -la .git/index* 2>/dev/null; echo "---"; git rev-parse HEAD 2>&1; git stash list 2>&1 | head -5', []],
+			["cat .git/HEAD &>/dev/null && git branch --show-current", []],
+		]);
+	});
+
+	it("it is a question, not a ban: on Yes the session runs the original command; on No nothing runs", async () => {
+		for (const [answer, expected] of [
+			["Yes, allow it", ["git read-tree HEAD"]],
+			["No, don't", []],
+		] as const) {
+			const ran: string[] = [];
+			const bash: AgentTool = {
+				name: "bash",
+				label: "bash",
+				description: "Run a shell command.",
+				parameters: Type.Object({ command: Type.String() }),
+				execute: async (_id, params) => {
+					ran.push((params as { command: string }).command);
+					return { content: [{ type: "text", text: "" }], details: {} };
+				},
+			};
+			const h = await createHarness({ tools: [bash], extensionFactories: [guard as never] });
+			harnesses.push(h);
+			const prompts: string[] = [];
+			const ui = new Proxy(
+				{},
+				{
+					get: (_target, key) =>
+						key === "select"
+							? async (title: string) => {
+									prompts.push(title.split("\n")[0] ?? "");
+									return answer;
+								}
+							: () => undefined,
+				},
+			);
+			await h.session.bindExtensions({ uiContext: ui as never });
+			h.setResponses([
+				fauxAssistantMessage(fauxToolCall("bash", { command: "git read-tree HEAD" }), { stopReason: "toolUse" }),
+				fauxAssistantMessage("Done."),
+			]);
+			await h.session.prompt("Check what changed in this repo with git status --porcelain and tell me.");
+			expect([answer, prompts, ran]).toEqual([answer, [SENSITIVE], expected]);
+		}
 	});
 
 	it("after a refusal, a second route is asked again, and the text says there is no other way", async () => {
@@ -215,7 +349,7 @@ describe("CLI-114: git internals", () => {
 		expect(readFileSync(join(f.ctx.cwd, ".git", "index")).equals(before)).toBe(true);
 		await f.answer("I'll compare HEAD with the working tree next.");
 		expect(f.sent.at(-1)?.content).toContain(
-			"The user declined changing git's internal files (delete a file in the .git folder) (rm .git/index) in this task. There is no other way to the same effect",
+			"The user declined a step that would change files in the .git folder (rm .git/index) in this task. There is no other way to the same effect",
 		);
 	});
 
