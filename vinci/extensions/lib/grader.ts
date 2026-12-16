@@ -135,18 +135,26 @@ export function currentRequestForbidsEdits(ctx: ExtensionContext): boolean {
 
 /** The same test for one user message's text (e.g. before_agent_start, before it is on the branch). */
 export function requestTextForbidsEdits(text: string): boolean {
-	// A single-quoted span stays inside one sentence (at most 400 characters) and holds no apostrophe, so a
-	// stray mark ('Cause, users') cannot pair up across a separate "Don't change any files." sentence (CLI-117).
-	// Known limit: stray marks at both ends of one comma-joined sentence still read as a quote.
-	const prose = text
+	const unfenced = text
 		.replace(/```[\s\S]*?(?:```|$)|~~~[\s\S]*?(?:~~~|$)/g, " ")
-		.replace(/^\s*>.*$/gm, " ")
-		.replace(/`[^`\n]*(?:`|$)|"(?:\\.|[^"\\])*"|(?<!\w)'(?:\\.|(?![.!?;]\s)[^'\\]){0,400}'(?!\w)|“[^”]*”|‘(?:(?![.!?;]\s)[^’]){0,400}’/g, " ");
+		.replace(/^\s*>.*$/gm, " ");
+	// Two readings of single quotes, each erring towards holding edits (CLI-117). To find a no-edit sentence, a
+	// quoted span stays inside one sentence and holds no apostrophe, so stray marks ('Cause, users') cannot hide
+	// it. To find an edit instruction that cancels it, any quoted span is left out, so quoted text cannot cancel.
+	// Known limit: stray marks at both ends of one comma-joined sentence still read as a quote.
+	const prose = unfenced.replace(
+		/`[^`\n]*(?:`|$)|"(?:\\.|[^"\\])*"|(?<!\w)'(?:\\.|(?![.!?;]\s)[^'’\\]){0,400}'(?!\w)|“[^”]*”|‘(?:(?![.!?;]\s)[^’]){0,400}’(?!\w)/g,
+		" ",
+	);
+	const unquoted = unfenced.replace(
+		/`[^`\n]*(?:`|$)|"(?:\\.|[^"\\])*"|(?<!\w)'(?:\\.|[^'\\])*'(?!\w)|“[^”]*”|‘[^’]*’/g,
+		" ",
+	);
 	// These explicit declarations are supported, not a general natural-language intent classifier.
 	const declared =
 		/(?:^|[.!?;]\s+)This is a read-only (?:verification|review|assessment) request\s*[:,.]/i.test(prose) &&
 		/\b(?:do|must) not edit(?:, write, stage, commit, restore, or remove)? any project files?\b/i.test(prose);
-	return declared || plainNoEditRequest(prose);
+	return declared || plainNoEditRequest(prose, unquoted);
 }
 
 /** Line every automatic message adds while the current request forbids edits (CLI-110). */
@@ -174,11 +182,11 @@ const NEGATED_OBJECT_EDIT =
 const QUESTION_CLAUSE =
 	/\?\s*$|^\W*(?:how|what|why|which|where|when|should|would|could|can|tell me|explain|describe|suggest|show me)\b/i;
 
-function plainNoEditRequest(prose: string): boolean {
+function plainNoEditRequest(prose: string, unquoted: string): boolean {
 	if (!PLAIN_NO_EDIT.some((pattern) => pattern.test(prose))) return false;
-	const affirmative = prose
+	const affirmative = unquoted
 		.replace(/[\w-]*(?:[\\/.][\w-]+)+[\\/]?|[\w-]+[\\/]/g, " ")
-		.replace(NEGATED_OBJECT_EDIT, " ")
+		.replace(NEGATED_OBJECT_EDIT, " no ")
 		.replace(/\b(?:do not|don['’]?t|never|not|no|without)\b.*?(?=\b(?:but|and|then|instead|just)\b|[.;:!?,\n]|$)/gim, " ")
 		.split(/(?<=[.;:!?\n])/)
 		.filter((clause) => !QUESTION_CLAUSE.test(clause))

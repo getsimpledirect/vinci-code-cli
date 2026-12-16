@@ -424,7 +424,9 @@ describe("Issue #355: plain no-edit words hold", () => {
 		// Ambiguous: an apostrophe inside single quotes. The no-edit holds, which is the safe mistake.
 		expect(requestTextForbidsEdits("the log says 'don't change any files'")).toBe(true);
 		expect(requestTextForbidsEdits("the log says 'do not change any files'")).toBe(false);
-		expect(requestTextForbidsEdits("the log says ‘don’t change any files’")).toBe(false);
+		expect(requestTextForbidsEdits("the log says ‘don’t change any files’")).toBe(true);
+		expect(requestTextForbidsEdits("the log says 'don’t change any files'")).toBe(true);
+		expect(requestTextForbidsEdits("the log says ‘do not change any files’")).toBe(false);
 		expect(requestTextForbidsEdits("Do not change files; read the docs and write nothing")).toBe(true);
 		expect(requestTextForbidsEdits("Do not change files; read the docs and write no files")).toBe(true);
 		expect(requestTextForbidsEdits("Do not change files; read the docs and write no code")).toBe(true);
@@ -474,6 +476,19 @@ describe("Issue #355: plain no-edit words hold", () => {
 		]) {
 			expect(requestTextForbidsEdits(text), text).toBe(true);
 		}
+	});
+
+	it("CLI-117: quoted text and a negated write never cancel a no-edit sentence", () => {
+		for (const text of [
+			"Do not change files. The log says 'Warning; update available'.",
+			"Do not change files. The log says 'Error. Update failed.'",
+			"Do not change files. The log says ‘Error. Update failed.’",
+			"Do not change files. I will write no code for the Please Update dialog.",
+			"‘Cause of load, don’t change any files",
+		]) {
+			expect(requestTextForbidsEdits(text), text).toBe(true);
+		}
+		expect(requestTextForbidsEdits("Do not change files; write nothing and fix the test")).toBe(false);
 	});
 
 	it("CLI-117: a blank latest message keeps the earlier no-edit request", () => {
