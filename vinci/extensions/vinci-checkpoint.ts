@@ -12,7 +12,7 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { isAbsolute, relative, resolve } from "node:path";
 import { type ExtensionAPI, type ExtensionContext, vinciMaskSecrets } from "@earendil-works/pi-coding-agent";
-import { CONTINUEISH_PROMPT, currentRequestForbidsEdits, NO_EDIT_STEER_LINE, requestTextForbidsEdits } from "./lib/grader.ts";
+import { CONTINUEISH_PROMPT, currentRequestForbidsEdits, NO_EDIT_STEER_LINE, requestTextHoldsEdits } from "./lib/grader.ts";
 import { vinciCheckpointPathFromInput as pathFromInput, vinciRecoveredMutationRefusal } from "./lib/required-operations.ts";
 import {
   formatVinciTaskDuration,
@@ -394,8 +394,12 @@ export default function (pi: ExtensionAPI) {
 
   pi.on("before_agent_start", (event, ctx) => {
     if (process.env.VINCI_NO_CHECKPOINT === "1" || (recovered.size === 0 && uncertain.size === 0)) return undefined;
-    // The prompt is not on the branch yet; a bare continue keeps the earlier request (CLI-110).
-    const noEdit = CONTINUEISH_PROMPT.test(event.prompt ?? "") ? forbidsEdits(ctx) : requestTextForbidsEdits(event.prompt ?? "");
+    // The prompt is not on the branch yet; an empty/non-string or bare continue prompt keeps the earlier request (CLI-110 / #359).
+    const promptText = typeof event.prompt === "string" ? event.prompt : "";
+    const noEdit =
+      !promptText.trim() || CONTINUEISH_PROMPT.test(promptText)
+        ? forbidsEdits(ctx)
+        : requestTextHoldsEdits(promptText);
     const completedLabels = [...recovered.values()].slice(0, 5).map(mutationLabel);
     const uncertainLabels = [...uncertain.values()].slice(0, 5).map(mutationLabel);
     const lines = [

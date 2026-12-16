@@ -3555,7 +3555,7 @@ export default function (pi: ExtensionAPI) {
         );
         return {
           block: true,
-          reason: noEdit ? `Blocked — the edit's oldText contains Vinci's secret-masking placeholder. ${maskedNoEdit}` : `Blocked — the edit's oldText contains Vinci's secret-masking placeholder, which never matches the real content of ${path}. Do not try to reveal or reconstruct the raw value — anchor only on nearby placeholder-free lines, or ask the user to make the change, in one step without further workarounds.`,
+          reason: noEdit ? `Blocked — the edit's oldText for ${path} contains Vinci's secret-masking placeholder. ${maskedNoEdit}` : `Blocked — the edit's oldText contains Vinci's secret-masking placeholder, which never matches the real content of ${path}. Do not try to reveal or reconstruct the raw value — anchor only on nearby placeholder-free lines, or ask the user to make the change, in one step without further workarounds.`,
         };
       }
       if (MASK_PLACEHOLDER.test(proposedContent)) {

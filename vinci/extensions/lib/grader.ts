@@ -126,8 +126,9 @@ export function currentRequestForbidsEdits(ctx: ExtensionContext): boolean {
 		if (entry.type !== "message" || entry.message.role !== "user") continue;
 		const content = entry.message.content;
 		const text = typeof content === "string" ? content : content.filter((part) => part.type === "text").map((part) => part.text).join("\n");
-		if (CONTINUEISH_PROMPT.test(text)) continue;
-		return requestTextForbidsEdits(text);
+		// A blank message (an image alone) gives no new instruction; the checkpoint reads it the same way.
+		if (!text.trim() || CONTINUEISH_PROMPT.test(text)) continue;
+		return requestTextHoldsEdits(text);
 	}
 	return false;
 }
@@ -172,6 +173,48 @@ function plainNoEditRequest(prose: string): boolean {
 	if (!PLAIN_NO_EDIT.some((pattern) => pattern.test(prose))) return false;
 	const affirmative = prose
 		.replace(/[\w-]*(?:[\\/.][\w-]+)+[\\/]?|[\w-]+[\\/]/g, " ")
+		.replace(/\b(?:do not|don['’]?t|never|not|no|without)\b.*?(?=\b(?:but|and|then|instead|just)\b|[.;:!?,\n]|$)/gim, " ")
+		.split(/(?<=[.;:!?\n])/)
+		.filter((clause) => !QUESTION_CLAUSE.test(clause))
+		.join(" ");
+	return !POSITIVE_EDIT.test(affirmative);
+}
+
+/**
+ * requestTextForbidsEdits, plus no-edit sentences it misses next to stray quote marks or a negated write (CLI-117).
+ * Additive only: the second check can hold more edits, never release one the first check holds.
+ *
+ * Accepted limits, not chased. Missed by both checks, as before:
+ * - the log says ‘don't change any files’ (straight apostrophe inside curly quotes; reads as a quote)
+ * - Do not change files. The log says 'It's broken. Update failed.' (the quoted "Update" reads as an instruction)
+ * - the same sentence with curly quotes
+ * Held although the words are only quoted:
+ * - the log says 'Error. Do not change any files.' (a quote that crosses a sentence end)
+ * - a single-quoted span longer than 400 characters that contains a no-edit sentence
+ */
+export function requestTextHoldsEdits(text: string): boolean {
+	return requestTextForbidsEdits(text) || missedNoEditRequest(text);
+}
+
+const NEGATED_OBJECT_EDIT =
+	/\b(?:fix|repair|implement|update|refactor|rewrite|patch|add|create|edit|change|modify|apply|commit|write|delete|remove|replace|insert|append|revert)\s+(?:nothing|no\s+(?:files?|changes?|edits?|code|patches?))\b/gi;
+
+// Two readings of single quotes. To find the no-edit sentence, a quoted span stays inside one sentence, so stray
+// marks ('Cause, users') cannot hide it. To find an instruction that cancels it, any quoted span is left out.
+function missedNoEditRequest(text: string): boolean {
+	const unfenced = text
+		.replace(/```[\s\S]*?(?:```|$)|~~~[\s\S]*?(?:~~~|$)/g, " ")
+		.replace(/^\s*>.*$/gm, " ")
+		.replace(/`[^`\n]*(?:`|$)|"(?:\\.|[^"\\])*"/g, " ");
+	const prose = unfenced.replace(
+		/(?<!\w)'(?:\\.|(?![.!?;]\s)[^'’\\]){0,400}'(?!\w)|“[^”]{0,400}”|‘(?:(?![.!?;]\s)[^’]){0,400}’(?!\w)/g,
+		" ",
+	);
+	if (!PLAIN_NO_EDIT.some((pattern) => pattern.test(prose))) return false;
+	const affirmative = unfenced
+		.replace(/(?<!\w)'(?:\\.|[^'\\]){0,400}'(?!\w)|“[^”]{0,400}”|‘[^’]{0,400}’/g, " ")
+		.replace(/(?<![\w-])[\w-]*(?:[\\/.][\w-]+)+[\\/]?|(?<![\w-])[\w-]+[\\/]/g, " ")
+		.replace(NEGATED_OBJECT_EDIT, " no ")
 		.replace(/\b(?:do not|don['’]?t|never|not|no|without)\b.*?(?=\b(?:but|and|then|instead|just)\b|[.;:!?,\n]|$)/gim, " ")
 		.split(/(?<=[.;:!?\n])/)
 		.filter((clause) => !QUESTION_CLAUSE.test(clause))

@@ -168,6 +168,13 @@ const RECOGNITION: Array<[input: string | string[], forbidsEdits: boolean, note:
 	["Don't change any other files.", false, "F1 other, no instruction"],
 ];
 
+/** True when edits are held for a session whose latest user message is `text`. */
+function holdsEdits(text: string): boolean {
+	const fixture = createFixture([]);
+	fixture.branch.push({ type: "message", message: { role: "user", content: text } });
+	return currentRequestForbidsEdits(fixture.ctx as never);
+}
+
 describe("Issue #355: plain no-edit words hold", () => {
 	afterEach(() => {
 		vi.unstubAllEnvs();
@@ -409,7 +416,122 @@ describe("Issue #355: plain no-edit words hold", () => {
 				expect(steer).toContain(NO_EDIT_STEER_LINE);
 				expect(steer).not.toMatch(/anchored|targeted edit/);
 				expect(result?.reason).toContain(NO_EDIT_STEER_LINE);
+				expect(result?.reason).toContain("sub/tracked.js");
 			} else expect(steer).toMatch(/make the edit anchored only on nearby lines/);
 		}
+	});
+
+	it("CLI-110 follow-ups (#359): handles quotes, negated write, scoped else, and empty checkpoint prompt", async () => {
+		expect(holdsEdits("Could you fix the bug? Don't touch anything else.")).toBe(false);
+		expect(holdsEdits("Could you fix the bug? Don't touch any other files.")).toBe(false);
+		// Ambiguous: an apostrophe inside single quotes. The no-edit holds, which is the safe mistake.
+		expect(holdsEdits("the log says 'don't change any files'")).toBe(true);
+		expect(holdsEdits("the log says 'do not change any files'")).toBe(false);
+		expect(holdsEdits("the log says ‘don’t change any files’")).toBe(true);
+		expect(holdsEdits("the log says 'don’t change any files'")).toBe(true);
+		expect(holdsEdits("the log says ‘do not change any files’")).toBe(false);
+		expect(holdsEdits("Do not change files; read the docs and write nothing")).toBe(true);
+		expect(holdsEdits("Do not change files; read the docs and write no files")).toBe(true);
+		expect(holdsEdits("Do not change files; read the docs and write no code")).toBe(true);
+		expect(holdsEdits("Do not change files. Could you write no files?")).toBe(true);
+		expect(holdsEdits("Do not edit files. Could you make it clear why this fails?")).toBe(true);
+		expect(holdsEdits("Do not change files; read the docs and write a summary")).toBe(false);
+
+		const editInput = { path: "sub/tracked.js", edits: [{ oldText: "never-there", newText: "a + b" }] };
+		for (const emptyPrompt of ["", "   ", undefined]) {
+			const before = createFixture([checkpoint]);
+			before.branch.push({ type: "message", message: { role: "user", content: NO_EDIT } });
+			before.branch.push({
+				type: "message",
+				message: {
+					role: "assistant",
+					content: [{ type: "toolCall", id: "edit-1", name: "edit", arguments: editInput }],
+				},
+			});
+			await before.emit("session_start", { type: "session_start", reason: "startup" });
+			await before.emit("tool_call", {
+				type: "tool_call",
+				toolCallId: "edit-1",
+				toolName: "edit",
+				input: editInput,
+			});
+			const resumed = createFixture([checkpoint]);
+			resumed.branch.push(...before.branch);
+			resumed.ctx.cwd = before.ctx.cwd;
+			await resumed.emit("session_start", { type: "session_start", reason: "resume" });
+			const started = (await resumed.emit("before_agent_start", {
+				type: "before_agent_start",
+				prompt: emptyPrompt,
+				systemPrompt: "base",
+			})) as { systemPrompt: string };
+			expect(started.systemPrompt).toContain(NO_EDIT_STEER_LINE);
+			expect(started.systemPrompt).not.toMatch(/repair/);
+		}
+	});
+
+	it("CLI-117: every no-edit request held before the added check is still held", () => {
+		for (const text of [
+			"Don't change any files.",
+			"'It’s fine' No changes please.",
+			"'Error. Closed' No changes please.",
+			"'Cause it's shared. Don't change any files. It is the users' data.",
+			"‘Cause it’s shared. Don’t change any files. It is the users’ data.",
+			"Look at the 'main branch. Don't change any files. It's the users' data.",
+			"the log says 'don't change any files'",
+			"Do not change files. The log says 'Warning; update available'.",
+			"Do not change files. The log says 'Error. Update failed.'",
+			"Do not change files. I will write no code for the Please Update dialog.",
+			"Do not change files. Could you write no files?",
+			"Do not edit files. Could you make it clear why this fails?",
+		]) {
+			expect.soft(holdsEdits(text), text).toBe(true);
+		}
+	});
+
+	it("CLI-117: the added check holds no-edit requests that were missed before", () => {
+		for (const text of [
+			"'Cause of load. Do not change any files. It is the users' data.",
+			"‘Cause of load. Do not change any files. It is the users’ data.",
+			"‘Cause of load. Don’t change any files. Thanks.",
+			"‘Cause of load, don’t change any files",
+			"the log says 'don’t change any files'",
+			"Do not change files; read the docs and write nothing",
+		]) {
+			expect.soft(holdsEdits(text), text).toBe(true);
+		}
+	});
+
+	it("CLI-117: the added check still lets requested edits through", () => {
+		for (const text of [
+			"Do not change files; write nothing and fix the test",
+			"Do not change files; read the docs and write a summary",
+			"Could you fix the bug? Don't touch anything else.",
+			"Don't edit the files, just fix the test",
+			"the log says 'do not change any files'",
+			"Fix the test.",
+		]) {
+			expect.soft(holdsEdits(text), text).toBe(false);
+		}
+	});
+
+	it("CLI-117: accepted limits stay as documented", () => {
+		expect(holdsEdits("the log says ‘don't change any files’")).toBe(false);
+		expect(holdsEdits("Do not change files. The log says 'It's broken. Update failed.'")).toBe(false);
+		expect(holdsEdits("Do not change files. The log says ‘It’s broken. Update failed.’")).toBe(false);
+		expect(holdsEdits("the log says 'Error. Do not change any files.'")).toBe(true);
+		expect(holdsEdits(`the log says '${"a ".repeat(201)}do not change files'`)).toBe(true);
+	});
+
+	it("CLI-117: a blank latest message keeps the earlier no-edit request", () => {
+		for (const content of ["", "   ", [{ type: "image", data: "", mimeType: "image/png" }]]) {
+			const fixture = createFixture([]);
+			fixture.branch.push({ type: "message", message: { role: "user", content: NO_EDIT } });
+			fixture.branch.push({ type: "message", message: { role: "user", content } });
+			expect(currentRequestForbidsEdits(fixture.ctx as never)).toBe(true);
+		}
+		const edit = createFixture([]);
+		edit.branch.push({ type: "message", message: { role: "user", content: NO_EDIT } });
+		edit.branch.push({ type: "message", message: { role: "user", content: "Fix the test." } });
+		expect(currentRequestForbidsEdits(edit.ctx as never)).toBe(false);
 	});
 });
