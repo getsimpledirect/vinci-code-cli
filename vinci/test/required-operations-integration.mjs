@@ -87,9 +87,11 @@ const result = (id, name = "write", overrides = {}) => ({
   content: [{ type: "text", text: "Successfully completed the requested operation." }], timestamp: ++sequence,
   ...overrides,
 });
+// failure: the tool ran and failed, so its diagnostic is shown. held: Vinci refused the call before it ran.
 const failure = (id, name = "write", text = sandboxError) => result(id, name, {
-  isError: true, content: [{ type: "text", text }], details: { vinciBlocked: true },
+  isError: true, content: [{ type: "text", text }],
 });
+const held = (id, name = "write", text = sandboxError) => ({ ...failure(id, name, text), details: { vinciBlocked: true } });
 const complete = () => assistant("The requested task is complete.");
 const failedWrite = () => [call("write-failure"), failure("write-failure"), complete()];
 function reset(taskId = "required-operation-test") {
@@ -199,7 +201,7 @@ test("correlation", () => {
 test("shell-write-redirect", () => {
   reset();
   const args = { command: "printf 'fixture bytes\\n' > requested.txt" };
-  const refused = [call("shell-write", "bash", args), failure("shell-write", "bash")];
+  const refused = [call("shell-write", "bash", args), held("shell-write", "bash")];
   const redirects = new Set(["shell-write"]);
   for (const tool of ["write", "edit"]) {
     const input = tool === "write" ? { path: "requested.txt", content: "fixture bytes\n" }
@@ -213,12 +215,12 @@ test("shell-write-redirect", () => {
     assert.equal(operations.vinciRequiredOperations([...refused, recovery[0], result("structured-write", tool, { content: [{ type: "text", text: "No changes" }] }), complete()], [], cwd, undefined, redirects).length, 2, "A soft failure cannot resolve the redirect.");
     assert.equal(operations.vinciRequiredOperations([...refused, ...recovery, failure("structured-write", tool), complete()], [], cwd, undefined, redirects).length, 2, "Conflicting recovery results cannot attest a successful write.");
     assert.equal(operations.vinciRequiredOperations([refused[0], result("shell-write", "bash", { isError: true }), ...recovery, complete()], [], cwd, undefined, redirects).length, 1, "A recorded ID without vinciBlocked must retain the failed bash operation.");
-    const prior = operations.vinciRequiredOperations([call("earlier-bash", "bash", args), failure("earlier-bash", "bash")], [], cwd);
+    const prior = operations.vinciRequiredOperations([call("earlier-bash", "bash", args), held("earlier-bash", "bash")], [], cwd);
     assert.deepEqual(operations.vinciRequiredOperations([...refused, ...recovery, complete()], prior, cwd, undefined, redirects), prior, "Resolving a redirect must restore any earlier pending operation with the same arguments.");
-    const repeated = [...refused, call("shell-write-again", "bash", args), failure("shell-write-again", "bash"), ...recovery, complete()];
+    const repeated = [...refused, call("shell-write-again", "bash", args), held("shell-write-again", "bash"), ...recovery, complete()];
     assert.deepEqual(operations.vinciRequiredOperations(repeated, [], cwd, undefined, new Set([...redirects, "shell-write-again"])), [], "A successful structured recovery must resolve both recorded redirects.");
     assert.equal(operations.vinciRequiredOperations(repeated, [], cwd, undefined, redirects).length, 1, "A later unrecorded refusal with identical arguments must remain pending.");
-    const conflicted = [refused[0], refused[1], failure("shell-write", "bash", "Vinci blocked a different shell-based file write."), ...recovery, complete()];
+    const conflicted = [refused[0], refused[1], held("shell-write", "bash", "Vinci blocked a different shell-based file write."), ...recovery, complete()];
     assert.equal(operations.vinciRequiredOperations(conflicted, [], cwd, undefined, redirects).length, 1, "A redirect with conflicting tool results must remain pending despite a successful write.");
   }
 });
@@ -226,7 +228,7 @@ test("shell-write-redirect-scope", () => {
   const taskId = "shell-write-redirect-scope";
   reset(taskId);
   outcome.clearVinciGitCheckpointDeclines(taskId);
-  const messages = [call("shell-write", "bash", { command: "printf 'fixture bytes\\n' > requested.txt" }), failure("shell-write", "bash"), call("structured-write"), result("structured-write"), complete()];
+  const messages = [call("shell-write", "bash", { command: "printf 'fixture bytes\\n' > requested.txt" }), held("shell-write", "bash"), call("structured-write"), result("structured-write"), complete()];
   try {
     assert.equal(build(messages, { taskId }).state, "BLOCKED", "The ID must first be recorded by the guard.");
     outcome.recordVinciShellWriteRedirectToolCall(taskId, "shell-write");
@@ -258,7 +260,7 @@ test("shell-write-notice-receipt", async () => {
   assert.equal(notices.length, 1, "The shell redirect emits one user notice beside the receipt.");
   assert.doesNotMatch(notices[0].text, /[\r\n]/, "The user notice stays one line.");
   assert.match(notices[0].text, /^Vinci tried to write a file through the shell — switching to the safer file editor\./);
-  const messages = [call("notice-shell-write", "bash", args), failure("notice-shell-write", "bash", refusal.reason), assistant("The result was not saved because the shell write was blocked.")];
+  const messages = [call("notice-shell-write", "bash", args), held("notice-shell-write", "bash", refusal.reason), assistant("The result was not saved because the shell write was blocked.")];
   messages.forEach((message) => host.branch.push({ type: "message", message }));
   await emit(host, "agent_end", { messages }, state.context);
   assert.equal(outcome.getVinciTaskOutcome().state, "BLOCKED", "An unrecovered shell write still reports honestly.");
@@ -664,7 +666,7 @@ test("closing-ask", async () => {
   const args = { path: "approval.txt", content: "ready" };
   const closingAsk = "This step is waiting on your go-ahead to proceed with the requested change.";
   const final = assistant(closingAsk);
-  const failed = failure("approval-write", "write", "outside the project folder");
+  const failed = held("approval-write", "write", "outside the project folder");
   const messages = [call("approval-write", "write", args), failed, final];
   await emit(host, "session_start", {}, state.context);
   await emit(host, "before_agent_start", { prompt: "Create approval.txt." }, state.context);
@@ -675,7 +677,7 @@ test("closing-ask", async () => {
     await emit(host, "agent_end", { messages }, state.context);
     const saved = host.branch.filter((entry) => entry.customType === outcome.VINCI_TASK_OUTCOME_ENTRY).at(-1).data;
     assert.equal(saved.state, "BLOCKED", "A refused required write with a closing ask must persist BLOCKED.");
-    assert.match(saved.reason, /Required write operation.*approval\.txt.*outside the project folder/);
+    assert.match(saved.reason, /^The change to ".*approval\.txt" was not completed\.$/);
     assert.equal(saved.requiredOperations.length, 1);
     assert.match(state.renderEditor(), /Blocked/);
     const transcript = plain(new AssistantMessageComponent(final).render(140).join("\n"));

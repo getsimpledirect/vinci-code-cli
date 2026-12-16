@@ -130,7 +130,7 @@ ok("prompt keeps it short", /under ~?60 words/i.test(OUTCOME_SYSTEM));
       ["BLOCKED", 3],
     );
 
-    assert.match(blockedBash.outcome.reason, /Required bash operation.*rm implementation\.ts.*Vinci paused this action before it ran/);
+    assert.match(blockedBash.outcome.reason, /^The command "rm implementation\.ts" was not completed\.$/);
 
     const done = await run([assistant("The requested read-only task is complete.")]);
     assert.deepEqual(
