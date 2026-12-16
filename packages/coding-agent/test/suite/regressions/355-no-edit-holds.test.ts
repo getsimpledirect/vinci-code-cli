@@ -418,10 +418,12 @@ describe("Issue #355: plain no-edit words hold", () => {
 		}
 	});
 
-	it("CLI-110 follow-ups (#359): handles apostrophes in quotes, negated write, scoped else, and empty checkpoint prompt", async () => {
+	it("CLI-110 follow-ups (#359): handles quotes, negated write, scoped else, and empty checkpoint prompt", async () => {
 		expect(requestTextForbidsEdits("Could you fix the bug? Don't touch anything else.")).toBe(false);
 		expect(requestTextForbidsEdits("Could you fix the bug? Don't touch any other files.")).toBe(false);
-		expect(requestTextForbidsEdits("the log says 'don't change any files'")).toBe(false);
+		// Ambiguous: an apostrophe inside single quotes. The no-edit holds, which is the safe mistake.
+		expect(requestTextForbidsEdits("the log says 'don't change any files'")).toBe(true);
+		expect(requestTextForbidsEdits("the log says 'do not change any files'")).toBe(false);
 		expect(requestTextForbidsEdits("the log says ‘don’t change any files’")).toBe(false);
 		expect(requestTextForbidsEdits("Do not change files; read the docs and write nothing")).toBe(true);
 		expect(requestTextForbidsEdits("Do not change files; read the docs and write no files")).toBe(true);
@@ -460,5 +462,30 @@ describe("Issue #355: plain no-edit words hold", () => {
 			expect(started.systemPrompt).toContain(NO_EDIT_STEER_LINE);
 			expect(started.systemPrompt).not.toMatch(/repair/);
 		}
+	});
+
+	it("CLI-117: a stray apostrophe never hides a real no-edit sentence", () => {
+		for (const text of [
+			"'Cause it's shared. Don't change any files. It is the users' data.",
+			"‘Cause it’s shared. Don’t change any files. It is the users’ data.",
+			"Look at the 'main branch. Don't change any files. It's the users' data.",
+			"'Cause of load. Do not change any files. It is the users' data.",
+			"‘Cause of load. Do not change any files. It is the users’ data.",
+		]) {
+			expect(requestTextForbidsEdits(text), text).toBe(true);
+		}
+	});
+
+	it("CLI-117: a blank latest message keeps the earlier no-edit request", () => {
+		for (const content of ["", "   ", [{ type: "image", data: "", mimeType: "image/png" }]]) {
+			const fixture = createFixture([]);
+			fixture.branch.push({ type: "message", message: { role: "user", content: NO_EDIT } });
+			fixture.branch.push({ type: "message", message: { role: "user", content } });
+			expect(currentRequestForbidsEdits(fixture.ctx as never)).toBe(true);
+		}
+		const edit = createFixture([]);
+		edit.branch.push({ type: "message", message: { role: "user", content: NO_EDIT } });
+		edit.branch.push({ type: "message", message: { role: "user", content: "Fix the test." } });
+		expect(currentRequestForbidsEdits(edit.ctx as never)).toBe(false);
 	});
 });

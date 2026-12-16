@@ -126,7 +126,8 @@ export function currentRequestForbidsEdits(ctx: ExtensionContext): boolean {
 		if (entry.type !== "message" || entry.message.role !== "user") continue;
 		const content = entry.message.content;
 		const text = typeof content === "string" ? content : content.filter((part) => part.type === "text").map((part) => part.text).join("\n");
-		if (CONTINUEISH_PROMPT.test(text)) continue;
+		// A blank message (an image alone) gives no new instruction; the checkpoint reads it the same way.
+		if (!text.trim() || CONTINUEISH_PROMPT.test(text)) continue;
 		return requestTextForbidsEdits(text);
 	}
 	return false;
@@ -134,10 +135,13 @@ export function currentRequestForbidsEdits(ctx: ExtensionContext): boolean {
 
 /** The same test for one user message's text (e.g. before_agent_start, before it is on the branch). */
 export function requestTextForbidsEdits(text: string): boolean {
+	// A single-quoted span stays inside one sentence (at most 400 characters) and holds no apostrophe, so a
+	// stray mark ('Cause, users') cannot pair up across a separate "Don't change any files." sentence (CLI-117).
+	// Known limit: stray marks at both ends of one comma-joined sentence still read as a quote.
 	const prose = text
 		.replace(/```[\s\S]*?(?:```|$)|~~~[\s\S]*?(?:~~~|$)/g, " ")
 		.replace(/^\s*>.*$/gm, " ")
-		.replace(/`[^`\n]*(?:`|$)|"(?:\\.|[^"\\])*"|(?<!\w)'(?:\\.|[^'\\]|(?<=\w)'(?=\w))*'(?!\w)|“[^”]*”|‘(?:[^’]|(?<=\w)’(?=\w))*’/g, " ");
+		.replace(/`[^`\n]*(?:`|$)|"(?:\\.|[^"\\])*"|(?<!\w)'(?:\\.|(?![.!?;]\s)[^'\\]){0,400}'(?!\w)|“[^”]*”|‘(?:(?![.!?;]\s)[^’]){0,400}’/g, " ");
 	// These explicit declarations are supported, not a general natural-language intent classifier.
 	const declared =
 		/(?:^|[.!?;]\s+)This is a read-only (?:verification|review|assessment) request\s*[:,.]/i.test(prose) &&
