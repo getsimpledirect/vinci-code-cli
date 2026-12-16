@@ -20,7 +20,10 @@ const here = dirname(fileURLToPath(import.meta.url));
 const loader = createJiti(import.meta.url, {
   moduleCache: false,
   tryNative: false,
-  alias: { "@earendil-works/pi-coding-agent": resolve(here, "../../packages/coding-agent/dist/index.js") },
+  alias: {
+    "@earendil-works/pi-coding-agent": resolve(here, "../../packages/coding-agent/dist/index.js"),
+    "@earendil-works/pi-coding-agent/vinci-mask": resolve(here, "../../packages/coding-agent/dist/vinci-mask.js"),
+  },
 });
 const unattended = await loader.import(resolve(here, "../extensions/lib/unattended.ts"), { default: false });
 const hardStop = await loader.import(resolve(here, "../extensions/lib/hard-stop.ts"), { default: false });

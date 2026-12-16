@@ -10,7 +10,10 @@ process.env.TERM = "xterm-256color";
 const sourceIndex = fileURLToPath(new URL("../../packages/coding-agent/src/index.ts", import.meta.url));
 const loader = createJiti(import.meta.url, {
   moduleCache: false, fsCache: false, tryNative: false,
-  alias: { "@earendil-works/pi-coding-agent": sourceIndex },
+  alias: {
+    "@earendil-works/pi-coding-agent": sourceIndex,
+    "@earendil-works/pi-coding-agent/vinci-mask": fileURLToPath(new URL("../../packages/coding-agent/src/vinci-mask.ts", import.meta.url)),
+  },
 });
 const shell = await loader.import(fileURLToPath(new URL("../extensions/vinci-shell.ts", import.meta.url)));
 const state = await loader.import(fileURLToPath(new URL("../extensions/lib/ui-state.ts", import.meta.url)));

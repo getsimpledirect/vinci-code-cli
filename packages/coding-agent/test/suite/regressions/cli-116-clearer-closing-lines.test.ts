@@ -217,6 +217,49 @@ describe("CLI-116: the closing line after a held step", () => {
 		while (tempDirs.length > 0) rmSync(tempDirs.pop()!, { recursive: true, force: true });
 	});
 
+	describe("CLI-119", () => {
+		it("masks a held command", async () => {
+			vi.stubEnv("VINCI_CODE", "1");
+			const f = createInteractiveFixture([guard, receipt], () => undefined);
+			await f.type("Check git status and summarize what changed.");
+			expect((await f.callBash("b1", `git read-tree ${TOKEN}`))?.block).toBe(true);
+			await f.answer("I left it alone.");
+			const line = getVinciTaskOutcome()?.reason;
+			expect(line).not.toContain(TOKEN.slice(0, 8));
+			expect(line).toBe('The command "git read-tree <vinci-secret>" was not completed.');
+		});
+
+		it("masks the path of a held file change", async () => {
+			vi.stubEnv("VINCI_CODE", "1");
+			const f = createInteractiveFixture([guard, receipt], () => undefined);
+			await f.type("Update the example settings.");
+			expect((await f.callTool("w1", "write", { path: `.env.${TOKEN}`, content: "A=1" }))?.block).toBe(true);
+			await f.answer("I left it alone.");
+			const line = getVinciTaskOutcome()?.reason;
+			expect(line).not.toContain(TOKEN.slice(0, 8));
+			expect(line).toBe(`The change to "${join(f.cwd, ".env.<vinci-secret>")}" was not completed.`);
+		});
+
+		it("masks both the failed command and its diagnostic", () => {
+			const [line] = reasons([call("b1", `rm ${TOKEN}`), result("b1", `cannot remove ${TOKEN}`, false)]);
+			expect(line).not.toContain(TOKEN.slice(0, 8));
+			expect(line).toBe('Required bash operation for "rm <vinci-secret>" failed: cannot remove <vinci-secret>');
+		});
+
+		it("masks a token crossing the 200-character cut before shortening", () => {
+			const prefix = `echo ${"word ".repeat(37)}`;
+			const [line] = reasons([call("b1", prefix + TOKEN), result("b1", "Blocked", true)]);
+			expect(line).not.toContain(TOKEN.slice(0, 8));
+			expect(line).toBe(`The command "${prefix}<vinci-sec" was not completed.`);
+		});
+
+		it("leaves a command without secrets unchanged", () => {
+			expect(reasons([call("b1", "git read-tree HEAD"), result("b1", "Blocked", true)])).toEqual([
+				'The command "git read-tree HEAD" was not completed.',
+			]);
+		});
+	});
+
 	// The same line for every answer: it must never say who refused or why.
 	it.each([
 		["scope", scope, "rm .git/index", "Skip it — find another way"],

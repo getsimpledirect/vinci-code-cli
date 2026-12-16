@@ -1,6 +1,8 @@
 import { resolve } from "node:path";
 import { createHash } from "node:crypto";
+import { vinciMaskSecrets } from "@earendil-works/pi-coding-agent/vinci-mask";
 import { visibleText } from "./cli-presentation.ts";
+import { renderSecretPlaceholder } from "./secret-placeholders.ts";
 
 const BWRAP_STARTUP_DENIAL_LINE =
   /^(?:bwrap:\s*(?:(?:loopback:\s*)?Failed to create NETLINK_ROUTE socket:|Creating new namespace failed:|Can't create network socket:|No permissions to create new namespace\b|setting up uid map:|Failed to make \/ slave:|Can't (?:bind )?mount\b|Can't read \/proc\/\S*:)|(?:bwrap|bubblewrap):[^\n]{0,180}\b(?:creat(?:e|ing)|unshare|setup|setting up)[^\n]{0,80}\b(?:namespace|network|socket)\b[^\n]{0,80}\b(?:Operation not permitted|Permission denied|EPERM|EACCES)\s*$)/i;
@@ -31,9 +33,9 @@ export function vinciRecoveredMutationRefusal(tool: string, input: unknown): str
   return `This exact ${label} was recovered as already completed after the session interruption. Inspect its current state and continue without replaying it.`;
 }
 
-// Not masked: the secret masker loads the whole coding-agent package, and the receipt must load without it.
+// Mask before shortening via the light entry point so the receipt loads without the whole package (CLI-119).
 function boundedReason(reason: string): string {
-  return visibleText(reason).replace(/\s+/g, " ").trim().slice(0, 200);
+  return visibleText(vinciMaskSecrets(reason, { render: renderSecretPlaceholder })).replace(/\s+/g, " ").trim().slice(0, 200);
 }
 
 /**

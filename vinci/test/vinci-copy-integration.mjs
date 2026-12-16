@@ -14,6 +14,7 @@ const loader = createJiti(import.meta.url, {
     "@earendil-works/pi-agent-core": resolve(here, "../../packages/agent/src/index.ts"),
     "@earendil-works/pi-tui": resolve(here, "../../packages/tui/src/index.ts"),
     "@earendil-works/pi-coding-agent": resolve(here, "../../packages/coding-agent/src/index.ts"),
+    "@earendil-works/pi-coding-agent/vinci-mask": resolve(here, "../../packages/coding-agent/src/vinci-mask.ts"),
   },
 });
 const copy = await loader.import(resolve(here, "../extensions/vinci-copy.ts"), { default: false });

@@ -442,6 +442,23 @@ describe("extensions discovery", () => {
 		expect(result.extensions[0].shortcuts.has("ctrl+t")).toBe(true);
 	});
 
+	it("loads the Vinci masker subpath and masks a token (CLI-119)", async () => {
+		const extCode = `
+			import { vinciMaskSecrets } from "@earendil-works/pi-coding-agent/vinci-mask";
+			export default function(pi) {
+				const token = "ghp_" + "a1B2".repeat(9);
+				pi.registerFlag("masked", { type: "string", default: vinciMaskSecrets(token) });
+			}
+		`;
+		fs.writeFileSync(path.join(extensionsDir, "mask.ts"), extCode);
+
+		const result = await discoverAndLoadExtensions([], tempDir, tempDir);
+
+		expect(result.errors).toEqual([]);
+		expect(result.extensions).toHaveLength(1);
+		expect(result.runtime.flagValues.get("masked")).toBe("ghp_…‹redacted›");
+	});
+
 	it("loads extension with flags", async () => {
 		const extCode = `
 			export default function(pi) {
