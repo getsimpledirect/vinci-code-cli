@@ -9,11 +9,7 @@ import {
 	requestVinciAutomationStop,
 	VINCI_AUTOMATIC_MARKER,
 } from "../../../../../vinci/extensions/lib/control.ts";
-import {
-	currentRequestForbidsEdits,
-	NO_EDIT_STEER_LINE,
-	requestTextForbidsEdits,
-} from "../../../../../vinci/extensions/lib/grader.ts";
+import { currentRequestForbidsEdits, NO_EDIT_STEER_LINE } from "../../../../../vinci/extensions/lib/grader.ts";
 import { clearVinciHardStop } from "../../../../../vinci/extensions/lib/hard-stop.ts";
 import { resetVinciSourceOwnership } from "../../../../../vinci/extensions/lib/source-ownership-state.ts";
 import {
@@ -171,6 +167,13 @@ const RECOGNITION: Array<[input: string | string[], forbidsEdits: boolean, note:
 	["Don't change anything. What else could be wrong?", true, "F1 control"],
 	["Don't change any other files.", false, "F1 other, no instruction"],
 ];
+
+/** True when edits are held for a session whose latest user message is `text`. */
+function holdsEdits(text: string): boolean {
+	const fixture = createFixture([]);
+	fixture.branch.push({ type: "message", message: { role: "user", content: text } });
+	return currentRequestForbidsEdits(fixture.ctx as never);
+}
 
 describe("Issue #355: plain no-edit words hold", () => {
 	afterEach(() => {
@@ -419,20 +422,20 @@ describe("Issue #355: plain no-edit words hold", () => {
 	});
 
 	it("CLI-110 follow-ups (#359): handles quotes, negated write, scoped else, and empty checkpoint prompt", async () => {
-		expect(requestTextForbidsEdits("Could you fix the bug? Don't touch anything else.")).toBe(false);
-		expect(requestTextForbidsEdits("Could you fix the bug? Don't touch any other files.")).toBe(false);
+		expect(holdsEdits("Could you fix the bug? Don't touch anything else.")).toBe(false);
+		expect(holdsEdits("Could you fix the bug? Don't touch any other files.")).toBe(false);
 		// Ambiguous: an apostrophe inside single quotes. The no-edit holds, which is the safe mistake.
-		expect(requestTextForbidsEdits("the log says 'don't change any files'")).toBe(true);
-		expect(requestTextForbidsEdits("the log says 'do not change any files'")).toBe(false);
-		expect(requestTextForbidsEdits("the log says ‘don’t change any files’")).toBe(true);
-		expect(requestTextForbidsEdits("the log says 'don’t change any files'")).toBe(true);
-		expect(requestTextForbidsEdits("the log says ‘do not change any files’")).toBe(false);
-		expect(requestTextForbidsEdits("Do not change files; read the docs and write nothing")).toBe(true);
-		expect(requestTextForbidsEdits("Do not change files; read the docs and write no files")).toBe(true);
-		expect(requestTextForbidsEdits("Do not change files; read the docs and write no code")).toBe(true);
-		expect(requestTextForbidsEdits("Do not change files. Could you write no files?")).toBe(true);
-		expect(requestTextForbidsEdits("Do not edit files. Could you make it clear why this fails?")).toBe(true);
-		expect(requestTextForbidsEdits("Do not change files; read the docs and write a summary")).toBe(false);
+		expect(holdsEdits("the log says 'don't change any files'")).toBe(true);
+		expect(holdsEdits("the log says 'do not change any files'")).toBe(false);
+		expect(holdsEdits("the log says ‘don’t change any files’")).toBe(true);
+		expect(holdsEdits("the log says 'don’t change any files'")).toBe(true);
+		expect(holdsEdits("the log says ‘do not change any files’")).toBe(false);
+		expect(holdsEdits("Do not change files; read the docs and write nothing")).toBe(true);
+		expect(holdsEdits("Do not change files; read the docs and write no files")).toBe(true);
+		expect(holdsEdits("Do not change files; read the docs and write no code")).toBe(true);
+		expect(holdsEdits("Do not change files. Could you write no files?")).toBe(true);
+		expect(holdsEdits("Do not edit files. Could you make it clear why this fails?")).toBe(true);
+		expect(holdsEdits("Do not change files; read the docs and write a summary")).toBe(false);
 
 		const editInput = { path: "sub/tracked.js", edits: [{ oldText: "never-there", newText: "a + b" }] };
 		for (const emptyPrompt of ["", "   ", undefined]) {
@@ -466,29 +469,57 @@ describe("Issue #355: plain no-edit words hold", () => {
 		}
 	});
 
-	it("CLI-117: a stray apostrophe never hides a real no-edit sentence", () => {
+	it("CLI-117: every no-edit request held before the added check is still held", () => {
 		for (const text of [
+			"Don't change any files.",
+			"'It’s fine' No changes please.",
+			"'Error. Closed' No changes please.",
 			"'Cause it's shared. Don't change any files. It is the users' data.",
 			"‘Cause it’s shared. Don’t change any files. It is the users’ data.",
 			"Look at the 'main branch. Don't change any files. It's the users' data.",
-			"'Cause of load. Do not change any files. It is the users' data.",
-			"‘Cause of load. Do not change any files. It is the users’ data.",
+			"the log says 'don't change any files'",
+			"Do not change files. The log says 'Warning; update available'.",
+			"Do not change files. The log says 'Error. Update failed.'",
+			"Do not change files. I will write no code for the Please Update dialog.",
+			"Do not change files. Could you write no files?",
+			"Do not edit files. Could you make it clear why this fails?",
 		]) {
-			expect(requestTextForbidsEdits(text), text).toBe(true);
+			expect.soft(holdsEdits(text), text).toBe(true);
 		}
 	});
 
-	it("CLI-117: quoted text and a negated write never cancel a no-edit sentence", () => {
+	it("CLI-117: the added check holds no-edit requests that were missed before", () => {
 		for (const text of [
-			"Do not change files. The log says 'Warning; update available'.",
-			"Do not change files. The log says 'Error. Update failed.'",
-			"Do not change files. The log says ‘Error. Update failed.’",
-			"Do not change files. I will write no code for the Please Update dialog.",
+			"'Cause of load. Do not change any files. It is the users' data.",
+			"‘Cause of load. Do not change any files. It is the users’ data.",
+			"‘Cause of load. Don’t change any files. Thanks.",
 			"‘Cause of load, don’t change any files",
+			"the log says 'don’t change any files'",
+			"Do not change files; read the docs and write nothing",
 		]) {
-			expect(requestTextForbidsEdits(text), text).toBe(true);
+			expect.soft(holdsEdits(text), text).toBe(true);
 		}
-		expect(requestTextForbidsEdits("Do not change files; write nothing and fix the test")).toBe(false);
+	});
+
+	it("CLI-117: the added check still lets requested edits through", () => {
+		for (const text of [
+			"Do not change files; write nothing and fix the test",
+			"Do not change files; read the docs and write a summary",
+			"Could you fix the bug? Don't touch anything else.",
+			"Don't edit the files, just fix the test",
+			"the log says 'do not change any files'",
+			"Fix the test.",
+		]) {
+			expect.soft(holdsEdits(text), text).toBe(false);
+		}
+	});
+
+	it("CLI-117: accepted limits stay as documented", () => {
+		expect(holdsEdits("the log says ‘don't change any files’")).toBe(false);
+		expect(holdsEdits("Do not change files. The log says 'It's broken. Update failed.'")).toBe(false);
+		expect(holdsEdits("Do not change files. The log says ‘It’s broken. Update failed.’")).toBe(false);
+		expect(holdsEdits("the log says 'Error. Do not change any files.'")).toBe(true);
+		expect(holdsEdits(`the log says '${"a ".repeat(201)}do not change files'`)).toBe(true);
 	});
 
 	it("CLI-117: a blank latest message keeps the earlier no-edit request", () => {

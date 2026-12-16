@@ -12,7 +12,7 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { isAbsolute, relative, resolve } from "node:path";
 import { type ExtensionAPI, type ExtensionContext, vinciMaskSecrets } from "@earendil-works/pi-coding-agent";
-import { CONTINUEISH_PROMPT, currentRequestForbidsEdits, NO_EDIT_STEER_LINE, requestTextForbidsEdits } from "./lib/grader.ts";
+import { CONTINUEISH_PROMPT, currentRequestForbidsEdits, NO_EDIT_STEER_LINE, requestTextHoldsEdits } from "./lib/grader.ts";
 import { vinciCheckpointPathFromInput as pathFromInput, vinciRecoveredMutationRefusal } from "./lib/required-operations.ts";
 import {
   formatVinciTaskDuration,
@@ -399,7 +399,7 @@ export default function (pi: ExtensionAPI) {
     const noEdit =
       !promptText.trim() || CONTINUEISH_PROMPT.test(promptText)
         ? forbidsEdits(ctx)
-        : requestTextForbidsEdits(promptText);
+        : requestTextHoldsEdits(promptText);
     const completedLabels = [...recovered.values()].slice(0, 5).map(mutationLabel);
     const uncertainLabels = [...uncertain.values()].slice(0, 5).map(mutationLabel);
     const lines = [
