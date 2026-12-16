@@ -1,4 +1,4 @@
-  Vinci Code 0.0.66 · Made, not generated.
+  Vinci Code 0.0.67 · Made, not generated.
   <workspace> · Vinci
   Connected · /undo to undo · /help
   Try: fix a bug · add a feature · explain this code
@@ -10,7 +10,7 @@
  Let's plan this README update
 
  ● Create IMPROVEMENT_PLAN.md
-   └ ! didn't work · ctrl+o to see why
+   └ ! didn't work (plan mode) · ctrl+o to see why
 
  I kept the plan in Vinci and left the project unchanged. Should the README
  target users or contributors?
