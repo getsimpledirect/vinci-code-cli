@@ -23,6 +23,7 @@ const loader = createJiti(import.meta.url, {
   tryNative: false,
   alias: {
     "@earendil-works/pi-coding-agent": resolve(here, "../../packages/coding-agent/dist/index.js"),
+    "@earendil-works/pi-coding-agent/vinci-mask": resolve(here, "../../packages/coding-agent/dist/vinci-mask.js"),
   },
 });
 const guard = await loader.import(resolve(here, "../extensions/vinci-guard.ts"), { default: false });

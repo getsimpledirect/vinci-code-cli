@@ -474,6 +474,10 @@ the `vinci-render` extension can mask expanded (ctrl+o) tool output. **Display-o
 the value written to disk and the value the model sees are never masked, so edits still land
 byte-for-byte and the model can still match the real key. Kill switch: unset `VINCI_CODE`.
 
+The receipt masks its closing line without loading the whole package through the light entry point
+`src/vinci-mask.ts` (CLI-119). Package exports, the extension loader’s virtual modules and aliases,
+and Vitest all resolve `@earendil-works/pi-coding-agent/vinci-mask` to this entry point.
+
 Streamed output (`--mode json` and `--mode rpc`) goes through the new file
 `core/vinci-stream-mask.ts`: each text and thinking block of a streaming assistant message is held
 whole (its deltas are written empty) and released once, at the block's end or the end of its
