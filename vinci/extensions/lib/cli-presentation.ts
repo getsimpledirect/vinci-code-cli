@@ -21,6 +21,11 @@ export function sanitizePlainText(text: string): string {
   );
 }
 
+/** sanitizePlainText, and invisible format characters (zero-width, text direction) removed too. Does not mask secrets. */
+export function visibleText(text: string): string {
+  return sanitizePlainText(text).replace(/\p{Cf}+/gu, "");
+}
+
 /** Single-line plain-text sanitization for list labels, options, and command metadata. */
 export function sanitizePlainInline(text: string): string {
   return sanitizePlainText(text).replace(/[\r\n\t]/g, " ").trim();

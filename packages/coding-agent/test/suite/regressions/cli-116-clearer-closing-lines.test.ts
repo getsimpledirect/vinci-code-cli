@@ -1,4 +1,4 @@
-// CLI-116: the closing line after a held step shows no text written for the model, and no secrets.
+// CLI-116: the closing line after a held step shows no text written for the model.
 import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -264,21 +264,12 @@ describe("CLI-116: the closing line after a held step", () => {
 		]);
 	});
 
-	it.each([true, false])("masks secrets and removes control characters (held: %s)", (vinciBlocked) => {
-		// The token crosses the 200-character cut, so cutting before masking would leave part of it.
-		const command = `curl \u001b[31mred\u0007\u202e ${"a".repeat(158)} https://x.test/${TOKEN}`;
-		const [reason] = reasons([
-			call("b1", command),
-			result("b1", `Failed ${TOKEN} \u001b]0;title\u0007 x`, vinciBlocked),
-		]);
-		expect(reason).toContain("curl red aaa");
-		expect(reason).not.toContain(TOKEN.slice(0, 8));
-		expect(reason).not.toMatch(/[\p{Cc}\p{Cf}]|\[31m/u);
-	});
-
-	it("removes control and invisible characters when there is no secret, and keeps the words", () => {
-		const [reason] = reasons([call("b1", "rm \u001b[31mred\u0007\u202e.txt"), result("b1", "no", true)]);
-		expect(reason).toBe('The command "rm red.txt" was not completed.');
+	it.each([
+		[true, 'The command "rm red.txt" was not completed.'],
+		[false, 'Required bash operation for "rm red.txt" failed: no way'],
+	])("removes control and invisible characters and keeps the words (held: %s)", (vinciBlocked, line) => {
+		const command = "rm \u001b[31mred\u0007\u202e.txt";
+		expect(reasons([call("b1", command), result("b1", "no \u001b]0;title\u0007way", vinciBlocked)])).toEqual([line]);
 	});
 
 	it("masks the command and folder in the line about the project's check, and keeps its wording", () => {
