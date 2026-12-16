@@ -1,5 +1,35 @@
 import { randomBytes } from "node:crypto";
-import { vinciMaskSecrets } from "@earendil-works/pi-coding-agent";
+import { existsSync } from "node:fs";
+import { createRequire } from "node:module";
+import { basename, dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import type { vinciMaskSecrets as VinciMaskSecretsFn } from "@earendil-works/pi-coding-agent";
+
+// Load vinciMaskSecrets directly so lightweight extensions like vinci-receipt (via
+// lib/required-operations.ts) never pull in the full pi-coding-agent CLI/TUI barrel (e.g. chalk)
+// when imported standalone or in a minimal packaged layout.
+function loadVinciMaskSecrets(): typeof VinciMaskSecretsFn {
+  const here = dirname(fileURLToPath(import.meta.url));
+  const inDist = basename(resolve(here, "../..")) === "dist";
+  const root = resolve(here, inDist ? "../../../.." : "../../..");
+  const candidates = inDist
+    ? [resolve(root, "packages/coding-agent/dist/core/vinci-mask-secrets.js")]
+    : [
+        resolve(root, "packages/coding-agent/src/core/vinci-mask-secrets.ts"),
+        resolve(root, "packages/coding-agent/dist/core/vinci-mask-secrets.js"),
+      ];
+  const require = createRequire(import.meta.url);
+  for (const candidate of candidates) {
+    if (!existsSync(candidate)) continue;
+    const masker = require(candidate) as { vinciMaskSecrets?: typeof VinciMaskSecretsFn };
+    if (typeof masker.vinciMaskSecrets === "function") return masker.vinciMaskSecrets;
+  }
+  throw new Error(
+    "Could not load vinciMaskSecrets from packages/coding-agent/(src|dist)/core/vinci-mask-secrets.",
+  );
+}
+
+const vinciMaskSecrets = loadVinciMaskSecrets();
 
 const MODEL_SECRET = "<vinci-secret>";
 const MODEL_PRIVATE_KEY = "<vinci-private-key>";

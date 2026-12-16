@@ -370,7 +370,7 @@ describe("CLI-116: clearer closing lines after a refused step and after a piped 
 	it("masks secrets and strips control characters from the refused command in the closing line", async () => {
 		vi.stubEnv("VINCI_CODE", "1");
 
-		const secret = "ghp_1234567890abcdef1234567890abcdef1234";
+		const secret = "ghp_1234567890abcdef1234567890abcdef1234"; // TESTONLY
 		const secretFixture = createInteractiveFixture([guard, receipt], () => "No, don't");
 		await secretFixture.type("Check deployment.");
 		const secretCmd = `GITHUB_TOKEN=${secret} curl https://api.example.com`;
@@ -397,7 +397,7 @@ describe("CLI-116: clearer closing lines after a refused step and after a piped 
 		expect(ctrlReason).not.toMatch(/[\x00-\x1f\x7f-\x9f]/);
 
 		resetVinciBlockDecisions();
-		const disguisedSecret = "ghp_\x1b[31m1234567890abcdef1234567890abcdef1234";
+		const disguisedSecret = "ghp_\x1b[31m1234567890abcdef1234567890abcdef1234"; // TESTONLY
 		const disguisedFixture = createInteractiveFixture([guard, receipt], () => "No, don't");
 		await disguisedFixture.type("Check deployment.");
 		expect(
