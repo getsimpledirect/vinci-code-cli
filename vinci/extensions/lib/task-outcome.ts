@@ -2,7 +2,15 @@ import { vinciBlockedStatusLine } from "./blocked-status.ts";
 import { getVinciQuestionAnswered } from "./control.ts";
 import { formatDuration } from "./format-duration.ts";
 import { getVinciHardStop } from "./hard-stop.ts";
-import { isVinciPlanRefusal, isVinciRequiredOperation, vinciContinuesRequest, vinciRequiredOperations, type VinciRequiredOperation } from "./required-operations.ts";
+import {
+  clearVinciBlockDecisions,
+  getVinciBlockDecisions,
+  isVinciPlanRefusal,
+  isVinciRequiredOperation,
+  vinciContinuesRequest,
+  vinciRequiredOperations,
+  type VinciRequiredOperation,
+} from "./required-operations.ts";
 export { vinciToolTextReportsFailure } from "./required-operations.ts";
 import {
   addVinciAccumulatedUsage,
@@ -245,6 +253,7 @@ export function clearVinciGitCheckpointDeclines(taskId: string): void {
   gitCheckpointDeclines.delete(taskId);
   gitCheckpointDeclinedToolCallIds.delete(taskId);
   shellWriteRedirectToolCallIds.delete(taskId);
+  clearVinciBlockDecisions(taskId);
 }
 
 export function recordVinciShellWriteRedirectToolCall(taskId: string, toolCallId: string): void {
@@ -664,7 +673,14 @@ export function classifyVinciTaskState(
 
 export function buildVinciTaskOutcome(input: BuildOutcomeInput): VinciTaskOutcome {
   const changedFiles = [...new Set(input.changedFiles)].sort();
-  const requiredOperations = vinciRequiredOperations(input.messages, input.priorOperations, input.cwd, gitCheckpointDeclinedToolCallIds.get(input.taskId), shellWriteRedirectToolCallIds.get(input.taskId));
+  const requiredOperations = vinciRequiredOperations(
+    input.messages,
+    input.priorOperations,
+    input.cwd,
+    gitCheckpointDeclinedToolCallIds.get(input.taskId),
+    shellWriteRedirectToolCallIds.get(input.taskId),
+    getVinciBlockDecisions(input.taskId),
+  );
   const classified = classifyVinciTaskState(input.messages, changedFiles, input.verification, requiredOperations, input.exhaustedRetryTries, input.retryCancelled);
   // [#5/#6] A hard stop (the no-progress latch, or any harness refusal of a finalization step) is
   // a machine fact that outranks the narrative: the model's closing "done" — and even a remote

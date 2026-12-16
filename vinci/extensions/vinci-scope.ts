@@ -32,7 +32,8 @@ import { canonicalVinciClass } from "./lib/vinci-class.ts";
 import { sanitizePlainInline, sanitizePlainText, vinciPlainPresentation } from "./lib/cli-presentation.ts";
 import { getVinciConfirmationGates, recordVinciDeclinedAction, resetVinciDeclinedActions, vinciDeclinedNotice } from "./lib/control.ts";
 import { isAdvisoryRequest, RESUME_PROMPT, requestIsClearlyQuestionOnly } from "./lib/grader.ts";
-import { VINCI_ADVISORY_REFUSAL } from "./lib/required-operations.ts";
+import { vinciTaskIdOf } from "./lib/hard-stop.ts";
+import { clearVinciBlockDecisions, recordVinciBlockDecision, VINCI_ADVISORY_REFUSAL } from "./lib/required-operations.ts";
 
 // Moved to lib/grader.ts (CLI-113) so verification, character and scope share one classifier.
 export { isAdvisoryRequest };
@@ -556,25 +557,33 @@ function noteScopeDrift(pi: ExtensionAPI, note: string): void {
   }
 }
 
+type ScopeDecisionResult =
+  | { decision: "go" }
+  | { decision: "clarify"; blockReason: "clarify" }
+  | { decision: "skip"; blockReason: "said-no" | "dismissed" | "could-not-ask" };
+
 // The shared 3-way pause used by both the concrete categories and the semantic judge.
 async function scopeDecision(
   pi: ExtensionAPI,
   ctx: ExtensionContext,
   title: string,
   subject: string,
-): Promise<"go" | "skip" | "clarify"> {
+): Promise<ScopeDecisionResult> {
   if (unanswerablePause(ctx)) {
     noteScopeDrift(pi, scopeUnanswerableNote(subject));
-    return "skip";
+    return { decision: "skip", blockReason: "could-not-ask" };
   }
   const c = await ctx.ui.select(
     title,
     ["Go ahead", "Skip it — find another way", "Let me explain what I want"],
     promptOptions(ctx),
   );
-  if (c === "Go ahead") return "go";
-  if (c === "Let me explain what I want") return "clarify";
-  return "skip";
+  if (c === "Go ahead") return { decision: "go" };
+  if (c === "Let me explain what I want") return { decision: "clarify", blockReason: "clarify" };
+  return {
+    decision: "skip",
+    blockReason: c === "Skip it — find another way" ? "said-no" : "dismissed",
+  };
 }
 // CLI-114: no invitation to work around the refusal; there is no other way to the same effect.
 const skipReason = (what: string) => `The user kept this in scope — do NOT ${what}. There is no other way to the same effect: leave it out, tell them plainly why, and name the command they could run themselves.`;
@@ -602,7 +611,10 @@ export default function (pi: ExtensionAPI) {
   let dependencyName = "";
 
   // CLI-111: the declined-action store is process-global; a new, resumed or forked session starts with none.
-  pi.on("session_start", () => resetVinciDeclinedActions());
+  pi.on("session_start", (_event, ctx) => {
+    resetVinciDeclinedActions();
+    clearVinciBlockDecisions(vinciTaskIdOf(ctx));
+  });
 
   // Track the user's request; a new request resets scope memory (fresh scope per task).
   pi.on("input", async (event, ctx) => {
@@ -625,7 +637,10 @@ export default function (pi: ExtensionAPI) {
       taskIsAdvisory = selection ? false : isAdvisoryRequest(event.text) || requestIsClearlyQuestionOnly(event.text);
       approved.clear();
       // CLI-111: declines follow this task boundary; a follow-up or amendment (above) keeps them, as does a bare continue.
-      if (!RESUME_PROMPT.test(event.text)) resetVinciDeclinedActions();
+      if (!RESUME_PROMPT.test(event.text)) {
+        resetVinciDeclinedActions();
+        clearVinciBlockDecisions(vinciTaskIdOf(ctx));
+      }
       selectedScopeFiles.clear();
       for (const file of selection?.files ?? []) selectedScopeFiles.add(file);
       checkedFiles.clear();
@@ -737,17 +752,20 @@ export default function (pi: ExtensionAPI) {
         `Vinci wants to ${DESC[cat]} — beyond what you asked`,
         `a step that would ${DESC[cat]}`,
       );
-      if (dec === "go") {
+      if (dec.decision === "go") {
         approved.add(cat);
         return undefined;
       }
-      if (dec === "clarify") {
+      recordVinciBlockDecision(vinciTaskIdOf(ctx), event.toolCallId, dec.blockReason);
+      if (dec.decision === "clarify") {
         ctx.ui.notify("Tell Vinci what you'd like.", "info");
         return { block: true, reason: clarifyReason(DESC[cat]) };
       }
       ctx.ui.notify("Kept it in scope.", "info");
-      recordVinciDeclinedAction(`a step that would ${DESC[cat]}`, String((event.input as { command?: unknown; path?: unknown }).command ?? (event.input as { path?: unknown }).path ?? ""));
-      return { block: true, reason: `${skipReason(DESC[cat])} ${vinciDeclinedNotice()}` };
+      if (dec.blockReason === "said-no") {
+        recordVinciDeclinedAction(`a step that would ${DESC[cat]}`, String((event.input as { command?: unknown; path?: unknown }).command ?? (event.input as { path?: unknown }).path ?? ""));
+      }
+      return { block: true, reason: `${skipReason(DESC[cat])} ${vinciDeclinedNotice()}`.trim() };
     }
 
     // 2. Volume + semantic scope for write/edit.
@@ -765,15 +783,17 @@ export default function (pi: ExtensionAPI) {
           `Vinci wants to change ${basename(file)} — you selected only ${selected}`,
           basename(file),
         );
-        if (dec === "go") {
+        if (dec.decision === "go") {
           selectedScopeFiles.add(fileName);
-        } else if (dec === "clarify") {
-          ctx.ui.notify("Tell Vinci what you'd like.", "info");
-          return {
-            block: true,
-            reason: `The user selected only ${selected}. Ask one short question before expanding the task to ${basename(file)}.`,
-          };
         } else {
+          recordVinciBlockDecision(vinciTaskIdOf(ctx), event.toolCallId, dec.blockReason);
+          if (dec.decision === "clarify") {
+            ctx.ui.notify("Tell Vinci what you'd like.", "info");
+            return {
+              block: true,
+              reason: `The user selected only ${selected}. Ask one short question before expanding the task to ${basename(file)}.`,
+            };
+          }
           ctx.ui.notify("Kept it to the selected item.", "info");
           return {
             block: true,
@@ -793,7 +813,8 @@ export default function (pi: ExtensionAPI) {
       if (!volumeAsked && touchedFiles.size >= VOLUME_THRESHOLD && !(task && BROAD.test(task))) {
         volumeAsked = true;
         let ok: boolean;
-        if (unanswerablePause(ctx)) {
+        const unanswerable = unanswerablePause(ctx);
+        if (unanswerable) {
           // Same shape as the select pauses: nobody to answer, so take the conservative branch
           // ("no, stop and check") rather than waiting the helper's whole ceiling out.
           noteScopeDrift(pi, scopeUnanswerableNote(`a change spanning ${touchedFiles.size} files`));
@@ -806,6 +827,11 @@ export default function (pi: ExtensionAPI) {
           );
         }
         if (!ok) {
+          recordVinciBlockDecision(
+            vinciTaskIdOf(ctx),
+            event.toolCallId,
+            unanswerable ? "could-not-ask" : "scope-pause",
+          );
           ctx.ui.notify("Paused — let's check the scope.", "info");
           return {
             block: true,
@@ -824,16 +850,17 @@ export default function (pi: ExtensionAPI) {
       }
       const name = basename(file);
       const dec = await scopeDecision(pi, ctx, `Vinci wants to change ${name} — that looks beyond what you asked`, name);
-      if (dec === "go") {
+      if (dec.decision === "go") {
         checkedFiles.add(file);
         return undefined;
       }
-      if (dec === "clarify") {
+      recordVinciBlockDecision(vinciTaskIdOf(ctx), event.toolCallId, dec.blockReason);
+      if (dec.decision === "clarify") {
         ctx.ui.notify("Tell Vinci what you'd like.", "info");
         return { block: true, reason: `The user wants to weigh in before you change ${name} — it looked out of scope. Ask them ONE short question (use ask_user) about whether they want it, then continue based on their answer.` };
       }
       ctx.ui.notify("Kept it in scope.", "info");
-      recordVinciDeclinedAction(`changing ${name}`, file);
+      if (dec.blockReason === "said-no") recordVinciDeclinedAction(`changing ${name}`, file);
       return { block: true, reason: `The user says changing ${name} is out of scope — do NOT change it. Focus only on what they asked. If you believe it's genuinely needed, tell them why and ask first.` };
     }
     return undefined;

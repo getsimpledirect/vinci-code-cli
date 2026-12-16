@@ -34,7 +34,8 @@ import {
 } from "./lib/ui-state.ts";
 import { containsVerificationCommand } from "./vinci-verification.ts";
 import { getVeroPresentation } from "./lib/vero-state.ts";
-import { vinciCarriesOperations, vinciRequiredOperations, type VinciRequiredOperation } from "./lib/required-operations.ts";
+import { vinciTaskIdOf } from "./lib/hard-stop.ts";
+import { getVinciBlockDecisions, vinciCarriesOperations, vinciRequiredOperations, type VinciRequiredOperation } from "./lib/required-operations.ts";
 import { getVinciTaskOutcome } from "./lib/task-outcome.ts";
 
 export const VINCI_PULSE_FRAMES = ["·", "•", "●", "•"] as const;
@@ -422,7 +423,14 @@ export default function (pi: ExtensionAPI) {
       toolCalls.set(event.toolCallId, signature);
     }
     toolMessages.push({ role: "toolResult", toolCallId: event.toolCallId, toolName: event.toolName, content: event.content, details: event.details, isError: event.isError });
-    pendingOperations = vinciRequiredOperations(toolMessages, priorOperations, ctx.cwd);
+    pendingOperations = vinciRequiredOperations(
+      toolMessages,
+      priorOperations,
+      ctx.cwd,
+      undefined,
+      undefined,
+      getVinciBlockDecisions(vinciTaskIdOf(ctx)),
+    );
     toolBlocker = pendingOperations.length ? { reason: formatVinciRecoveryMessage(pendingOperations[0].reason || output) } : undefined;
     publishRecovery();
     if (verificationToolCallIds.size > 0) return;

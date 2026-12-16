@@ -1,5 +1,7 @@
 import { basename, isAbsolute, relative, resolve } from "node:path";
 import { createHash } from "node:crypto";
+import { stripVTControlCharacters } from "node:util";
+import { redactSecrets } from "./secrets.ts";
 
 const BWRAP_STARTUP_DENIAL_LINE =
   /^(?:bwrap:\s*(?:(?:loopback:\s*)?Failed to create NETLINK_ROUTE socket:|Creating new namespace failed:|Can't create network socket:|No permissions to create new namespace\b|setting up uid map:|Failed to make \/ slave:|Can't (?:bind )?mount\b|Can't read \/proc\/\S*:)|(?:bwrap|bubblewrap):[^\n]{0,180}\b(?:creat(?:e|ing)|unshare|setup|setting up)[^\n]{0,80}\b(?:namespace|network|socket)\b[^\n]{0,80}\b(?:Operation not permitted|Permission denied|EPERM|EACCES)\s*$)/i;
@@ -30,64 +32,116 @@ export function vinciRecoveredMutationRefusal(tool: string, input: unknown): str
   return `This exact ${label} was recovered as already completed after the session interruption. Inspect its current state and continue without replaying it.`;
 }
 
-function boundedReason(reason: string): string {
-  return reason.replace(/\s+/g, " ").trim().slice(0, 200);
+function sanitizeRefusalText(text: string): string {
+  // Redact secrets first so vinciMaskSecrets's control-normalised detector catches disguised
+  // secrets, then strip any remaining terminal escape sequences and control characters.
+  const redacted = redactSecrets(text);
+  // eslint-disable-next-line no-control-regex
+  const stripped = stripVTControlCharacters(
+    redacted
+      .replace(/\x00/g, "")
+      .replace(/(?:\x1b\]|\x9d)[\s\S]*?(?:\x1b\\|\x07|\x9c|$)|(?:\x1b[PX^_]|[\x90\x98\x9e\x9f])[\s\S]*?(?:\x1b\\|\x9c|$)/g, "")
+      .replace(/(?:\x1b\[|\x9b)[\x30-\x3f]*[\x20-\x2f]*(?:[\x40-\x7e]|$)/g, ""),
+  );
+  // eslint-disable-next-line no-control-regex
+  return stripped.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/g, "").replace(/\s+/g, " ").trim();
 }
 
-const USER_REFUSAL_PATTERNS = [
-  /^The user kept this in scope\b/i,
-  /^Changing .+ is outside the numbered item the user selected\b/i,
-  /^The user says changing .+ is out of scope\b/i,
-  /^Blocked\s*[—-]\s*(?:the user|you) declined\b/i,
-];
-const USER_CLARIFY_PATTERNS = [
-  /^The user wants to weigh in before you\b/i,
-  /^The user selected only\b/i,
-];
-const USER_SCOPE_PAUSE_PATTERN = /^You've changed \d+ files — a lot for this request\b/i;
+function boundedReason(reason: string): string {
+  return sanitizeRefusalText(reason).slice(0, 200);
+}
+
+/** Recorded at the guard/scope decision site so closing lines never guess from refusal prose. */
+export type VinciBlockDecision =
+  | "said-no"
+  | "dismissed"
+  | "could-not-ask"
+  | "clarify"
+  | "scope-pause";
+
+const BLOCK_DECISION_STORE_KEY = Symbol.for("vinci.required-operations.block-decisions");
+const MAX_BLOCK_DECISION_TASKS = 200;
+const MAX_BLOCK_DECISIONS_PER_TASK = 500;
+type BlockDecisionStore = Map<string, Map<string, VinciBlockDecision>>;
+type BlockDecisionGlobal = typeof globalThis & { [BLOCK_DECISION_STORE_KEY]?: BlockDecisionStore };
+const blockDecisionGlobal = globalThis as BlockDecisionGlobal;
+if (!(blockDecisionGlobal[BLOCK_DECISION_STORE_KEY] instanceof Map)) {
+  blockDecisionGlobal[BLOCK_DECISION_STORE_KEY] = new Map();
+}
+const blockDecisionsByTask: BlockDecisionStore = blockDecisionGlobal[BLOCK_DECISION_STORE_KEY];
+
+export function recordVinciBlockDecision(
+  taskId: string,
+  toolCallId: string | undefined,
+  decision: VinciBlockDecision,
+): void {
+  if (!toolCallId) return;
+  let decisions = blockDecisionsByTask.get(taskId);
+  if (!decisions) {
+    if (blockDecisionsByTask.size >= MAX_BLOCK_DECISION_TASKS) {
+      const oldest = blockDecisionsByTask.keys().next().value;
+      if (oldest !== undefined) blockDecisionsByTask.delete(oldest);
+    }
+    decisions = new Map();
+    blockDecisionsByTask.set(taskId, decisions);
+  }
+  if (decisions.size >= MAX_BLOCK_DECISIONS_PER_TASK && !decisions.has(toolCallId)) {
+    const oldest = decisions.keys().next().value;
+    if (oldest !== undefined) decisions.delete(oldest);
+  }
+  decisions.set(toolCallId, decision);
+}
+
+export function getVinciBlockDecisions(taskId: string): ReadonlyMap<string, VinciBlockDecision> | undefined {
+  return blockDecisionsByTask.get(taskId);
+}
+
+export function clearVinciBlockDecisions(taskId: string): void {
+  blockDecisionsByTask.delete(taskId);
+}
+
+export function resetVinciBlockDecisions(): void {
+  blockDecisionsByTask.clear();
+}
 
 function displayRefusalTarget(tool: string, target: string, cwd: string): string {
   if (tool === "bash") {
-    const clean = target
-      .replace(/\s+/g, " ")
-      .trim()
-      .replace(/^cd\s+(?:"[^"]*"|'[^']*'|[^\s&]+)\s*&&\s*/, "");
+    const clean = sanitizeRefusalText(target).replace(/^cd\s+(?:"[^"]*"|'[^']*'|[^\s&]+)\s*&&\s*/, "");
     return clean.length > 80 ? `${clean.slice(0, 77)}...` : clean;
   }
   const rel = isAbsolute(target) ? relative(cwd, target) : target;
   const display = rel && !rel.startsWith("..") && !isAbsolute(rel) ? rel : target;
-  const clean = display.replace(/\s+/g, " ").trim();
+  const clean = sanitizeRefusalText(display);
   if (clean.length <= 80) return clean;
-  const name = basename(clean);
+  const name = sanitizeRefusalText(basename(display));
   return name.length <= 80 ? name : `${name.slice(0, 77)}...`;
 }
 
 /**
- * Turn a user-refused or user-paused guard/scope block into one plain closing-box sentence
+ * Turn a guard/scope block into one plain closing-box sentence from its recorded decision
  * without exposing instructions written for the model (CLI-116).
  */
 function userRefusalOperationReason(
   tool: string,
   target: string,
-  text: string,
-  details: Record<string, unknown> | undefined,
+  decision: VinciBlockDecision,
   cwd: string,
-): string | undefined {
-  if (details?.vinciBlocked !== true) return undefined;
-  const firstLine = text.split(/\r?\n/).find((line) => line.trim())?.trim() ?? "";
-  if (!firstLine) return undefined;
+): string {
   const verb = tool === "bash" ? "run" : tool === "write" ? "write" : tool === "edit" ? "change" : "read";
   const shortTarget = displayRefusalTarget(tool, target, cwd);
-  if (USER_REFUSAL_PATTERNS.some((pattern) => pattern.test(firstLine))) {
-    return `Did not ${verb} \`${shortTarget}\` because you said no.`;
+  const subject = shortTarget ? `\`${shortTarget}\`` : tool === "bash" ? "that command" : "that file";
+  switch (decision) {
+    case "said-no":
+      return `Did not ${verb} ${subject} because you said no.`;
+    case "dismissed":
+      return `Did not ${verb} ${subject} because the prompt was dismissed.`;
+    case "could-not-ask":
+      return `Did not ${verb} ${subject} because there was no way to ask.`;
+    case "clarify":
+      return `Did not ${verb} ${subject} because you asked to explain first.`;
+    case "scope-pause":
+      return `Did not ${verb} ${subject} because you paused to check the scope.`;
   }
-  if (USER_CLARIFY_PATTERNS.some((pattern) => pattern.test(firstLine))) {
-    return `Did not ${verb} \`${shortTarget}\` because you asked to explain first.`;
-  }
-  if (USER_SCOPE_PAUSE_PATTERN.test(firstLine)) {
-    return `Did not ${verb} \`${shortTarget}\` because you paused to check the scope.`;
-  }
-  return undefined;
 }
 
 /** Unfinished work for one request. Optional on older saved outcomes. */
@@ -137,6 +191,7 @@ export function vinciRequiredOperations(
   cwd = process.cwd(),
   declinedCheckpointToolCallIds?: ReadonlySet<string>,
   shellWriteRedirectToolCallIds?: ReadonlySet<string>,
+  blockDecisions?: ReadonlyMap<string, VinciBlockDecision>,
 ): VinciRequiredOperation[] {
   const pending = new Map(prior.map((operation) => [operation.key, operation]));
   const calls = new Map<string, {
@@ -239,7 +294,10 @@ export function vinciRequiredOperations(
       if (call.pendingBefore) pending.set(operation.key, call.pendingBefore);
       else pending.delete(operation.key);
     } else if (failed) {
-      const userReason = userRefusalOperationReason(operation.tool, operation.target, text, details, cwd);
+      const decision = blockDecisions?.get(message.toolCallId);
+      const userReason = details?.vinciBlocked === true && decision
+        ? userRefusalOperationReason(operation.tool, operation.target, decision, cwd)
+        : undefined;
       pending.set(operation.key, {
         ...operation,
         reason:

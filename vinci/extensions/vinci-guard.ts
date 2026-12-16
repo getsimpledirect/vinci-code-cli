@@ -27,6 +27,7 @@ import { recordVinciConfirmationGate, recordVinciDeclinedAction, sendVinciContro
 import { gitInternalsWrite } from "./lib/git-internals.ts";
 import { currentRequestForbidsEdits, NO_EDIT_STEER_LINE } from "./lib/grader.ts";
 import { recordFinalizationRefusal, vinciTaskIdOf } from "./lib/hard-stop.ts";
+import { recordVinciBlockDecision, type VinciBlockDecision } from "./lib/required-operations.ts";
 import { clearVinciGitCheckpointDeclines, recordVinciGitCheckpointDecline, recordVinciGitCheckpointDeclinedToolCall, recordVinciShellWriteRedirectToolCall } from "./lib/task-outcome.ts";
 import { parseLocalGitSegment } from "./lib/unattended.ts";
 import {
@@ -156,33 +157,48 @@ export function clearBuildNetworkTrust(cwd: string): void {
   }
 }
 
-// 3-way risky-command prompt with a project-remember option. Returns true to allow, false to block.
+type PromptDecision = "allowed" | "said-no" | "dismissed";
+
+// 3-way risky-command prompt with a project-remember option. Returns the explicit outcome so blocks
+// distinguish an explicit "No, don't" from Esc/dismissal (CLI-116).
 // If the exact command was already trusted or approved in this invocation, allows silently (no prompt).
-async function confirmRisky(ctx: ExtensionContext, title: string, detail: string, cmd: string, pendingGrants: string[]): Promise<boolean> {
+async function confirmRiskyDecision(ctx: ExtensionContext, title: string, detail: string, cmd: string, pendingGrants: string[]): Promise<PromptDecision> {
   const c = cmd.trim();
-  if (pendingGrants.includes(c) || isTrusted(ctx.cwd, c)) return true;
+  if (pendingGrants.includes(c) || isTrusted(ctx.cwd, c)) return "allowed";
   const YES = "Yes, run it";
   const ALWAYS = "Always allow this exact command in this project";
   const NO = "No, don't";
   const choice = await ctx.ui.select(`${title}\n\n${detail}`, [NO, YES, ALWAYS], { vinciReviewContext: true });
   if (choice === ALWAYS) {
     pendingGrants.push(c);
-    return true;
+    return "allowed";
   }
+  if (choice === YES) return "allowed";
   // Only the explicit "No, don't" is a decline; cancel/Esc/dismiss blocks this call but records nothing.
-  if (choice === NO) recordVinciDeclinedAction("running this command", c);
-  return choice === YES;
+  if (choice === NO) {
+    recordVinciDeclinedAction("running this command", c);
+    return "said-no";
+  }
+  return "dismissed";
 }
 
 /** Consequential dialogs fail safe: pressing Enter without deliberation chooses No. */
 // `subject` is the exact command or path asked about, so a declined one can be recognised if proposed again.
-async function confirmSafely(ctx: ExtensionContext, title: string, detail: string, subject: string, action?: string): Promise<boolean> {
+async function confirmSafelyDecision(ctx: ExtensionContext, title: string, detail: string, subject: string, action?: string): Promise<PromptDecision> {
   const YES = "Yes, allow it";
   const NO = "No, don't";
   const choice = await ctx.ui.select(`${title}\n\n${detail}`, [NO, YES], { vinciReviewContext: true });
+  if (choice === YES) return "allowed";
   // Only the explicit "No, don't" is a decline; cancel/Esc/dismiss blocks this call but records nothing.
-  if (choice === NO) recordVinciDeclinedAction(action ?? (title.replace(/^Vinci\s+[—-]\s+/i, "").replace(/\?$/, "").trim() || "this action"), subject);
-  return choice === YES;
+  if (choice === NO) {
+    recordVinciDeclinedAction(action ?? (title.replace(/^Vinci\s+[—-]\s+/i, "").replace(/\?$/, "").trim() || "this action"), subject);
+    return "said-no";
+  }
+  return "dismissed";
+}
+
+async function confirmSafely(ctx: ExtensionContext, title: string, detail: string, subject: string, action?: string): Promise<boolean> {
+  return (await confirmSafelyDecision(ctx, title, detail, subject, action)) === "allowed";
 }
 
 /** rm with BOTH a recursive and a force flag (any order, combined like -rf or separate). */
@@ -2894,6 +2910,20 @@ export default function (pi: ExtensionAPI) {
   }));
 
   pi.on("tool_call", async (event, ctx) => {
+    const recordDecision = (decision: VinciBlockDecision): void => {
+      recordVinciBlockDecision(vinciTaskIdOf(ctx), event.toolCallId, decision);
+    };
+    const blockHeadlessCall = (
+      site: string,
+      bucket: GateBucket,
+      gateAction: string,
+      extra = "",
+    ): { block: true; reason: string } | undefined => {
+      const held = headlessGate(pi, site, bucket, gateAction, extra);
+      if (held) recordDecision("could-not-ask");
+      return held;
+    };
+
     // --- Shell commands: block catastrophic, confirm dangerous. ---
     if (event.toolName === "bash") {
       const pendingGrants: string[] = [];
@@ -3059,16 +3089,17 @@ export default function (pi: ExtensionAPI) {
       const gitInternals = gitInternalsWrite(cmd);
       if (gitInternals) {
         // Headless (no one to ask) keeps blocking, as for every other sensitive write.
-        if (!ctx.hasUI) return headlessGate(pi, "git-internals-write", "keep-blocking", gitInternals);
+        if (!ctx.hasUI) return blockHeadlessCall("git-internals-write", "keep-blocking", gitInternals);
         const action = `a step that would ${gitInternals}`;
-        const ok = await confirmSafely(
+        const decision = await confirmSafelyDecision(
           ctx,
           "Vinci — confirm a sensitive change",
           `Vinci wants to ${gitInternals}:\n\n  ${displayCommand}\n\nThat's usually not something to change by hand. Let it?`,
           displayCommand,
           action,
         );
-        if (!ok) {
+        if (decision !== "allowed") {
+          recordDecision(decision);
           ctx.ui.notify("Change blocked.", "info");
           return { block: true, reason: `Blocked — the user declined ${action}. ${vinciDeclinedNotice()}`.trim() };
         }
@@ -3092,20 +3123,22 @@ export default function (pi: ExtensionAPI) {
         // on 2026-08-29/30 was this gate): the run ends BLOCKED naming the gate and the Governor as
         // the grantor, instead of a dead end addressed to a human who is not there.
         if (!ctx.hasUI)
-          return headlessGate(
-            pi,
+          return blockHeadlessCall(
             "shell-credential-read",
             "escalate",
             "read a file that may contain credentials",
             "If the actual values aren't essential, inspect .env.example, schemas, or code references instead.",
           );
-        const ok = await confirmSafely(
+        const decision = await confirmSafelyDecision(
           ctx,
           "Vinci — expose credentials to this session?",
           `This command may print credentials into Vinci's model context:\n\n  ${displayCommand}\n\nRun this exact command once? Detected values will be redacted.`,
           displayCommand,
         );
-        if (!ok) return { block: true, reason: "Blocked — the user declined the shell credential read. Do not retry it or read the file another way; use .env.example or code references, or ask them." };
+        if (decision !== "allowed") {
+          recordDecision(decision);
+          return { block: true, reason: "Blocked — the user declined the shell credential read. Do not retry it or read the file another way; use .env.example or code references, or ask them." };
+        }
         securityScopes.push("read");
       }
 
@@ -3142,8 +3175,10 @@ export default function (pi: ExtensionAPI) {
           // work or data irreversibly. A lease is authority to DO the work order, never authority to
           // destroy the tree the work order lives in — and none of these is a dialog the interactive
           // UX would have rubber-stamped.
-          if (!ctx.hasUI) return headlessGate(pi, "network-priority-dangerous", "keep-blocking", priorityDanger[1]);
-          if (!(await confirmRisky(ctx, "Vinci — confirm a risky command", `This looks destructive (${priorityDanger[1]}):\n\n  ${displayCommand}\n\nRun it?`, displayCommand, pendingGrants))) {
+          if (!ctx.hasUI) return blockHeadlessCall("network-priority-dangerous", "keep-blocking", priorityDanger[1]);
+          const decision = await confirmRiskyDecision(ctx, "Vinci — confirm a risky command", `This looks destructive (${priorityDanger[1]}):\n\n  ${displayCommand}\n\nRun it?`, displayCommand, pendingGrants);
+          if (decision !== "allowed") {
+            recordDecision(decision);
             ctx.ui.notify("Command blocked.", "info");
             return { block: true, reason: "Blocked — the user declined the risky command. Do not retry it or achieve the same effect another way; do what they asked differently, or ask them." };
           }
@@ -3153,8 +3188,10 @@ export default function (pi: ExtensionAPI) {
           // order's blast radius and outside the attempt tree, so no publish-time review can catch
           // it and no revert of the branch undoes it. Explicitly named as keep-blocking in the W2
           // spec; stays a hard block under the profile.
-          if (!ctx.hasUI) return headlessGate(pi, "network-priority-database", "keep-blocking", priorityDatabase[1]);
-          if (!(await confirmRisky(ctx, "Vinci — confirm a database change", `Vinci wants to ${priorityDatabase[1]}:\n\n  ${displayCommand}\n\nGo ahead?`, displayCommand, pendingGrants))) {
+          if (!ctx.hasUI) return blockHeadlessCall("network-priority-database", "keep-blocking", priorityDatabase[1]);
+          const decision = await confirmRiskyDecision(ctx, "Vinci — confirm a database change", `Vinci wants to ${priorityDatabase[1]}:\n\n  ${displayCommand}\n\nGo ahead?`, displayCommand, pendingGrants);
+          if (decision !== "allowed") {
+            recordDecision(decision);
             ctx.ui.notify("Held off — good call.", "info");
             return { block: true, reason: `Blocked — the user declined to ${priorityDatabase[1]}. Don't run this; do what they asked another way, or ask them.` };
           }
@@ -3247,8 +3284,7 @@ export default function (pi: ExtensionAPI) {
           // it, `bun publish` is inside the allowlist with nothing left to stop it.
           const netProceeds =
             isDevToolchainOnlyNetwork(netText) && !hasMultipleGuardClasses && !netOutward && !netSystem;
-          const held = headlessGate(
-            pi,
+          const held = blockHeadlessCall(
             netProceeds
               ? "network-toolchain"
               : netOutward
@@ -3285,6 +3321,7 @@ export default function (pi: ExtensionAPI) {
               if (choice === ALWAYS_BUILD) {
                 pendingBuildNetworkGrant = true;
               } else if (choice !== ONCE_BUILD) {
+                recordDecision(choice === NO_BUILD ? "said-no" : "dismissed");
                 return {
                   block: true,
                   reason:
@@ -3294,13 +3331,16 @@ export default function (pi: ExtensionAPI) {
             }
             securityScopes.push("network");
           } else {
-            const ok = await confirmSafely(
+            const decision = await confirmSafelyDecision(
               ctx,
               "Vinci — allow this network command once?",
               `This command can connect to an external service or transfer data:\n\n  ${displayCommand}${effect}${toolConfigScopes(cmd).length ? `\n\nIt may also update operational ${toolConfigScopes(cmd).join(", ")} configuration and caches for this invocation. Credential and startup files remain protected.` : ""}\n\nAllow this exact invocation once?`,
               displayCommand,
             );
-            if (!ok) return { block: true, reason: "Blocked — the user declined THIS network command. Don't retry it or run an equivalent that goes online. This applies to this one command only — a different network action the user asks for (e.g. `git push`) is NOT blocked; attempt it and it will prompt for approval. Do what they asked locally, or ask them." };
+            if (decision !== "allowed") {
+              recordDecision(decision);
+              return { block: true, reason: "Blocked — the user declined THIS network command. Don't retry it or run an equivalent that goes online. This applies to this one command only — a different network action the user asks for (e.g. `git push`) is NOT blocked; attempt it and it will prompt for approval. Do what they asked locally, or ask them." };
+            }
             securityScopes.push("network");
           }
           if (outward) confirmedClasses.add("outward");
@@ -3339,7 +3379,7 @@ export default function (pi: ExtensionAPI) {
           // committing secret files stays KEEP-BLOCKING below, and the commit is local — the
           // publisher still owns the push, with its force-with-lease, read-back and foreign-PR
           // refusals. The worst case is a reviewable draft PR, not an unreviewable change.
-          const held = headlessGate(pi, "git-checkpoint", "proceed", "save a git checkpoint (stage or commit changes)");
+          const held = blockHeadlessCall("git-checkpoint", "proceed", "save a git checkpoint (stage or commit changes)");
           if (held) {
             recordFinalizationRefusal(ctx, "guard", cmd, held.reason);
             return held;
@@ -3402,8 +3442,10 @@ export default function (pi: ExtensionAPI) {
         // non-root `rm -rf`. Destroys the work in progress. A lease over paths is not authority to
         // delete them, and there is no version of "the Governor authorized rm -rf" that a run should
         // infer for itself.
-        if (!ctx.hasUI) return headlessGate(pi, "dangerous-command", "keep-blocking", why);
-        if (!(await confirmRisky(ctx, "Vinci — confirm a risky command", `This looks destructive (${why}):\n\n  ${displayCommand}\n\nRun it?`, displayCommand, pendingGrants))) {
+        if (!ctx.hasUI) return blockHeadlessCall("dangerous-command", "keep-blocking", why);
+        const decision = await confirmRiskyDecision(ctx, "Vinci — confirm a risky command", `This looks destructive (${why}):\n\n  ${displayCommand}\n\nRun it?`, displayCommand, pendingGrants);
+        if (decision !== "allowed") {
+          recordDecision(decision);
           ctx.ui.notify("Command blocked.", "info");
           return { block: true, reason: "Blocked — the user declined the risky command. Do not retry it or achieve the same effect another way; do what they asked differently, or ask them." };
         }
@@ -3426,13 +3468,14 @@ export default function (pi: ExtensionAPI) {
         // Reaching this loop at all means the command was NOT network-shaped, so nothing here was
         // already granted by the network PROCEED above.
         if (!ctx.hasUI)
-          return headlessGate(
-            pi,
+          return blockHeadlessCall(
             guardClass === "database" ? "consequential-database" : guardClass === "outward" ? "consequential-outward" : "consequential-system",
             guardClass === "database" ? "keep-blocking" : "escalate",
             hit[1],
           );
-        if (!(await confirmRisky(ctx, g.title, `Vinci wants to ${hit[1]}:\n\n  ${displayCommand}\n\nGo ahead?`, displayCommand, pendingGrants))) {
+        const decision = await confirmRiskyDecision(ctx, g.title, `Vinci wants to ${hit[1]}:\n\n  ${displayCommand}\n\nGo ahead?`, displayCommand, pendingGrants);
+        if (decision !== "allowed") {
+          recordDecision(decision);
           ctx.ui.notify("Held off — good call.", "info");
           return { block: true, reason: `Blocked — the user declined to ${hit[1]}. Don't run this; do what they asked another way, or ask them.` };
         }
@@ -3451,8 +3494,7 @@ export default function (pi: ExtensionAPI) {
           // PR, so a committed key is a published key, and git history keeps it after the fix. The
           // git-checkpoint gate above is PROCEED precisely because this one is not — the commit is
           // allowed, its contents are still policed.
-          const held = headlessGate(
-            pi,
+          const held = blockHeadlessCall(
             "commit-secret-files",
             "keep-blocking",
             "commit secret files to git",
@@ -3465,16 +3507,26 @@ export default function (pi: ExtensionAPI) {
           return held;
         }
         const which = swept.length ? `\n\nThis would sweep in: ${swept.join(", ")}` : "";
-        const ok = await confirmSafely(
+        const decision = await confirmSafelyDecision(
           ctx,
           "Vinci — put secrets into git?",
           `This would add secret files to git, which leaks them once the repo is pushed:\n\n  ${displayCommand}${which}\n\nAre you sure?`,
           displayCommand,
         );
-        if (!ok) {
+        if (decision !== "allowed") {
+          recordDecision(decision);
           ctx.ui.notify("Kept your secrets out of git.", "info");
-          const declined = `Blocked — the user declined to commit secret files (leak risk).${swept.length ? ` Add ${swept.join(", ")} to .gitignore first.` : " Add them to .gitignore instead."}`;
-          recordFinalizationRefusal(ctx, "guard", cmd, "Blocked — you declined to commit secret files.");
+          const declined = decision === "said-no"
+            ? `Blocked — the user declined to commit secret files (leak risk).${swept.length ? ` Add ${swept.join(", ")} to .gitignore first.` : " Add them to .gitignore instead."}`
+            : `Blocked — committing secret files was not confirmed (leak risk).${swept.length ? ` Add ${swept.join(", ")} to .gitignore first.` : " Add them to .gitignore instead."}`;
+          recordFinalizationRefusal(
+            ctx,
+            "guard",
+            cmd,
+            decision === "said-no"
+              ? "Blocked — you declined to commit secret files."
+              : "Blocked — the secret-file confirmation was dismissed.",
+          );
           return { block: true, reason: declined };
         }
         return commitPendingGrants();
@@ -3492,20 +3544,20 @@ export default function (pi: ExtensionAPI) {
       // repo by default. Escalating (not hard-blocking) is what turns the measured dead end into a
       // BLOCKED the fleet can route on.
       if (!ctx.hasUI)
-        return headlessGate(
-          pi,
+        return blockHeadlessCall(
           "file-credential-read",
           "escalate",
           `read ${path}, which may contain credentials`,
           "If the actual values aren't essential, inspect .env.example, schemas, or code references instead.",
         );
-      const ok = await confirmSafely(
+      const decision = await confirmSafelyDecision(
         ctx,
         "Vinci — read a secrets file?",
         `${path} may contain live credentials. Vinci can usually inspect the template or code references instead.\n\nRead it anyway?`,
         path,
       );
-      if (!ok) {
+      if (decision !== "allowed") {
+        recordDecision(decision);
         sendVinciControl(
           pi,
           "vinci-sensitive-read-block",
@@ -3601,25 +3653,28 @@ export default function (pi: ExtensionAPI) {
         }
         const newLen = Buffer.byteLength(String(input.content ?? ""), "utf8");
         if (existingSize !== null && existingSize > 200 && newLen < existingSize * 0.4) {
-          if (!ctx.hasUI)
+          if (!ctx.hasUI) {
+            recordDecision("could-not-ask");
             return {
               block: true,
               reason:
                 `Blocked — overwriting ${path} would lose most of its content and there's no UI to confirm. ` +
                 "If you only meant to change part of it, use the edit tool instead of rewriting the whole file.",
             };
-          let ok = false;
+          }
+          let decision: PromptDecision = "dismissed";
           try {
-            ok = await confirmSafely(
+            decision = await confirmSafelyDecision(
               ctx,
               "Vinci — overwrite and lose content?",
               `${path} already has ${existingSize} bytes and Vinci wants to replace the whole file with much less (${newLen} bytes) — you'd lose most of what's there.\n\nOverwrite it?`,
               path,
             );
           } catch {
-            ok = false;
+            decision = "dismissed";
           }
-          if (!ok) {
+          if (decision !== "allowed") {
+            recordDecision(decision);
             ctx.ui.notify("Kept the file as it was.", "info");
             return { block: true, reason: `Blocked — the user declined to overwrite ${path} (it would lose content). If you only meant to change part of it, use the edit tool instead of rewriting the whole file.` };
           }
@@ -3669,15 +3724,16 @@ export default function (pi: ExtensionAPI) {
         // or a reviewer sees. A write outside it is invisible to every downstream check and survives
         // the attempt's teardown — the definition of an unreviewable change on a shared box.
         if (!ctx.hasUI)
-          return headlessGate(pi, "outside-project-write", "keep-blocking", `change a file outside the project folder (${abs})`);
+          return blockHeadlessCall("outside-project-write", "keep-blocking", `change a file outside the project folder (${abs})`);
         const directory = dirname(abs);
-        const ok = await confirmSafely(
+        const decision = await confirmSafelyDecision(
           ctx,
           "Vinci — work outside this project?",
           `Vinci wants to change:\n\n  ${abs}\n\nAllow writes in this directory and its descendants for this session?\n\n  ${directory}\n\nIt's working in ${ctx.cwd}. Other directories will still ask. Startup and credential files remain protected; granting HOME includes your personal files.`,
           abs,
         );
-        if (!ok) {
+        if (decision !== "allowed") {
+          recordDecision(decision);
           ctx.ui.notify("Change blocked.", "info");
           return { block: true, reason: "Blocked — you declined changes outside the project folder." };
         }
@@ -3695,14 +3751,15 @@ export default function (pi: ExtensionAPI) {
         // a safety question, and a lockfile is supposed to be produced by the package manager, so a
         // model hand-editing one is exactly the case this guard exists for. The legitimate route
         // (run the installer) is a network command, which the profile now lets through.
-        if (!ctx.hasUI) return headlessGate(pi, "sensitive-path-write", "keep-blocking", `change ${hit[1]}`);
-        const ok = await confirmSafely(
+        if (!ctx.hasUI) return blockHeadlessCall("sensitive-path-write", "keep-blocking", `change ${hit[1]}`);
+        const decision = await confirmSafelyDecision(
           ctx,
           "Vinci — confirm a sensitive change",
           `Vinci wants to change ${hit[1]}:\n\n  ${path}\n\nThat's usually not something to edit by hand. Let it?`,
           path,
         );
-        if (!ok) {
+        if (decision !== "allowed") {
+          recordDecision(decision);
           ctx.ui.notify("Change blocked.", "info");
           return { block: true, reason: "Blocked — you declined the sensitive change." };
         }

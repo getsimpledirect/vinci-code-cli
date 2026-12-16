@@ -8,15 +8,24 @@ import {
 	clearVinciAutomationStop,
 	resetVinciDeclinedActions,
 	setVinciQuestionAnswered,
+	vinciDeclinedActions,
 } from "../../../../../vinci/extensions/lib/control.ts";
-import { vinciRequiredOperations } from "../../../../../vinci/extensions/lib/required-operations.ts";
+import {
+	resetVinciBlockDecisions,
+	type VinciBlockDecision,
+	vinciRequiredOperations,
+} from "../../../../../vinci/extensions/lib/required-operations.ts";
+import { VINCI_CREW_HELPER_ENV } from "../../../../../vinci/extensions/lib/scope-drift.ts";
 import { getVinciTaskOutcome, setVinciTaskOutcome } from "../../../../../vinci/extensions/lib/task-outcome.ts";
 import { resetVinciUiState } from "../../../../../vinci/extensions/lib/ui-state.ts";
 import { resetVinciVerificationState } from "../../../../../vinci/extensions/lib/verification-state.ts";
 import guard from "../../../../../vinci/extensions/vinci-guard.ts";
 import receipt from "../../../../../vinci/extensions/vinci-receipt.ts";
 import scope from "../../../../../vinci/extensions/vinci-scope.ts";
-import verification, { questionCheckReport } from "../../../../../vinci/extensions/vinci-verification.ts";
+import verification, {
+	isPipedCheckCommand,
+	questionCheckReport,
+} from "../../../../../vinci/extensions/vinci-verification.ts";
 import { initTheme, type Theme, theme } from "../../../src/modes/interactive/theme/theme.ts";
 
 const tempDirs: string[] = [];
@@ -59,7 +68,11 @@ const assistant = (content: Part[]): Message => ({
 	content,
 });
 
-function createInteractiveFixture(extensions: Array<(api: never) => void>, choose: (options: string[]) => string) {
+function createInteractiveFixture(
+	extensions: Array<(api: never) => void>,
+	choose: (options: string[]) => string | undefined,
+	options: { hasUI?: boolean; mode?: "tui" | "rpc"; confirm?: () => boolean } = {},
+) {
 	initTheme("dark", false);
 	const handlers: Record<string, Array<(event: unknown, ctx: unknown) => Promise<unknown>>> = {};
 	const branch: Array<{ type: string; message?: unknown; customType?: string; data?: unknown }> = [];
@@ -67,8 +80,8 @@ function createInteractiveFixture(extensions: Array<(api: never) => void>, choos
 	const run: Message[] = [];
 	const cwd = createRepo();
 	const ctx = {
-		hasUI: true,
-		mode: "tui",
+		hasUI: options.hasUI ?? true,
+		mode: options.mode ?? "tui",
 		cwd,
 		getContextUsage: () => ({ percent: 0, tokens: 0 }),
 		sessionManager: { getSessionId: () => "session-cli-116", getBranch: () => branch },
@@ -85,8 +98,8 @@ function createInteractiveFixture(extensions: Array<(api: never) => void>, choos
 			setWorkingVisible() {},
 			setWorkingMessage() {},
 			setWorkingIndicator() {},
-			select: async (_title: string, options: string[]) => choose(options),
-			confirm: async () => false,
+			select: async (_title: string, selectOptions: string[]) => choose(selectOptions),
+			confirm: async () => (options.confirm ? options.confirm() : false),
 		},
 		hasPendingMessages: () => false,
 		abort() {},
@@ -158,6 +171,33 @@ function createInteractiveFixture(extensions: Array<(api: never) => void>, choos
 			});
 			return res;
 		},
+		async callWrite(id: string, path: string, content = "export const ok = true;\n") {
+			const input = { path, content };
+			run.push(assistant([{ type: "toolCall", id, name: "write", arguments: input }]));
+			const res = (await emit("tool_call", { toolName: "write", toolCallId: id, input })) as
+				| { block?: boolean; reason?: string }
+				| undefined;
+			const text = res?.block ? (res.reason ?? "") : `Successfully wrote ${path}.`;
+			const details = res?.block ? { vinciBlocked: true } : {};
+			const failed = Boolean(res?.block);
+			await emit("tool_result", {
+				toolName: "write",
+				toolCallId: id,
+				input,
+				isError: failed,
+				content: [{ type: "text", text }],
+				details,
+			});
+			run.push({
+				role: "toolResult",
+				toolCallId: id,
+				toolName: "write",
+				isError: failed,
+				details,
+				content: [{ type: "text", text }],
+			});
+			return res;
+		},
 		async answer(text: string) {
 			const message = assistant([{ type: "text", text }]);
 			const res = (await emit("message_end", { message })) as { message?: Message } | undefined;
@@ -192,6 +232,7 @@ describe("CLI-116: clearer closing lines after a refused step and after a piped 
 		clearVinciAutomationStop();
 		setVinciQuestionAnswered("");
 		resetVinciDeclinedActions();
+		resetVinciBlockDecisions();
 		resetVinciVerificationState();
 		resetVinciUiState();
 		setVinciTaskOutcome(undefined);
@@ -233,7 +274,149 @@ describe("CLI-116: clearer closing lines after a refused step and after a piped 
 		}
 	});
 
-	it("handles edit/write/read and clarify/pause blocks cleanly without regressing non-refusal blocks", () => {
+	it("Esc or dismissing a guard or scope prompt says it was dismissed, never 'because you said no'", async () => {
+		vi.stubEnv("VINCI_CODE", "1");
+
+		// Guard confirmSafely dismissed (Esc returns undefined)
+		const guardSafelyDismiss = createInteractiveFixture([guard, receipt], () => undefined);
+		await guardSafelyDismiss.type("Check git status.");
+		expect((await guardSafelyDismiss.callBash("b1", "git read-tree HEAD"))?.block).toBe(true);
+		await guardSafelyDismiss.answer("The prompt was dismissed.");
+		expect(getVinciTaskOutcome()?.reason).toBe("Did not run `git read-tree HEAD` because the prompt was dismissed.");
+		expect(guardSafelyDismiss.renderReceipt()).toContain(
+			"Did not run `git read-tree HEAD` because the prompt was dismissed.",
+		);
+		expect(vinciDeclinedActions()).toEqual([]);
+
+		resetVinciBlockDecisions();
+		// Guard confirmRisky dismissed
+		const guardRiskyDismiss = createInteractiveFixture([guard, receipt], () => undefined);
+		await guardRiskyDismiss.type("Check git status.");
+		expect((await guardRiskyDismiss.callBash("b2", "git reset --hard HEAD"))?.block).toBe(true);
+		await guardRiskyDismiss.answer("The prompt was dismissed.");
+		expect(getVinciTaskOutcome()?.reason).toBe(
+			"Did not run `git reset --hard HEAD` because the prompt was dismissed.",
+		);
+		expect(vinciDeclinedActions()).toEqual([]);
+
+		resetVinciBlockDecisions();
+		// Scope 3-way pause dismissed
+		const scopeDismiss = createInteractiveFixture([scope, receipt], () => undefined);
+		await scopeDismiss.type("Check git status.");
+		expect((await scopeDismiss.callBash("b3", "rm .git/index"))?.block).toBe(true);
+		await scopeDismiss.answer("The prompt was dismissed.");
+		expect(getVinciTaskOutcome()?.reason).toBe("Did not run `rm .git/index` because the prompt was dismissed.");
+		expect(vinciDeclinedActions()).toEqual([]);
+	});
+
+	it("unattended or unanswerable pauses say there was no way to ask, never 'because you said no' or 'paused to check the scope'", async () => {
+		vi.stubEnv("VINCI_CODE", "1");
+		vi.stubEnv(VINCI_CREW_HELPER_ENV, "1");
+
+		// Crew helper (rpc + VINCI_CREW_HELPER=1): scopeDecision hits unanswerablePause
+		const helperCategory = createInteractiveFixture([scope, receipt], () => "Go ahead", { mode: "rpc", hasUI: true });
+		await helperCategory.type("Check git status.");
+		expect((await helperCategory.callBash("b1", "rm .git/index"))?.block).toBe(true);
+		await helperCategory.answer("Could not ask before deleting.");
+		expect(getVinciTaskOutcome()?.reason).toBe("Did not run `rm .git/index` because there was no way to ask.");
+		expect(getVinciTaskOutcome()?.reason).not.toContain("you said no");
+		expect(vinciDeclinedActions()).toEqual([]);
+
+		resetVinciBlockDecisions();
+		// Crew helper hitting volume threshold: unanswerablePause on confirm
+		const helperVolume = createInteractiveFixture([scope, receipt], () => "Go ahead", { mode: "rpc", hasUI: true });
+		await helperVolume.type("Add helper files.");
+		for (let i = 1; i <= 7; i++) {
+			expect(await helperVolume.callWrite(`w${i}`, `sub/file-${i}.js`)).toBeUndefined();
+		}
+		expect((await helperVolume.callWrite("w8", "sub/file-8.js"))?.block).toBe(true);
+		await helperVolume.answer("Could not ask at the volume threshold.");
+		expect(getVinciTaskOutcome()?.reason).toBe("Did not write `sub/file-8.js` because there was no way to ask.");
+		expect(getVinciTaskOutcome()?.reason).not.toContain("paused to check the scope");
+
+		resetVinciBlockDecisions();
+		// Headless guard block (hasUI: false)
+		const headlessGuard = createInteractiveFixture([guard, receipt], () => "No, don't", { hasUI: false });
+		await headlessGuard.type("Check git status.");
+		expect((await headlessGuard.callBash("b2", "git read-tree HEAD"))?.block).toBe(true);
+		await headlessGuard.answer("Could not confirm headlessly.");
+		const headlessReason = getVinciTaskOutcome()?.reason ?? "";
+		expect(headlessReason).toBe("Did not run `git read-tree HEAD` because there was no way to ask.");
+		expect(headlessReason).not.toContain("no UI to confirm");
+	});
+
+	it("interactive clarify and volume scope-pause produce the exact recorded closing sentences", async () => {
+		vi.stubEnv("VINCI_CODE", "1");
+
+		const clarifyFixture = createInteractiveFixture([scope, receipt], () => "Let me explain what I want");
+		await clarifyFixture.type("Check git status.");
+		expect((await clarifyFixture.callBash("b1", "rm .git/index"))?.block).toBe(true);
+		await clarifyFixture.answer("Waiting for your clarification.");
+		expect(getVinciTaskOutcome()?.reason).toBe("Did not run `rm .git/index` because you asked to explain first.");
+
+		resetVinciBlockDecisions();
+		const pauseFixture = createInteractiveFixture([scope, receipt], () => "Go ahead", { confirm: () => false });
+		await pauseFixture.type("Add helper files.");
+		for (let i = 1; i <= 7; i++) {
+			expect(await pauseFixture.callWrite(`w${i}`, `sub/pause-${i}.js`)).toBeUndefined();
+		}
+		expect((await pauseFixture.callWrite("w8", "sub/pause-8.js"))?.block).toBe(true);
+		await pauseFixture.answer("Paused to check scope.");
+		expect(getVinciTaskOutcome()?.reason).toBe(
+			"Did not write `sub/pause-8.js` because you paused to check the scope.",
+		);
+	});
+
+	it("masks secrets and strips control characters from the refused command in the closing line", async () => {
+		vi.stubEnv("VINCI_CODE", "1");
+
+		const secret = "ghp_1234567890abcdef1234567890abcdef1234";
+		const secretFixture = createInteractiveFixture([guard, receipt], () => "No, don't");
+		await secretFixture.type("Check deployment.");
+		const secretCmd = `GITHUB_TOKEN=${secret} curl https://api.example.com`;
+		expect((await secretFixture.callBash("b-secret", secretCmd))?.block).toBe(true);
+		await secretFixture.answer("Did not run it.");
+		const secretReason = getVinciTaskOutcome()?.reason ?? "";
+		expect(secretReason).not.toContain(secret);
+		expect(secretReason).toContain("<vinci-secret>");
+		expect(secretReason).toMatch(
+			/^Did not run `GITHUB_TOKEN=<vinci-secret> curl https:\/\/api\.example\.com` because you said no\.$/,
+		);
+		expect(secretFixture.renderReceipt()).not.toContain(secret);
+
+		resetVinciBlockDecisions();
+		const controlFixture = createInteractiveFixture([guard, receipt], () => undefined);
+		await controlFixture.type("Check git status.");
+		const dirtyCmd = "git read-tree HEAD \x1b[31mfoo\x1b]0;injected-title\x07\x00\x07\x9b31m\r\nok";
+		expect((await controlFixture.callBash("b-ctrl", dirtyCmd))?.block).toBe(true);
+		await controlFixture.answer("Prompt dismissed.");
+		const ctrlReason = getVinciTaskOutcome()?.reason ?? "";
+		expect(ctrlReason).toBe("Did not run `git read-tree HEAD foo ok` because the prompt was dismissed.");
+		expect(ctrlReason).not.toContain("injected-title");
+		// eslint-disable-next-line no-control-regex
+		expect(ctrlReason).not.toMatch(/[\x00-\x1f\x7f-\x9f]/);
+
+		resetVinciBlockDecisions();
+		const disguisedSecret = "ghp_\x1b[31m1234567890abcdef1234567890abcdef1234";
+		const disguisedFixture = createInteractiveFixture([guard, receipt], () => "No, don't");
+		await disguisedFixture.type("Check deployment.");
+		expect(
+			(
+				await disguisedFixture.callBash(
+					"b-disguised",
+					`GITHUB_TOKEN=${disguisedSecret} curl https://api.example.com`,
+				)
+			)?.block,
+		).toBe(true);
+		await disguisedFixture.answer("Did not run it.");
+		const disguisedReason = getVinciTaskOutcome()?.reason ?? "";
+		expect(disguisedReason).toContain("<vinci-secret>");
+		expect(disguisedReason).not.toContain("1234567890abcdef");
+		// eslint-disable-next-line no-control-regex
+		expect(disguisedReason).not.toMatch(/[\x00-\x1f\x7f-\x9f]/);
+	});
+
+	it("chooses closing-line sentences solely from recorded decision records, never from refusal prose", () => {
 		const cwd = process.cwd();
 		const call = (id: string, name: string, args: Record<string, unknown>) => ({
 			role: "assistant",
@@ -247,54 +430,74 @@ describe("CLI-116: clearer closing lines after a refused step and after a piped 
 			details: { vinciBlocked: true },
 			content: [{ type: "text", text }],
 		});
+		const decisions = new Map<string, VinciBlockDecision>([
+			["e1", "said-no"],
+			["w1", "clarify"],
+			["e2", "scope-pause"],
+			["b3", "dismissed"],
+			["r1", "could-not-ask"],
+		]);
 
 		const editRefused = vinciRequiredOperations(
-			[
-				call("e1", "edit", { path: "sub/tracked.js" }),
-				blocked("e1", "edit", "The user says changing tracked.js is out of scope — do NOT change it."),
-			],
+			[call("e1", "edit", { path: "sub/tracked.js" }), blocked("e1", "edit", "arbitrary prose")],
 			[],
 			cwd,
+			undefined,
+			undefined,
+			decisions,
 		);
 		expect(editRefused[0]?.reason).toBe("Did not change `sub/tracked.js` because you said no.");
 
 		const writeClarify = vinciRequiredOperations(
-			[
-				call("w1", "write", { path: "sub/new.js" }),
-				blocked(
-					"w1",
-					"write",
-					"The user wants to weigh in before you write new files. Ask them ONE short question.",
-				),
-			],
+			[call("w1", "write", { path: "sub/new.js" }), blocked("w1", "write", "arbitrary prose")],
 			[],
 			cwd,
+			undefined,
+			undefined,
+			decisions,
 		);
 		expect(writeClarify[0]?.reason).toBe("Did not write `sub/new.js` because you asked to explain first.");
 
 		const scopePause = vinciRequiredOperations(
-			[
-				call("e2", "edit", { path: "sub/other.js" }),
-				blocked("e2", "edit", "You've changed 5 files — a lot for this request. Stop and check."),
-			],
+			[call("e2", "edit", { path: "sub/other.js" }), blocked("e2", "edit", "arbitrary prose")],
 			[],
 			cwd,
+			undefined,
+			undefined,
+			decisions,
 		);
 		expect(scopePause[0]?.reason).toBe("Did not change `sub/other.js` because you paused to check the scope.");
 
-		const secretCommitDeclined = vinciRequiredOperations(
+		const dismissed = vinciRequiredOperations(
+			[call("b3", "bash", { command: "git commit -m test .env" }), blocked("b3", "bash", "The user declined...")],
+			[],
+			cwd,
+			undefined,
+			undefined,
+			decisions,
+		);
+		expect(dismissed[0]?.reason).toBe("Did not run `git commit -m test .env` because the prompt was dismissed.");
+
+		const unattended = vinciRequiredOperations(
+			[call("r1", "read", { path: "sub/\x1b[31msecret.env" }), blocked("r1", "read", "arbitrary prose")],
+			[],
+			cwd,
+			undefined,
+			undefined,
+			decisions,
+		);
+		expect(unattended[0]?.reason).toBe("Did not read `sub/secret.env` because there was no way to ask.");
+
+		// Without a recorded decision, refusal-looking prose must NOT produce "because you said no".
+		const withoutDecision = vinciRequiredOperations(
 			[
-				call("b3", "bash", { command: "git commit -m test .env" }),
-				blocked(
-					"b3",
-					"bash",
-					"Blocked — the user declined to commit secret files (leak risk). Add .env to .gitignore first.",
-				),
+				call("e-no-rec", "edit", { path: "sub/tracked.js" }),
+				blocked("e-no-rec", "edit", "The user says changing tracked.js is out of scope — do NOT change it."),
 			],
 			[],
 			cwd,
 		);
-		expect(secretCommitDeclined[0]?.reason).toBe("Did not run `git commit -m test .env` because you said no.");
+		expect(withoutDecision[0]?.reason).toMatch(/^Required edit operation for .* failed:/);
 
 		const nonRefusalGuard = vinciRequiredOperations(
 			[
@@ -369,5 +572,29 @@ describe("CLI-116: clearer closing lines after a refused step and after a piped 
 		expect(failed).toBe(
 			"The project’s check (npm test) is not passing; I haven’t changed anything. What the check last reported: 1 failed",
 		);
+	});
+
+	it("isPipedCheckCommand ignores # comments and here-document bodies while still detecting real pipes", () => {
+		expect(isPipedCheckCommand("npm test # a | b")).toBe(false);
+		expect(isPipedCheckCommand("npm test # don't | break")).toBe(false);
+		expect(isPipedCheckCommand("npm test; # a | b")).toBe(false);
+		expect(isPipedCheckCommand("python3 - <<'EOF'\na | b\nEOF")).toBe(false);
+		expect(isPipedCheckCommand("python3 - <<EOF\nit's a | b\nEOF")).toBe(false);
+		expect(isPipedCheckCommand("cat <<-EOF\n\ta | b\n\tEOF")).toBe(false);
+		expect(isPipedCheckCommand('cat <<< "a | b"')).toBe(false);
+		expect(isPipedCheckCommand("echo ok >| out.txt")).toBe(false);
+
+		expect(isPipedCheckCommand("npm test#tag | head -5")).toBe(true);
+		expect(isPipedCheckCommand("cat <<'EOF' | head -5\na | b\nEOF")).toBe(true);
+		expect(isPipedCheckCommand("cat <<'EOF'\na | b\nEOF\nnpm test | tail -5")).toBe(true);
+
+		const commentReport = questionCheckReport("stale", "npm test # a | b", "", undefined, "/repo");
+		expect(commentReport).toBe(
+			"The project’s check (npm test # a | b) didn’t give a result I could confirm, so I can’t say whether it passes. I haven’t changed anything.",
+		);
+
+		const heredocReport = questionCheckReport("stale", "python3 - <<'EOF'\na | b\nEOF", "", undefined, "/repo");
+		expect(heredocReport).toContain("so I can’t say whether it passes.");
+		expect(heredocReport).not.toContain("the check was piped");
 	});
 });

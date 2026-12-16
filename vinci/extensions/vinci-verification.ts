@@ -1787,11 +1787,143 @@ function recoveryMessage(
     : `I haven’t changed anything yet — running ${check}${directory} to see where things stand.`;
 }
 
-function isPipedCheckCommand(command: string): boolean {
+function parseHereDocDelimiter(
+  command: string,
+  from: number,
+): { delimiter: string; nextIndex: number } | undefined {
+  let index = from;
+  while (index < command.length && (command[index] === " " || command[index] === "\t")) index++;
+  let delimiter = "";
+  let sawToken = false;
+  let quote: "'" | '"' | null = null;
+  while (index < command.length) {
+    const ch = command[index];
+    if (quote) {
+      if (ch === quote) {
+        quote = null;
+        index++;
+        continue;
+      }
+      if (quote === '"' && ch === "\\" && index + 1 < command.length) {
+        const escaped = command[++index];
+        if (escaped !== "\n") delimiter += /[$`"\\]/.test(escaped) ? escaped : `\\${escaped}`;
+        index++;
+        continue;
+      }
+      delimiter += ch;
+      index++;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      sawToken = true;
+      quote = ch;
+      index++;
+      continue;
+    }
+    if (ch === "\\" && index + 1 < command.length) {
+      const escaped = command[++index];
+      if (escaped !== "\n") {
+        sawToken = true;
+        delimiter += escaped;
+      }
+      index++;
+      continue;
+    }
+    if (/[ \t\r\n;|&<>()]/.test(ch)) break;
+    sawToken = true;
+    delimiter += ch;
+    index++;
+  }
+  return sawToken && !quote ? { delimiter, nextIndex: index } : undefined;
+}
+
+export function isPipedCheckCommand(command: string): boolean {
   if (!command) return false;
-  const tokens = shellTokens(command);
-  if (!tokens) return /(?:^|[^|])\|(?!\|)/.test(command);
-  return tokens.some((token) => token.kind === "operator" && token.value === "|");
+  const pendingHeredocs: Array<{ delimiter: string; stripTabs: boolean }> = [];
+  let quote: "'" | '"' | null = null;
+  let atWordStart = true;
+
+  for (let index = 0; index < command.length; index++) {
+    const ch = command[index];
+    if (quote) {
+      if (ch === quote) {
+        quote = null;
+      } else if (quote === '"' && ch === "\\" && index + 1 < command.length) {
+        index++;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      atWordStart = false;
+      continue;
+    }
+    if (ch === "\\") {
+      if (index + 1 < command.length) index++;
+      atWordStart = false;
+      continue;
+    }
+    if (ch === "#" && atWordStart) {
+      while (index + 1 < command.length && command[index + 1] !== "\n") index++;
+      continue;
+    }
+    if (ch === "\n") {
+      if (pendingHeredocs.length > 0) {
+        let cursor = index + 1;
+        for (const heredoc of pendingHeredocs) {
+          while (cursor <= command.length) {
+            const lineEnd = command.indexOf("\n", cursor);
+            const rawLine = lineEnd === -1 ? command.slice(cursor) : command.slice(cursor, lineEnd);
+            const trimmedCr = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+            const candidate = heredoc.stripTabs ? trimmedCr.replace(/^\t+/, "") : trimmedCr;
+            cursor = lineEnd === -1 ? command.length + 1 : lineEnd + 1;
+            if (candidate === heredoc.delimiter) break;
+          }
+        }
+        pendingHeredocs.length = 0;
+        index = cursor - 1;
+      }
+      atWordStart = true;
+      continue;
+    }
+    if (ch === "<" && command[index + 1] === "<") {
+      if (command[index + 2] === "<") {
+        index += 2;
+        atWordStart = true;
+        continue;
+      }
+      let cursor = index + 2;
+      const stripTabs = command[cursor] === "-";
+      if (stripTabs) cursor++;
+      const parsed = parseHereDocDelimiter(command, cursor);
+      if (parsed) {
+        pendingHeredocs.push({ delimiter: parsed.delimiter, stripTabs });
+        index = parsed.nextIndex - 1;
+      } else {
+        index = cursor - 1;
+      }
+      atWordStart = true;
+      continue;
+    }
+    if (ch === "|") {
+      if (command[index + 1] === "|") {
+        index++;
+        atWordStart = true;
+        continue;
+      }
+      if (command[index - 1] === ">") {
+        atWordStart = true;
+        continue;
+      }
+      return true;
+    }
+    if (ch === " " || ch === "\t" || ch === "\r" || ch === "\f" || ch === "\v" || ch === ";" || ch === "&" || ch === "(" || ch === ")" || ch === "<" || ch === ">") {
+      atWordStart = true;
+      continue;
+    }
+    atWordStart = false;
+  }
+  return false;
 }
 
 // CLI-112 (#360): a question the scope extension keeps read-only (it blocks edits for it), answered
