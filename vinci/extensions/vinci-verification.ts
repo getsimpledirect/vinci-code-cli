@@ -73,7 +73,7 @@ import {
   vinciVerificationDisabledByEnv,
 } from "./lib/verification-control.ts";
 export { vinciVerificationDisabled };
-import { redactSecrets } from "./lib/secrets.ts";
+import { displaySafeText, redactSecrets } from "./lib/secrets.ts";
 import { recordVinciTaskCall } from "./lib/usage-accumulator.ts";
 import {
   CONTINUEISH_PROMPT,
@@ -967,7 +967,7 @@ function commandExecutionCwd(command: string, cwd: string): string | undefined {
 }
 
 function commandDirectorySuffix(commandCwd: string | undefined, sessionCwd: string): string {
-  return commandCwd && commandCwd !== sessionCwd ? ` in ${commandCwd}` : "";
+  return commandCwd && commandCwd !== sessionCwd ? ` in ${displaySafeText(commandCwd)}` : "";
 }
 
 function textContent(content: readonly { type: string; text?: string }[]): string {
@@ -986,7 +986,7 @@ function shortCommand(command: string): string {
   // Drop a leading `cd <dir> &&` navigation prefix so the receipt shows the REAL check (e.g. "node
   // test.js"), not an ugly truncated temp path — a `cd /private/var/folders/…/xyz && node test.js`
   // otherwise truncates to "cd /private/…/vinci-q…" and reads as leaked internal scaffolding (breaker P2).
-  const clean = command
+  const clean = displaySafeText(command)
     .replace(/\s+/g, " ")
     .trim()
     .replace(/^cd\s+(?:"[^"]*"|'[^']*'|[^\s&]+)\s*&&\s*/, "");
@@ -1789,7 +1789,7 @@ function recoveryMessage(
 
 // CLI-112 (#360): a question the scope extension keeps read-only (it blocks edits for it), answered
 // with no change made. The check is reported under the model's answer; nothing is repaired.
-function questionCheckReport(
+export function questionCheckReport(
   status: "stale" | "failed",
   command: string,
   summary: string,

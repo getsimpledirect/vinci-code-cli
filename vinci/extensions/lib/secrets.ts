@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { vinciMaskSecrets } from "@earendil-works/pi-coding-agent";
+import { sanitizePlainText } from "./cli-presentation.ts";
 
 const MODEL_SECRET = "<vinci-secret>";
 const MODEL_PRIVATE_KEY = "<vinci-private-key>";
@@ -9,6 +10,11 @@ const renderForModel = (_value: string, kind: "secret" | "private-key"): string 
 
 export function redactSecrets(text: string): string {
   return vinciMaskSecrets(text, { render: renderForModel });
+}
+
+/** Text shown to the user: secrets masked, terminal escapes and control characters removed. Shorten only after this. */
+export function displaySafeText(text: string): string {
+  return sanitizePlainText(redactSecrets(text)).replace(/\p{Cf}+/gu, "");
 }
 
 export function redactSecretsDeep(value: unknown, propertyName = ""): unknown {

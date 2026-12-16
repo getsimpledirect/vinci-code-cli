@@ -1,5 +1,6 @@
 import { resolve } from "node:path";
 import { createHash } from "node:crypto";
+import { displaySafeText } from "./secrets.ts";
 
 const BWRAP_STARTUP_DENIAL_LINE =
   /^(?:bwrap:\s*(?:(?:loopback:\s*)?Failed to create NETLINK_ROUTE socket:|Creating new namespace failed:|Can't create network socket:|No permissions to create new namespace\b|setting up uid map:|Failed to make \/ slave:|Can't (?:bind )?mount\b|Can't read \/proc\/\S*:)|(?:bwrap|bubblewrap):[^\n]{0,180}\b(?:creat(?:e|ing)|unshare|setup|setting up)[^\n]{0,80}\b(?:namespace|network|socket)\b[^\n]{0,80}\b(?:Operation not permitted|Permission denied|EPERM|EACCES)\s*$)/i;
@@ -31,7 +32,17 @@ export function vinciRecoveredMutationRefusal(tool: string, input: unknown): str
 }
 
 function boundedReason(reason: string): string {
-  return reason.replace(/\s+/g, " ").trim().slice(0, 200);
+  return displaySafeText(reason).replace(/\s+/g, " ").trim().slice(0, 200);
+}
+
+/**
+ * The closing line for a call Vinci held before it ran. The refusal text is written for the model, so none of
+ * it is shown, and the line does not say who refused or why: that cannot be read reliably from here (CLI-116).
+ * A recorded shell-write redirect keeps its text: it tells the user where the file can be saved.
+ */
+function heldOperationReason(tool: string, target: string): string {
+  const what = tool === "bash" ? "The command" : tool === "read" ? "Reading" : "The change to";
+  return `${what} "${boundedReason(target)}" was not completed.`;
 }
 
 /** Unfinished work for one request. Optional on older saved outcomes. */
@@ -182,6 +193,8 @@ export function vinciRequiredOperations(
     } else if (bashExit) {
       if (call.pendingBefore) pending.set(operation.key, call.pendingBefore);
       else pending.delete(operation.key);
+    } else if (details?.vinciBlocked === true && !call.shellWriteRedirect) {
+      pending.set(operation.key, { ...operation, reason: heldOperationReason(operation.tool, operation.target) });
     } else if (failed) {
       pending.set(operation.key, { ...operation, reason: `Required ${operation.tool} operation for "${boundedReason(operation.target)}" failed: ${boundedReason(text.split(/\r?\n/).find((line) => line.trim()) || "the tool refused or failed before completion")}` });
     } else if (success) {
