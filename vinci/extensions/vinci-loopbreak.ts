@@ -44,6 +44,7 @@ import {
 import { isVinciFinalizationCommand, isVinciUnattended } from "./lib/unattended.ts";
 import { currentRequestForbidsEdits, NO_EDIT_STEER_LINE, RESUME_PROMPT } from "./lib/grader.ts";
 import { isPendingVinciSourceOwnershipInspection, pendingVinciSourceOwnershipPaths } from "./lib/source-ownership-state.ts";
+import { recordVinciCompoundCheckStop } from "./lib/task-outcome.ts";
 import { getVinciUiState } from "./lib/ui-state.ts";
 import {
   installVinciUsageAccumulator,
@@ -1384,6 +1385,7 @@ export default function (pi: ExtensionAPI) {
     // to the reservation that would refuse the direct command, and to the per-command bound. Any
     // internal error means no stop: the call takes the ordinary path below.
     let compoundStop: { block: true; reason: string } | undefined;
+    let compoundShape: CompoundShape | undefined;
     if (tool === "bash" && verificationState.variant !== "terminal-unverifiable") {
       try {
         if (vinciCompoundCheckTestSeam.fault === "evaluate") throw new Error("injected compound-check evaluate fault");
@@ -1403,6 +1405,7 @@ export default function (pi: ExtensionAPI) {
               compoundStreakBlocks = 0;
             } else {
               compoundStop = { block: true, reason: compoundCheckReason(shape) };
+              compoundShape = shape;
             }
           }
         }
@@ -1421,6 +1424,17 @@ export default function (pi: ExtensionAPI) {
         );
       } catch {
         /* the attempt record stays; the stop itself stands */
+      }
+      // The action ceiling can override a candidate. Only an issued stop can be recovered.
+      try {
+        const toolCallId = event.toolCallId;
+        if (compoundShape && typeof toolCallId === "string" && toolCallId.length > 0) {
+          const { direct, post } = compoundShape;
+          const postReadOnly = post === "" || (isPlainSingleCommand(post) && isReadOnlyShellCommand(post, ctx.cwd));
+          recordVinciCompoundCheckStop(vinciTaskIdOf(ctx), toolCallId, { direct, post, postReadOnly, cwd: resolve(ctx.cwd) });
+        }
+      } catch {
+        /* Without a record the operation stays blocked. */
       }
       return compoundStop;
     };

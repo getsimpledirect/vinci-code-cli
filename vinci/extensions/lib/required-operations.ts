@@ -1,4 +1,4 @@
-import { resolve } from "node:path";
+import { isAbsolute, resolve } from "node:path";
 import { createHash } from "node:crypto";
 import { visibleText } from "./cli-presentation.ts";
 
@@ -46,13 +46,29 @@ function heldOperationReason(tool: string, target: string): string {
   return `${what} "${boundedReason(target)}" was not completed.`;
 }
 
+export type VinciCompoundCheck = { direct: string; post: string; postReadOnly: boolean; cwd: string };
+
 /** Unfinished work for one request. Optional on older saved outcomes. */
-export type VinciRequiredOperation = { key: string; tool: string; target: string; reason: string };
+export type VinciRequiredOperation = {
+  key: string;
+  tool: string;
+  target: string;
+  reason: string;
+  compoundCheck?: VinciCompoundCheck;
+};
 
 function record(value: unknown): Record<string, unknown> | undefined {
   return value !== null && typeof value === "object" && !Array.isArray(value)
     ? value as Record<string, unknown>
     : undefined;
+}
+
+function validCompoundCheck(value: unknown): VinciCompoundCheck | undefined {
+  const check = record(value);
+  if (!check || typeof check.direct !== "string" || !check.direct.trim() ||
+    typeof check.post !== "string" || typeof check.postReadOnly !== "boolean" ||
+    typeof check.cwd !== "string" || !isAbsolute(check.cwd)) return undefined;
+  return check as VinciCompoundCheck;
 }
 
 export function isVinciRequiredOperation(value: unknown): value is VinciRequiredOperation {
@@ -93,22 +109,28 @@ export function vinciRequiredOperations(
   cwd = process.cwd(),
   declinedCheckpointToolCallIds?: ReadonlySet<string>,
   shellWriteRedirectToolCallIds?: ReadonlySet<string>,
+  compoundStops?: ReadonlyMap<string, VinciCompoundCheck>,
 ): VinciRequiredOperation[] {
   const pending = new Map(prior.map((operation) => [operation.key, operation]));
-  const calls = new Map<string, {
+  type Call = {
     operation: VinciRequiredOperation;
     input: unknown;
     order: number;
+    msgIndex: number;
     pendingBefore?: VinciRequiredOperation;
     pendingAfter?: VinciRequiredOperation;
     result?: string;
     ambiguous?: boolean;
     success?: boolean;
     shellWriteRedirect?: boolean;
-  }>();
+    compoundRefusal?: boolean;
+  };
+  type Attempt = { order: number; msgIndex: number; tool: string; target: string; call?: Call };
+  const calls = new Map<string, Call>();
+  const attempts: Attempt[] = [];
   const latestAttempt = new Map<string, number>();
   let serial = 0;
-  for (const value of messages) {
+  for (const [msgIndex, value] of messages.entries()) {
     const message = record(value);
     if (!message) continue;
     if (message.role === "assistant" && Array.isArray(message.content)) {
@@ -131,13 +153,16 @@ export function vinciRequiredOperations(
         const operation = { key, tool, target, reason: `Required ${tool} operation for "${boundedReason(target)}" has no completed tool result.` };
         if (!pending.has(key)) pending.set(key, operation);
         latestAttempt.set(key, order);
+        const attempt: Attempt = { order, msgIndex, tool, target };
+        attempts.push(attempt);
         if (typeof part.id !== "string" || !part.id || !validTarget) continue;
         const previous = calls.get(part.id);
         if (previous) {
           previous.ambiguous = true;
           continue;
         }
-        calls.set(part.id, { operation, input: part.arguments, order, pendingBefore });
+        attempt.call = { operation, input: part.arguments, order, msgIndex, pendingBefore };
+        calls.set(part.id, attempt.call);
       }
     }
     if (message.role !== "toolResult" || typeof message.toolCallId !== "string" || !message.toolCallId) continue;
@@ -195,7 +220,13 @@ export function vinciRequiredOperations(
       if (call.pendingBefore) pending.set(operation.key, call.pendingBefore);
       else pending.delete(operation.key);
     } else if (details?.vinciBlocked === true && !call.shellWriteRedirect) {
-      pending.set(operation.key, { ...operation, reason: heldOperationReason(operation.tool, operation.target) });
+      const held: VinciRequiredOperation = { ...operation, reason: heldOperationReason(operation.tool, operation.target) };
+      const check = operation.tool === "bash" ? validCompoundCheck(compoundStops?.get(message.toolCallId)) : undefined;
+      if (check) {
+        held.compoundCheck = check;
+        call.compoundRefusal = true;
+      }
+      pending.set(operation.key, held);
     } else if (failed) {
       pending.set(operation.key, { ...operation, reason: `Required ${operation.tool} operation for "${boundedReason(operation.target)}" failed: ${boundedReason(text.split(/\r?\n/).find((line) => line.trim()) || "the tool refused or failed before completion")}` });
     } else if (success) {
@@ -217,6 +248,26 @@ export function vinciRequiredOperations(
       !call.pendingAfter || pending.get(call.operation.key) !== call.pendingAfter) continue;
     if (call.pendingBefore) pending.set(call.operation.key, call.pendingBefore);
     else pending.delete(call.operation.key);
+  }
+  // Only the last exact attempt in a later assistant message can prove recovery.
+  // A missing result or an ordinary nonzero exit is never evidence of success.
+  for (const op of pending.values()) {
+    const check = validCompoundCheck(op.compoundCheck);
+    if (op.tool !== "bash" || !check || check.cwd !== resolve(cwd)) continue;
+    const refusal = attempts.find(({ call }) => call?.compoundRefusal && call.pendingAfter === op)?.call;
+    if (refusal?.ambiguous || (!refusal && !prior.includes(op))) continue;
+    const refusalMsgIndex = refusal?.msgIndex ?? -1;
+    const passesAfter = (text: string): boolean => {
+      let latest: Attempt | undefined;
+      for (const attempt of attempts) {
+        if (attempt.tool === "bash" && attempt.target === text && attempt.msgIndex > refusalMsgIndex &&
+          (!latest || attempt.order > latest.order)) latest = attempt;
+      }
+      const call = latest?.call;
+      return call?.result !== undefined && call.success === true && !call.ambiguous;
+    };
+    if (passesAfter(check.direct) && (check.post === "" || check.postReadOnly || passesAfter(check.post)) &&
+      pending.get(op.key) === op) pending.delete(op.key);
   }
   return [...pending.values()];
 }
