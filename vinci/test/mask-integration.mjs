@@ -12,6 +12,7 @@ const loader = createJiti(import.meta.url, {
   moduleCache: false,
   alias: {
     "@earendil-works/pi-coding-agent": resolve(here, "../../packages/coding-agent/dist/index.js"),
+    "@earendil-works/pi-coding-agent/vinci-mask": resolve(here, "../../packages/coding-agent/dist/vinci-mask.js"),
   },
 });
 const { redactSecrets } = await loader.import(resolve(here, "../extensions/lib/secrets.ts"), { default: false });

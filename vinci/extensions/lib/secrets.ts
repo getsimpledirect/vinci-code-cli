@@ -1,15 +1,10 @@
 import { randomBytes } from "node:crypto";
 import { vinciMaskSecrets } from "@earendil-works/pi-coding-agent";
 import { visibleText } from "./cli-presentation.ts";
-
-const MODEL_SECRET = "<vinci-secret>";
-const MODEL_PRIVATE_KEY = "<vinci-private-key>";
-
-const renderForModel = (_value: string, kind: "secret" | "private-key"): string =>
-  kind === "private-key" ? MODEL_PRIVATE_KEY : MODEL_SECRET;
+import { MODEL_SECRET, renderSecretPlaceholder } from "./secret-placeholders.ts";
 
 export function redactSecrets(text: string): string {
-  return vinciMaskSecrets(text, { render: renderForModel });
+  return vinciMaskSecrets(text, { render: renderSecretPlaceholder });
 }
 
 /** Text shown to the user: secrets masked, terminal escapes and control characters removed. Shorten only after this. */
@@ -19,12 +14,12 @@ export function displaySafeText(text: string): string {
 
 export function redactSecretsDeep(value: unknown, propertyName = ""): unknown {
   if (typeof value === "string") {
-    return vinciMaskSecrets(value, { propertyName, render: renderForModel });
+    return vinciMaskSecrets(value, { propertyName, render: renderSecretPlaceholder });
   }
   if (typeof value === "number" || typeof value === "boolean" || value === null || value === undefined) {
     if (!propertyName || value === null || value === undefined) return value;
     const source = String(value);
-    const masked = vinciMaskSecrets(source, { propertyName, render: renderForModel });
+    const masked = vinciMaskSecrets(source, { propertyName, render: renderSecretPlaceholder });
     return masked === source ? value : masked;
   }
   // Sensitive ancestors cover arrays and object values; use the shared scalar rule to recognize them.
@@ -32,7 +27,7 @@ export function redactSecretsDeep(value: unknown, propertyName = ""): unknown {
   if (typeof value === "object") {
     const redacted: Record<string, unknown> = {};
     const inheritedPropertyName =
-      vinciMaskSecrets("1", { propertyName, render: renderForModel }) === MODEL_SECRET ? propertyName : "";
+      vinciMaskSecrets("1", { propertyName, render: renderSecretPlaceholder }) === MODEL_SECRET ? propertyName : "";
     for (const [key, entry] of Object.entries(value)) {
       redacted[key] = redactSecretsDeep(entry, inheritedPropertyName || key);
     }
@@ -80,7 +75,7 @@ const handleByValue = new Map<string, string>();
 function mintHandle(value: string, kind: "secret" | "private-key"): string {
   const existing = handleByValue.get(value);
   if (existing) return existing;
-  if (valueByHandleId.size >= MAX_VAULTED_SECRETS) return renderForModel(value, kind);
+  if (valueByHandleId.size >= MAX_VAULTED_SECRETS) return renderSecretPlaceholder(value, kind);
 
   let id = randomBytes(4).toString("hex");
   while (valueByHandleId.has(id)) id = randomBytes(4).toString("hex");

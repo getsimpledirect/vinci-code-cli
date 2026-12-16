@@ -11,6 +11,7 @@ const loader = createJiti(import.meta.url, {
   alias: {
     "@earendil-works/pi-agent-core": resolve(here, "../../packages/agent/src/index.ts"),
     "@earendil-works/pi-coding-agent": resolve(here, "../../packages/coding-agent/src/index.ts"),
+    "@earendil-works/pi-coding-agent/vinci-mask": resolve(here, "../../packages/coding-agent/src/vinci-mask.ts"),
   },
   moduleCache: false,
   tryNative: false,

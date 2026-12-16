@@ -17,6 +17,10 @@
 			"types": "./dist/index.d.ts",
 			"import": "./dist/index.js"
 		},
+		"./vinci-mask": {
+			"types": "./dist/vinci-mask.d.ts",
+			"import": "./dist/vinci-mask.js"
+		},
 		"./rpc-entry": {
 			"import": "./dist/rpc-entry.js"
 		}

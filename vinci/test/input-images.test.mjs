@@ -45,6 +45,7 @@ try {
     tryNative: false,
     alias: {
       "@earendil-works/pi-coding-agent": resolve(here, "../../packages/coding-agent/dist/index.js"),
+      "@earendil-works/pi-coding-agent/vinci-mask": resolve(here, "../../packages/coding-agent/dist/vinci-mask.js"),
       "./lib/images.ts": imageModule,
       [imageSource]: imageModule,
     },
