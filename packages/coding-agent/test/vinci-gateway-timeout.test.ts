@@ -78,7 +78,7 @@ test("shell recovery detail replaces the raw gateway diagnostic", () => {
 
 const payload = { model: "auto", max_tokens: 32768, messages: [{ role: "user", content: "continue" }] };
 
-test("continue adds one system line only on the first request without changing history or max_tokens", async () => {
+test("continue appends the line to the typed continue only, on the first request, without changing history or max_tokens", async () => {
 	const emit = events();
 	const history = [timeout];
 	const before = structuredClone({ history, payload });
@@ -86,7 +86,7 @@ test("continue adds one system line only on the first request without changing h
 	emit("input", { text: "continue" });
 	assert.deepEqual(await emit("before_provider_request", { payload }), {
 		...payload,
-		messages: [{ role: "system", content: instruction }, ...payload.messages],
+		messages: [{ role: "user", content: `continue\n\n${instruction}` }],
 	});
 	assert.deepEqual({ history, payload }, before);
 	assert.deepEqual(await emit("before_provider_request", { payload }), payload);
@@ -94,17 +94,49 @@ test("continue adds one system line only on the first request without changing h
 	assert.deepEqual(await emit("before_provider_request", { payload }), payload);
 });
 
-test("resume wording appends to the existing system prompt without mutating it", async () => {
+test("the system prompt and earlier messages stay byte-identical (prompt-cache prefix); no system message is added", async () => {
 	const emit = events();
 	emit("agent_end", { messages: [timeout] });
 	emit("input", { text: "OK, keep going!" });
 	const system = { role: "system", content: "Original" };
-	const request = { ...payload, messages: [system, ...payload.messages] };
-	assert.deepEqual(await emit("before_provider_request", { payload: request }), {
-		...request,
-		messages: [{ role: "system", content: `Original\n${instruction}` }, ...payload.messages],
+	const earlier = { role: "user", content: [{ type: "text", text: "Build it." }] };
+	const assistant = { role: "assistant", content: "Working." };
+	const last = { role: "user", content: [{ type: "text", text: "OK, keep going!" }] };
+	const request = { ...payload, messages: [system, earlier, assistant, last] };
+	const sent = (await emit("before_provider_request", { payload: request })) as { messages: unknown[] };
+	assert.deepEqual(sent.messages.slice(0, 3), [system, earlier, assistant]);
+	assert.deepEqual(sent.messages[3], {
+		role: "user",
+		content: [
+			{ type: "text", text: "OK, keep going!" },
+			{ type: "text", text: instruction },
+		],
 	});
-	assert.equal(system.content, "Original");
+	assert.equal(sent.messages.filter((message) => (message as { role: string }).role === "system").length, 1);
+	assert.deepEqual(last.content, [{ type: "text", text: "OK, keep going!" }]);
+});
+
+test("continue line and a pending affordability clamp both apply to the same request", async () => {
+	const emit = events();
+	emit("after_provider_response", { status: 402, headers: {} });
+	await emit("message_end", {
+		message: {
+			role: "assistant",
+			stopReason: "error",
+			provider: "vinci",
+			errorMessage: JSON.stringify({
+				message:
+					"This request requires more credits, or fewer max_tokens.\nYou requested up to 131072 tokens, but can only afford 23014. ...",
+			}),
+		},
+	});
+	emit("agent_end", { messages: [timeout] });
+	emit("input", { text: "continue" });
+	assert.deepEqual(await emit("before_provider_request", { payload }), {
+		...payload,
+		max_tokens: 23014,
+		messages: [{ role: "user", content: `continue\n\n${instruction}` }],
+	});
 });
 
 test("other input and normal endings clear the pending instruction", async () => {

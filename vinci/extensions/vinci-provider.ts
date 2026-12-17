@@ -405,16 +405,25 @@ export default function (pi: ExtensionAPI) {
       : original;
     // CLI-120: the first request after a typed continue that follows the gateway's 120 s timeout
     // carries one instruction line, in this outgoing payload only (never stored); max_tokens unchanged.
+    // It goes at the END, on the last user message (the typed continue): the system prompt and the
+    // earlier messages stay byte-identical, so the prompt-cache prefix still hits. No extra system
+    // message: some served chat templates reject a system message that is not first.
     if (smallerSteps && Array.isArray(payload.messages)) {
       const messages: unknown[] = [...payload.messages];
-      const first = messages[0];
-      if (first && typeof first === "object" && "role" in first && first.role === "system" &&
-          "content" in first && typeof first.content === "string") {
-        messages[0] = { ...first, content: `${first.content}\n${CONTINUE_SMALLER_STEPS}` };
-      } else {
-        messages.unshift({ role: "system", content: CONTINUE_SMALLER_STEPS });
+      for (let index = messages.length - 1; index >= 0; index--) {
+        const message = messages[index];
+        if (!message || typeof message !== "object" || (message as { role?: unknown }).role !== "user") continue;
+        const content = (message as { content?: unknown }).content;
+        if (typeof content === "string") {
+          messages[index] = { ...message, content: `${content}\n\n${CONTINUE_SMALLER_STEPS}` };
+        } else if (Array.isArray(content)) {
+          messages[index] = { ...message, content: [...content, { type: "text", text: CONTINUE_SMALLER_STEPS }] };
+        } else {
+          break;
+        }
+        payload = { ...payload, messages };
+        break;
       }
-      payload = { ...payload, messages };
     }
     if (affordableTokenLimit === undefined) return payload === original ? undefined : payload;
     const currentMaxTokens = payload.max_tokens;
