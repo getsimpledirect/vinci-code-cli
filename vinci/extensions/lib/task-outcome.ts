@@ -2,7 +2,14 @@ import { vinciBlockedStatusLine } from "./blocked-status.ts";
 import { getVinciQuestionAnswered } from "./control.ts";
 import { formatDuration } from "./format-duration.ts";
 import { getVinciHardStop } from "./hard-stop.ts";
-import { isVinciPlanRefusal, isVinciRequiredOperation, vinciContinuesRequest, vinciRequiredOperations, type VinciRequiredOperation } from "./required-operations.ts";
+import {
+  isVinciPlanRefusal,
+  isVinciRequiredOperation,
+  type VinciCompoundCheck,
+  vinciContinuesRequest,
+  type VinciRequiredOperation,
+  vinciRequiredOperations,
+} from "./required-operations.ts";
 export { vinciToolTextReportsFailure } from "./required-operations.ts";
 import {
   addVinciAccumulatedUsage,
@@ -212,6 +219,7 @@ type TaskOutcomeStore = {
   gitCheckpointDeclines?: Map<string, number>;
   gitCheckpointDeclinedToolCallIds?: Map<string, Set<string>>;
   shellWriteRedirectToolCallIds?: Map<string, Set<string>>;
+  compoundCheckStops?: Map<string, Map<string, VinciCompoundCheck>>;
 };
 const STORE_KEY = "__vinciTaskOutcomeStore" as const;
 const USAGE_STORE_KEY = "__vinciUsageAccumulatorStore" as const;
@@ -228,6 +236,7 @@ vinciGlobal[STORE_KEY] = store;
 const gitCheckpointDeclines = store.gitCheckpointDeclines ??= new Map<string, number>();
 const gitCheckpointDeclinedToolCallIds = store.gitCheckpointDeclinedToolCallIds ??= new Map<string, Set<string>>();
 const shellWriteRedirectToolCallIds = store.shellWriteRedirectToolCallIds ??= new Map<string, Set<string>>();
+const compoundCheckStops = store.compoundCheckStops ??= new Map<string, Map<string, VinciCompoundCheck>>();
 registerVeroTaskOutcomeSource(() => getVinciTaskOutcome()?.state);
 
 export function recordVinciGitCheckpointDecline(taskId: string): void {
@@ -245,6 +254,14 @@ export function clearVinciGitCheckpointDeclines(taskId: string): void {
   gitCheckpointDeclines.delete(taskId);
   gitCheckpointDeclinedToolCallIds.delete(taskId);
   shellWriteRedirectToolCallIds.delete(taskId);
+  compoundCheckStops.delete(taskId);
+}
+
+export function recordVinciCompoundCheckStop(taskId: string, toolCallId: string, check: VinciCompoundCheck): void {
+  if (!toolCallId) return;
+  const calls = compoundCheckStops.get(taskId) ?? new Map<string, VinciCompoundCheck>();
+  calls.set(toolCallId, check);
+  compoundCheckStops.set(taskId, calls);
 }
 
 export function recordVinciShellWriteRedirectToolCall(taskId: string, toolCallId: string): void {
@@ -664,7 +681,14 @@ export function classifyVinciTaskState(
 
 export function buildVinciTaskOutcome(input: BuildOutcomeInput): VinciTaskOutcome {
   const changedFiles = [...new Set(input.changedFiles)].sort();
-  const requiredOperations = vinciRequiredOperations(input.messages, input.priorOperations, input.cwd, gitCheckpointDeclinedToolCallIds.get(input.taskId), shellWriteRedirectToolCallIds.get(input.taskId));
+  const requiredOperations = vinciRequiredOperations(
+    input.messages,
+    input.priorOperations,
+    input.cwd,
+    gitCheckpointDeclinedToolCallIds.get(input.taskId),
+    shellWriteRedirectToolCallIds.get(input.taskId),
+    compoundCheckStops.get(input.taskId),
+  );
   const classified = classifyVinciTaskState(input.messages, changedFiles, input.verification, requiredOperations, input.exhaustedRetryTries, input.retryCancelled);
   // [#5/#6] A hard stop (the no-progress latch, or any harness refusal of a finalization step) is
   // a machine fact that outranks the narrative: the model's closing "done" — and even a remote
