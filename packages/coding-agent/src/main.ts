@@ -978,6 +978,16 @@ async function runMain(args: string[], parsed: Args, options?: MainOptions) {
 		markStartupPhase("entering print mode");
 		const exitCode = await runPrintMode(runtime, {
 			mode: toPrintOutputMode(appMode),
+			// [vinci] Bare -c can resume only the default per-folder session. sessionDir includes env and settings.
+			continueCommand:
+				!parsed.noSession &&
+				parsed.session === undefined &&
+				parsed.sessionId === undefined &&
+				parsed.fork === undefined &&
+				!parsed.resume &&
+				parsed.sessionDir === undefined &&
+				sessionDir === undefined &&
+				getDefaultSessionDir(sessionCwd) === getDefaultSessionDir(cwd),
 			messages: parsed.messages,
 			initialMessage,
 			initialImages,

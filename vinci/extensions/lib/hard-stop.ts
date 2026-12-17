@@ -20,6 +20,7 @@
 import { isVinciFinalizationCommand } from "./unattended.ts";
 
 export type VinciHardStopSource =
+  | "orchestrate" // a split task lost a worker result or its final synthesis
   | "latch" // vinci-todo: the no-progress automation stop froze mutations
   | "reserve" // vinci-loopbreak: an action reserve refused a finalization step
   | "ceiling" // vinci-loopbreak: the per-turn action ceiling refused a finalization step
@@ -60,6 +61,11 @@ export function getVinciHardStop(taskId: string): Readonly<VinciHardStop> | unde
  *  or user instruction in one task must not erase another task's recorded stop). */
 export function clearVinciHardStop(taskId: string): void {
   hardStopStore.stops.delete(taskId);
+}
+
+export function resolveVinciHardStopBySource(taskId: string, source: VinciHardStopSource): boolean {
+  if (hardStopStore.stops.get(taskId)?.source !== source) return false;
+  return hardStopStore.stops.delete(taskId);
 }
 
 /** The task id an extension context is running under; "" when the harness has no session manager. */
@@ -105,7 +111,7 @@ export function refuseFinalization(
 export function resolveVinciHardStopByFinalization(ctx: StopContext, command: string): boolean {
   const taskId = vinciTaskIdOf(ctx);
   const stop = hardStopStore.stops.get(taskId);
-  if (!stop || stop.source === "latch") return false;
+  if (!stop || stop.source === "latch" || stop.source === "orchestrate") return false;
   // Only a landed stage/commit resolves it — a successful `git status` proves nothing landed.
   if (!isVinciFinalizationCommand(command) || !/\bgit(?:\s+--no-pager)?\s+(?:add|commit)\b/.test(command)) return false;
   hardStopStore.stops.delete(taskId);

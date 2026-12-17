@@ -31,6 +31,8 @@ import { Container, Markdown, matchesKey, Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { sanitizePlainInline, sanitizePlainText, vinciPlainPresentation } from "./lib/cli-presentation.ts";
 import { canonicalVinciClass } from "./lib/vinci-class.ts";
+import { recordVinciHardStop, resolveVinciHardStopBySource, vinciTaskIdOf } from "./lib/hard-stop.ts";
+import { isVinciGatewayTimeout, TIMEOUT_CHARGE_SENTENCE } from "./lib/vinci-gateway-timeout.ts";
 import {
   installVinciUsageAccumulator,
   recordVinciTaskCall,
@@ -167,13 +169,23 @@ function parseVerdict(text: string): { verdict: Verdict; critique: string } {
 }
 
 export type OrchestratedPart = { task: string; result: string; verdict: Verdict; critique: string; tier?: string };
-export type Orchestration = { synthesis: string; parts: OrchestratedPart[] };
+export type OrchestrationFailure =
+  | { kind: "synthesis"; timeout: boolean }
+  | { kind: "part"; index: number; task: string; timeout: boolean };
+export type Orchestration = { synthesis: string; parts: OrchestratedPart[]; failures: OrchestrationFailure[] };
 
 // Auto-escalation ladder: when a part fails review, Vinci retries it on the next model up. A tier
 // that isn't reachable just throws and we keep the current result; the retry call-site bounds latency.
 type Registry = ExtensionContext["modelRegistry"];
 const TIER_ORDER = ["forte"];
-class CompletionClassificationError extends Error {}
+class CompletionClassificationError extends Error {
+  readonly timeout?: boolean;
+
+  constructor(message: string, timeout?: boolean) {
+    super(message);
+    this.timeout = timeout;
+  }
+}
 // The retry worker runs a full multi-step tool loop, so it gets a longer budget than a single-call
 // guard (loopbreak's 9s) — enough for legit exploration, but still bounding a slow route.
 const ESCALATE_TIMEOUT_MS = 45000;
@@ -222,10 +234,12 @@ async function toolLoopWorker(
     recordVinciTaskCall(taskId, resp, "orchestrate:worker");
     // biome-ignore lint/suspicious/noExplicitAny: content is a discriminated union; we filter toolCalls.
     const calls = (resp.content as any[]).filter((c) => c.type === "toolCall");
-    if (calls.length === 0) {
-      // Final step (no tool calls) — classify for empty content
+    if (calls.length === 0 || resp.stopReason === "error" || resp.stopReason === "aborted") {
+      // A failed response can still contain a partial tool call.
       const status = classifyCompletionResult(resp);
-      if (!status.ok) throw new Error(status.error || "Worker returned no valid content");
+      if (!status.ok) {
+        throw new CompletionClassificationError(status.error || "Worker returned no valid content", isVinciGatewayTimeout(resp));
+      }
       return textOf(resp);
     }
     messages.push(resp);
@@ -252,7 +266,9 @@ async function toolLoopWorker(
   );
   recordVinciTaskCall(taskId, final, "orchestrate:worker-final");
   const finalStatus = classifyCompletionResult(final);
-  if (!finalStatus.ok) throw new Error(finalStatus.error || "Final answer returned no valid content");
+  if (!finalStatus.ok) {
+    throw new CompletionClassificationError(finalStatus.error || "Final answer returned no valid content", isVinciGatewayTimeout(final));
+  }
   return textOf(final);
 }
 
@@ -273,7 +289,9 @@ export async function runOrchestrator(
     );
     recordVinciTaskCall(taskId, response, source);
     const status = classifyCompletionResult(response);
-    if (!status.ok) throw new CompletionClassificationError(status.error || "Completion returned no valid content");
+    if (!status.ok) {
+      throw new CompletionClassificationError(status.error || "Completion returned no valid content", isVinciGatewayTimeout(response));
+    }
     return response;
   };
   const grade = async (subtask: string, result: string) => {
@@ -311,28 +329,31 @@ export async function runOrchestrator(
     if (!(error instanceof CompletionClassificationError)) throw error;
     console.warn(`Orchestrator planner returned no usable output: ${error.message}`);
   }
-  if (aborted()) return { synthesis: "", parts: [] };
+  if (aborted()) return { synthesis: "", parts: [], failures: [] };
   let subtasks = parseSubtasks(planText);
   if (subtasks.length < 2) subtasks = [task]; // simple/single → one part, still graded + synthesized
 
   onPhase?.(`Working ${subtasks.length} part${subtasks.length === 1 ? "" : "s"} (exploring the code)…`);
-  const worked = await mapLimit(subtasks, CONCURRENCY, async (st) => {
+  const worked = await mapLimit(subtasks, CONCURRENCY, async (st, i) => {
     try {
       const result = await toolLoopWorker(model, opts, task, st, tools, taskId);
       return { task: st, result };
     } catch (error) {
       console.warn(`Orchestrator worker failed for subtask "${st}": ${error instanceof Error ? error.message : String(error)}`);
-      return { task: st, result: "" };
+      const timeout = error instanceof CompletionClassificationError && error.timeout === true;
+      return { task: st, result: "", failure: { kind: "part" as const, index: i + 1, task: st, timeout } };
     }
   });
-  if (aborted()) return { synthesis: "", parts: [] };
+  // mapLimit preserves plan order even if the workers fail out of order.
+  const failures: OrchestrationFailure[] = worked.flatMap((w) => w.failure ? [w.failure] : []);
+  if (aborted()) return { synthesis: "", parts: [], failures };
 
   onPhase?.("Reviewing each result…");
   const parts: OrchestratedPart[] = await mapLimit(worked, CONCURRENCY, async (w) => {
     const { verdict, critique } = await grade(w.task, w.result);
-    return { ...w, verdict, critique };
+    return { task: w.task, result: w.result, verdict, critique };
   });
-  if (aborted()) return { synthesis: "", parts };
+  if (aborted()) return { synthesis: "", parts, failures };
 
   // Auto-escalate: any part that didn't pass review is retried on a stronger serving class
   // if one is available. Vinci manages its own knobs — and tells you. The retry is latency-bounded
@@ -357,6 +378,12 @@ export async function runOrchestrator(
         if (escalateSignal.aborted) break; // timed out mid-worker → keep the current result, don't overwrite with a partial
         const v = await grade(p.task, better);
         p.result = better;
+        // A part whose worker failed is no longer a failure once a stronger class produced it.
+        if (better.trim()) {
+          const index = parts.indexOf(p) + 1;
+          const at = failures.findIndex((failure) => failure.kind === "part" && failure.index === index);
+          if (at >= 0) failures.splice(at, 1);
+        }
         p.verdict = v.verdict;
         p.critique = v.critique;
         p.tier = stronger.name ?? stronger.id;
@@ -367,12 +394,13 @@ export async function runOrchestrator(
       stronger = nextTier(stronger, registry);
     }
   }
-  if (aborted()) return { synthesis: "", parts };
+  if (aborted()) return { synthesis: "", parts, failures };
 
   onPhase?.("Bringing it together…");
   const material = parts
     .map((p, i) => `### Part ${i + 1}: ${p.task}\n**Review:** ${p.verdict}${p.critique ? ` — ${p.critique}` : ""}\n\n${p.result}`)
     .join("\n\n");
+  let synthesis: string;
   try {
     const synth = await call(
       SYNTH_SYSTEM,
@@ -380,13 +408,59 @@ export async function runOrchestrator(
       2000,
       "orchestrate:synthesis",
     );
-    const synthesis = textOf(synth);
-    return { synthesis: noStrongerNotice ? `${noStrongerNotice}\n\n${synthesis}` : synthesis, parts };
+    synthesis = textOf(synth);
   } catch (error) {
     if (!(error instanceof CompletionClassificationError)) throw error;
-    const synthesis = "Synthesis unavailable — the reviewed parts are shown as produced.";
-    return { synthesis: noStrongerNotice ? `${noStrongerNotice}\n\n${synthesis}` : synthesis, parts };
+    failures.push({ kind: "synthesis", timeout: error.timeout === true });
+    synthesis = "Synthesis unavailable — the reviewed parts are shown as produced.";
   }
+  return { synthesis: noStrongerNotice ? `${noStrongerNotice}\n\n${synthesis}` : synthesis, parts, failures };
+}
+
+// CLI-125 customer sentences (PL-approved 2026-12-17). Text-only changes go here.
+// The charge sentence is the shared CHAT-531 constant; it is added when ANY failed part or the summary hit the
+// limit (a timed-out step is charged even when the sentence names other failures too).
+export const SPLIT_SUMMARY_FAILED = "The final summary of the split task failed, so its parts were not combined into one result.";
+export const SPLIT_SUMMARY_TIMED_OUT =
+  "The final summary of the split task failed because it hit the 120-second limit, so its parts were not combined into one result.";
+export const SPLIT_PARTS_FAILED = (label: string) => `${label} of the split task failed and produced no result.`;
+export const SPLIT_PARTS_TIMED_OUT = (label: string, several: boolean) =>
+  `${label} of the split task failed because ${several ? "they" : "it"} hit the 120-second limit and produced no result.`;
+export const SPLIT_NEXT_STEP = "Try again, or ask only for what is missing.";
+
+/** Model-facing first line and the customer sentence (receipt, print stderr, /orchestrate) for failed work. */
+export function failureNotice(failures: readonly OrchestrationFailure[]): { prefix: string; reason: string } {
+  if (!failures.length) return { prefix: "", reason: "" };
+  const synthesis = failures.find((failure) => failure.kind === "synthesis");
+  const parts = failures.filter((failure) => failure.kind === "part");
+  const clauses: string[] = [];
+  const reasons: string[] = [];
+  const anyLimit = failures.some((failure) => failure.timeout);
+  if (synthesis) {
+    clauses.push(`the final summary of this split task failed${synthesis.timeout ? " (it hit the 120-second limit)" : ""}, so the parts were not combined`);
+    reasons.push(synthesis.timeout ? SPLIT_SUMMARY_TIMED_OUT : SPLIT_SUMMARY_FAILED);
+  }
+  if (parts.length) {
+    const list = new Intl.ListFormat("en");
+    const several = parts.length > 1;
+    const label = `${several ? "Parts" : "Part"} ${list.format(parts.map((part) => String(part.index)))}`;
+    const task = several ? "" : ` ("${sanitizePlainInline(parts[0].task).replace(/\s+/g, " ").slice(0, 80)}")`;
+    const timedOut = parts.filter((part) => part.timeout);
+    const allTimedOut = timedOut.length === parts.length;
+    let timeout = "";
+    if (allTimedOut) timeout = several ? " (they hit the 120-second limit)" : " (it hit the 120-second limit)";
+    else if (timedOut.length) {
+      timeout = ` (part${timedOut.length > 1 ? "s" : ""} ${list.format(timedOut.map((part) => String(part.index)))} hit the 120-second limit)`;
+    }
+    clauses.push(`${label.toLowerCase()}${task} failed and produced no result${timeout}`);
+    reasons.push(allTimedOut ? SPLIT_PARTS_TIMED_OUT(label, several) : SPLIT_PARTS_FAILED(label));
+  }
+  if (anyLimit) reasons.push(TIMEOUT_CHARGE_SENTENCE);
+  reasons.push(SPLIT_NEXT_STEP);
+  return {
+    prefix: `NOT FINISHED: ${clauses.join("; ")}. Do not report the task as done.\n\n`,
+    reason: reasons.join(" "),
+  };
 }
 
 /** Compact, model-facing trace so the agent can act on what the orchestrator found. */
@@ -422,21 +496,27 @@ export default function (pi: ExtensionAPI) {
     promptGuidelines: ["Prefer orchestrate for multi-part work; do single-step tasks directly."],
     parameters: ORCH_PARAMS,
     async execute(_toolCallId, params, signal, _onUpdate, ctx: ExtensionContext) {
-      const details = { tool: "orchestrate" };
+      const details = { tool: "orchestrate", failures: [] as OrchestrationFailure[] };
       if (!ctx.model) return { content: [{ type: "text", text: "Orchestration unavailable: no model selected." }], details };
       const auth = await ctx.modelRegistry.getApiKeyAndHeaders(ctx.model);
       if (!auth.ok || !auth.apiKey) {
         return { content: [{ type: "text", text: "Orchestration unavailable: not signed in (run /login vinci)." }], details };
       }
+      const taskId = vinciTaskIdOf(ctx);
       const o = await runOrchestrator(
         ctx.model,
         { apiKey: auth.apiKey, headers: auth.headers, env: auth.env, signal },
         params.task,
         ctx.cwd,
         ctx.modelRegistry,
-        ctx.sessionManager.getSessionId(),
+        taskId,
       );
-      return { content: [{ type: "text", text: o.synthesis ? traceForModel(o) : "Orchestration returned nothing." }], details };
+      details.failures = o.failures;
+      const { prefix, reason } = failureNotice(o.failures);
+      if (o.failures.length) recordVinciHardStop(taskId, "orchestrate", reason);
+      else if (o.synthesis) resolveVinciHardStopBySource(taskId, "orchestrate");
+      const text = prefix + (o.synthesis ? traceForModel(o) : "Orchestration returned nothing.");
+      return { content: [{ type: "text", text }], details };
     },
   });
 
@@ -467,7 +547,7 @@ export default function (pi: ExtensionAPI) {
           registry,
           taskId,
           (msg) => ctx.ui.notify(`Taking charge - ${sanitizePlainText(msg)}`, "info"),
-        ).catch(() => ({ synthesis: "The orchestrator couldn't finish that one — mind trying again in a moment?", parts: [] as OrchestratedPart[] }));
+        ).catch((): Orchestration => ({ synthesis: "The orchestrator couldn't finish that one — mind trying again in a moment?", parts: [], failures: [] }));
         if (!result?.synthesis) return void ctx.ui.notify("Orchestration cancelled", "info");
         const markPlain = (v: Verdict) => (v === "pass" ? "pass" : v === "needs-work" ? "needs-work" : "pending");
         const breakdown = result.parts.length
@@ -481,7 +561,7 @@ export default function (pi: ExtensionAPI) {
             ]
           : [];
         return void ctx.ui.notify(
-          ["Vinci orchestrated this", sanitizePlainText(result.synthesis), ...breakdown].join("\n"),
+          [...(result.failures.length ? [failureNotice(result.failures).reason] : []), "Vinci orchestrated this", sanitizePlainText(result.synthesis), ...breakdown].join("\n"),
           "info",
         );
       }
@@ -491,7 +571,7 @@ export default function (pi: ExtensionAPI) {
         loader.onAbort = () => done(null);
         runOrchestrator(model, { ...opts, signal: loader.signal }, task, cwd, registry, taskId, (msg) => setPhase(loader, `Taking charge · ${msg}`))
           .then((o) => done(o.synthesis ? o : null))
-          .catch(() => done({ synthesis: "The orchestrator couldn't finish that one — mind trying again in a moment?", parts: [] }));
+          .catch(() => done({ synthesis: "The orchestrator couldn't finish that one — mind trying again in a moment?", parts: [], failures: [] }));
         return loader;
       });
 
@@ -502,7 +582,9 @@ export default function (pi: ExtensionAPI) {
         const border = new DynamicBorder((s: string) => theme.fg("accent", s));
         const mark = (v: Verdict) => (v === "pass" ? "✓" : v === "needs-work" ? "⚠" : "·");
         container.addChild(border);
-        container.addChild(new Text(theme.fg("accent", theme.bold("  Vinci orchestrated this")), 1, 0));
+        const title = theme.fg("accent", theme.bold("  Vinci orchestrated this"));
+        container.addChild(new Text(title, 1, 0));
+        if (result.failures.length) container.addChild(new Text(theme.fg("warning", `  ${failureNotice(result.failures).reason}`), 1, 0));
         container.addChild(new Markdown(result.synthesis, 1, 1, getMarkdownTheme()));
         if (result.parts.length) {
           container.addChild(new Text(theme.fg("dim", "  How I broke it down:"), 1, 0));

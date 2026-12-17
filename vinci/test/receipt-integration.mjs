@@ -811,6 +811,117 @@ const interruptedUnverified = taskOutcome.classifyVinciTaskState(
 );
 assert.equal(interruptedUnverified.state, "BLOCKED", "unverified interrupted work still reports BLOCKED");
 
+// CLI-125: exercise both the durable outcome and the rendered receipt.
+{
+  const stops = await loader.import(resolve(here, "../extensions/lib/hard-stop.ts"), { default: false });
+  const { WRAP_UP_TIMEOUT_SENTENCE, vinciGatewayTimeoutText } = await loader.import(
+    resolve(here, "../extensions/lib/vinci-gateway-timeout.ts"), { default: false },
+  );
+  const reason = "Part 2 of the split task failed and produced no result.";
+  const done = { ...messages.at(-1), content: [{ type: "text", text: "Done." }] };
+  const timeout = { ...done, stopReason: "error", errorCode: "timeout", errorMessage: "Interrupted", content: [] };
+  const verified = { ...verification.getVinciVerificationState(), status: "passed", summary: "18 tests passed" };
+  const input = { taskId: currentTaskId, messages: [done], changedFiles: ["auth.ts"], verification: verified };
+  stops.recordVinciHardStop(currentTaskId, "orchestrate", reason);
+  try {
+    for (const state of [emptyVerification, verified]) {
+      const outcome = taskOutcome.buildVinciTaskOutcome({ ...input, verification: state });
+      assert.equal(outcome.state, "BLOCKED");
+      assert.equal(outcome.reason, reason);
+      assert.deepEqual(outcome.hardStop, { source: "orchestrate", reason });
+      const display = receipt.remoteVerdictDisplay(outcome, { status: "VERIFIED_PASS", summary: "Passed" });
+      assert.equal(display.state, "BLOCKED");
+      assert.ok(display.reason.startsWith(reason));
+    }
+    for (const handler of handlers.agent_end) await handler({ type: "agent_end", messages: [done] }, context);
+    const stopped = widget({}, theme).render(140).join("\n");
+    assert.match(stopped, /! Stopped — needs you/);
+    assert.ok(stopped.includes(reason));
+  } finally {
+    stops.clearVinciHardStop(currentTaskId);
+  }
+
+  const wrapped = taskOutcome.buildVinciTaskOutcome({
+    ...input, messages: [timeout], verification: { ...verified, summary: "x".repeat(300) },
+  });
+  assert.equal(wrapped.state, "DONE");
+  assert.ok(wrapped.reason.endsWith(`… ${WRAP_UP_TIMEOUT_SENTENCE}`));
+  assert.ok(wrapped.reason.length <= 240);
+  assert.equal(wrapped.wrapUpInterrupted, "timeout");
+  assert.equal(taskOutcome.isVinciTaskOutcome(wrapped), true);
+  assert.equal(taskOutcome.isVinciTaskOutcome({ ...wrapped, wrapUpInterrupted: "error" }), false);
+  const uncoded = taskOutcome.buildVinciTaskOutcome({ ...input, messages: [{ ...timeout, errorCode: undefined }] });
+  assert.equal(uncoded.state, "DONE");
+  assert.equal(uncoded.reason, "18 tests passed The final wrap-up was interrupted (Interrupted), but the verified work is complete.");
+  assert.equal("wrapUpInterrupted" in uncoded, false);
+  // PL condition: the sentence only when a check ran AND passed on the current revision. A check that
+  // ran and failed, one that never ran, and one that passed before the last change each stay BLOCKED
+  // with the timeout sentence and never get WRAP_UP_TIMEOUT_SENTENCE.
+  for (const [label, state] of [
+    ["ran and failed", { ...verified, status: "failed", summary: "2 tests failed" }],
+    ["never ran", emptyVerification],
+    ["passed before the last change", { ...verified, status: "stale", summary: "18 tests passed" }],
+  ]) {
+    const row = taskOutcome.buildVinciTaskOutcome({ ...input, messages: [timeout], verification: state });
+    assert.equal(row.state, "BLOCKED", `${label}: not complete`);
+    assert.ok(!row.reason.includes(WRAP_UP_TIMEOUT_SENTENCE), `${label}: no verified-work sentence`);
+    assert.equal("wrapUpInterrupted" in row, false, `${label}: no wrap-up flag`);
+  }
+  const positive = taskOutcome.buildVinciTaskOutcome({ ...input, messages: [timeout] });
+  assert.equal(positive.state, "DONE");
+  assert.equal(positive.reason, `18 tests passed ${WRAP_UP_TIMEOUT_SENTENCE}`);
+  const unfinished = taskOutcome.buildVinciTaskOutcome({ ...input, messages: [timeout], verification: emptyVerification });
+  assert.equal(unfinished.state, "BLOCKED");
+  assert.equal(unfinished.reason, vinciGatewayTimeoutText());
+  assert.equal("wrapUpInterrupted" in unfinished, false);
+
+  for (const handler of handlers.agent_end) {
+    await handler({ type: "agent_end", messages: [...messages.slice(0, 2), timeout] }, context);
+  }
+  const rendered = widget({}, theme).render(140);
+  assert.ok(rendered.includes(`  ${WRAP_UP_TIMEOUT_SENTENCE}`));
+  assert.match(rendered.join("\n"), /✓ Done/);
+  assert.match(rendered.join("\n"), /check: npm test/);
+
+  // CLI-125 reorder proof: classifyVinciTaskState now runs the local classification beside a current
+  // remote VERIFIED_PASS. Wherever the local result alone would be BLOCKED or DONE_UNVERIFIED (or DONE
+  // without the wrap-up flag), the answer must stay the remote outcome exactly as on main. Only verified
+  // work whose wrap-up hit the limit keeps the local DONE, so the time-limit sentence is not hidden.
+  verification.resetVinciVerificationState();
+  try {
+    assert.equal(verification.recordRemoteAcceptanceVerdict({
+      jobId: "cli-125-remote", snapshotDigest: "sha256:cli-125-remote", status: "VERIFIED_PASS", summary: "Remote snapshot passed.",
+    }), true);
+    const remoteState = verification.getVinciVerificationState();
+    const remoteOnly = { state: "DONE", reason: "Remote snapshot passed." };
+    const uncodedError = { ...timeout, errorCode: undefined };
+    for (const [label, messagesForRow, state, localState] of [
+      ["unverified changed work", [done], remoteState, "DONE_UNVERIFIED"],
+      ["failed local check", [done], { ...remoteState, status: "failed", summary: "2 tests failed" }, "BLOCKED"],
+      ["uncoded provider error, unverified", [uncodedError], remoteState, "BLOCKED"],
+      ["coded timeout, unverified", [timeout], remoteState, "BLOCKED"],
+      ["coded timeout, check failed", [timeout], { ...remoteState, status: "failed", summary: "2 tests failed" }, "BLOCKED"],
+      ["coded timeout, check stale", [timeout], { ...remoteState, status: "stale", summary: "18 tests passed" }, "BLOCKED"],
+      ["uncoded error, verified", [uncodedError], { ...remoteState, status: "passed", summary: "18 tests passed" }, "DONE"],
+    ]) {
+      assert.equal(
+        taskOutcome.classifyVinciLocalTaskState(messagesForRow, ["auth.ts"], state).state,
+        localState,
+        `${label}: the local result alone`,
+      );
+      assert.deepEqual(
+        taskOutcome.classifyVinciTaskState(messagesForRow, ["auth.ts"], state),
+        remoteOnly,
+        `${label}: a remote pass still decides, exactly as on main`,
+      );
+    }
+    const kept = taskOutcome.classifyVinciTaskState([timeout], ["auth.ts"], { ...remoteState, status: "passed", summary: "18 tests passed" });
+    assert.deepEqual(kept, { state: "DONE", reason: `18 tests passed ${WRAP_UP_TIMEOUT_SENTENCE}`, wrapUpInterrupted: "timeout" });
+  } finally {
+    verification.resetVinciVerificationState();
+  }
+}
+
 // A reduced session_start context must clear the previous binding. Otherwise a later model call
 // can be silently persisted and accumulated against the task from the preceding session.
 const sessionBindingHandlers = {};

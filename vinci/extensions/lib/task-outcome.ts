@@ -39,12 +39,13 @@ import {
 } from "./verification-state.ts";
 import { vinciVerificationDisabled } from "./verification-control.ts";
 import {
+  isAcceptancePassStatus,
   isAttemptStatus,
   isVerdictStatus,
   type VerdictStatus,
 } from "./canonical-verdicts.ts";
 import { registerVeroTaskOutcomeSource } from "./vero-presentation.ts";
-import { isVinciGatewayTimeout, vinciGatewayTimeoutText } from "./vinci-gateway-timeout.ts";
+import { isVinciGatewayTimeout, vinciGatewayTimeoutText, WRAP_UP_TIMEOUT_SENTENCE } from "./vinci-gateway-timeout.ts";
 
 export const VINCI_TASK_OUTCOME_ENTRY = "vinci-task-outcome";
 export const VINCI_FALSE_COMPLETION_ENTRY = "vinci-false-completion-report";
@@ -135,6 +136,7 @@ export type VinciTaskOutcome = {
   taskId: string;
   state: VinciTaskState;
   reason: string;
+  wrapUpInterrupted?: "timeout";
   changedFiles: string[];
   verificationStatus: VinciVerificationState["status"];
   verificationCommand: string;
@@ -486,6 +488,8 @@ function latestRequestText(messages: readonly unknown[]): string | undefined {
   return undefined;
 }
 
+type TaskClassification = Pick<VinciTaskOutcome, "state" | "reason" | "wrapUpInterrupted">;
+
 export function classifyVinciLocalTaskState(
   messages: readonly unknown[],
   changedFiles: readonly string[],
@@ -494,7 +498,7 @@ export function classifyVinciLocalTaskState(
   // Total tries when auto-retries ran out on a retryable error (see BuildOutcomeInput).
   exhaustedRetryTries?: number,
   retryCancelled?: VinciRetryCancelled,
-): { state: VinciTaskState; reason: string } {
+): TaskClassification {
   if (verification.variant === "terminal-unverifiable") {
     return { state: "BLOCKED", reason: verification.summary };
   }
@@ -514,7 +518,8 @@ export function classifyVinciLocalTaskState(
   const zeroCollection = hasVinciZeroCollectionAttempt(verification);
   const verificationPassed = verification.status === "passed" && !incompleteBehavioralAttempt;
   if (last?.stopReason === "error" || last?.stopReason === "aborted") {
-    const error = isVinciGatewayTimeout(last)
+    const timeout = isVinciGatewayTimeout(last);
+    const error = timeout
       ? vinciGatewayTimeoutText()
       : typeof last.errorMessage === "string" ? last.errorMessage.trim() : "";
     // "passed" is only set while verifiedRevision === mutationRevision (any later edit flips it
@@ -522,9 +527,19 @@ export function classifyVinciLocalTaskState(
     // user BLOCKED here reads as a failed task when only the wrap-up died (observed live: a
     // provider stall after 21/21 tests passed produced a bare BLOCKED receipt).
     if (verificationPassed && changedFiles.length > 0) {
+      const summary = verification.summary || "The direct check passed.";
+      if (timeout) {
+        const room = 240 - WRAP_UP_TIMEOUT_SENTENCE.length - 1;
+        const summaryPart = summary.length > room ? `${summary.slice(0, room - 1)}…` : summary;
+        return {
+          state: "DONE",
+          reason: `${summaryPart} ${WRAP_UP_TIMEOUT_SENTENCE}`,
+          wrapUpInterrupted: "timeout",
+        };
+      }
       return {
         state: "DONE",
-        reason: `${verification.summary || "The direct check passed."} The final wrap-up was interrupted (${
+        reason: `${summary} The final wrap-up was interrupted (${
           error ? userFacingFailure(error) : "the task stopped early"
         }), but the verified work is complete.`.slice(0, 240),
       };
@@ -676,11 +691,12 @@ export function classifyVinciTaskState(
   requiredOperations = vinciRequiredOperations(messages),
   exhaustedRetryTries?: number,
   retryCancelled?: VinciRetryCancelled,
-): { state: VinciTaskState; reason: string } {
-  if (requiredOperations.length > 0) return classifyVinciLocalTaskState(messages, changedFiles, verification, requiredOperations, exhaustedRetryTries, retryCancelled);
-  const remoteVerdict = currentRemoteVerdict(verification);
-  if (remoteVerdict) return remoteVerdictOutcome(remoteVerdict);
-  return classifyVinciLocalTaskState(messages, changedFiles, verification, requiredOperations, exhaustedRetryTries, retryCancelled);
+): TaskClassification {
+  const remoteVerdict = requiredOperations.length ? undefined : currentRemoteVerdict(verification);
+  if (remoteVerdict && !isAcceptancePassStatus(remoteVerdict.status)) return remoteVerdictOutcome(remoteVerdict);
+  const local = classifyVinciLocalTaskState(messages, changedFiles, verification, requiredOperations, exhaustedRetryTries, retryCancelled);
+  // A remote pass agrees with verified work but cannot report the interrupted summary.
+  return remoteVerdict && !local.wrapUpInterrupted ? remoteVerdictOutcome(remoteVerdict) : local;
 }
 
 export function buildVinciTaskOutcome(input: BuildOutcomeInput): VinciTaskOutcome {
@@ -703,7 +719,9 @@ export function buildVinciTaskOutcome(input: BuildOutcomeInput): VinciTaskOutcom
   const hardStop = getVinciHardStop(input.taskId);
   const terminal =
     hardStop && classified.state !== "BLOCKED"
-      ? { state: "BLOCKED" as const, reason: hardStop.reason.slice(0, 240) }
+      // CLI-125: an orchestrate stop is built from fixed sentences (≤ ~320 chars) whose last one says
+      // what to do next; cutting it at 240 would drop that sentence.
+      ? { state: "BLOCKED" as const, reason: hardStop.reason.slice(0, hardStop.source === "orchestrate" ? 400 : 240) }
       : classified;
   const usageMessages = input.usageMessages ?? input.messages;
   const streamUsage = summarizeAssistantUsage(usageMessages);
@@ -724,8 +742,7 @@ export function buildVinciTaskOutcome(input: BuildOutcomeInput): VinciTaskOutcom
   return {
     schemaVersion: SCHEMA_VERSION,
     taskId: input.taskId,
-    state: terminal.state,
-    reason: terminal.reason,
+    ...terminal,
     changedFiles,
     // Not gated on the switch: these report what was actually recorded. Blanking them hid the name
     // of a check that genuinely ran and passed — the same evidence-vs-setting conflation narrowed
@@ -761,6 +778,7 @@ export function isVinciTaskOutcome(value: unknown): value is VinciTaskOutcome {
       candidate.state === "WAITING" ||
       candidate.state === "BLOCKED") &&
     typeof candidate.reason === "string" &&
+    (candidate.wrapUpInterrupted === undefined || candidate.wrapUpInterrupted === "timeout") &&
     (candidate.gitCheckpointDecline === undefined ||
       (decline?.note === GIT_CHECKPOINT_DECLINE_NOTE &&
         typeof decline.count === "number" && Number.isSafeInteger(decline.count) && decline.count > 0)) &&
