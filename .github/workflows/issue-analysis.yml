@@ -52,6 +52,7 @@ concurrency:
 jobs:
   authorize:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     outputs:
       should_run: ${{ steps.verify.outputs.should_run }}
       extra_instructions: ${{ steps.verify.outputs.extra_instructions }}
