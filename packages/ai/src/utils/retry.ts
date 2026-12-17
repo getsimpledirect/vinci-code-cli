@@ -104,6 +104,8 @@ const RETRYABLE_PROVIDER_ERROR_PATTERN = buildProviderErrorPattern([
  */
 export function isRetryableAssistantError(message: AssistantMessage): boolean {
 	if (message.stopReason !== "error" || !message.errorMessage) return false;
+	// [vinci] CLI-120: Retrying after the gateway's 120 s limit repeats the long request and can incur another charge.
+	if (message.provider === "vinci" && message.errorCode === "timeout") return false;
 	const errorMessage = message.errorMessage;
 	if (NON_RETRYABLE_PROVIDER_LIMIT_ERROR_PATTERN.test(errorMessage)) return false;
 	// [vinci] Keep auth, payment-required, and refusal errors terminal despite transient gateway wording.

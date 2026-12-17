@@ -99,3 +99,8 @@ vinci/extensions/lib/vero-presentation.js
 vinci/extensions/lib/vero-presentation.js.map
 vinci/extensions/lib/vero-presentation.d.ts
 vinci/extensions/lib/vero-presentation.d.ts.map
+# CLI-120: the gateway-timeout text and check (imported by the coding-agent interactive and print modes).
+vinci/extensions/lib/vinci-gateway-timeout.js
+vinci/extensions/lib/vinci-gateway-timeout.js.map
+vinci/extensions/lib/vinci-gateway-timeout.d.ts
+vinci/extensions/lib/vinci-gateway-timeout.d.ts.map

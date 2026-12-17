@@ -98,13 +98,16 @@ async function waitForRetry(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
-export async function withRetry<T extends { stopReason?: string; errorMessage?: string }>(fn: () => Promise<T>, signal?: AbortSignal, tries = 5): Promise<T> {
+export async function withRetry<T extends { stopReason?: string; errorMessage?: string; errorCode?: string; provider?: string }>(fn: () => Promise<T>, signal?: AbortSignal, tries = 5): Promise<T> {
   let last: unknown;
   for (let i = 0; i < tries; i++) {
     if (signal?.aborted) throw new Error("aborted");
     try {
       const result = await fn();
       if (result.stopReason === "aborted") return result;
+      // CLI-120: the gateway's own 120 s limit (code "timeout") is never resent: the same long request
+      // would likely time out again, and every attempt is charged for what it streamed.
+      if (result.stopReason === "error" && result.provider === "vinci" && result.errorCode === "timeout") return result;
       // Check if result is error-shaped (stopReason="error") — if so, trigger a retry.
       if (result.stopReason === "error" && i < tries - 1) {
         last = new Error(result.errorMessage || `Completion ${result.stopReason}`);

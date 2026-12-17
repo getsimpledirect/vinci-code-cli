@@ -1,8 +1,10 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { OAuthCredentials, OAuthLoginCallbacks } from "@earendil-works/pi-ai/compat";
+import { RESUME_PROMPT } from "./lib/grader.ts";
 import { VINCI_MODEL_NAMES } from "./lib/model-catalogue.ts";
 import { setVinciConnection } from "./lib/ui-state.ts";
 import { canonicalVinciClass } from "./lib/vinci-class.ts";
+import { isVinciGatewayTimeout } from "./lib/vinci-gateway-timeout.ts";
 import { VINCI_BILLING_URL, VINCI_GATEWAY_BASE_URL, VINCI_PLATFORM_BASE_URL } from "./vinci-links.ts";
 
 /**
@@ -29,6 +31,8 @@ const SAFE_TASK_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 const MAX_RETRY_AFTER_MS = 300_000;
 const MAX_IN_FLIGHT_RETRIES = 3;
 const MAX_TOTAL_402_RETRIES = 10;
+const CONTINUE_SMALLER_STEPS =
+  "Your previous step was cut off by the 120-second limit before it finished. Work in smaller steps now: split large writes or edits into several smaller ones.";
 const TERMINAL_BILLING_CODES = new Set(["balance_exhausted", "payment_failed", "free_daily_cap", "request_too_large"]);
 
 const sleep = (ms: number, signal?: AbortSignal): Promise<void> => {
@@ -288,6 +292,7 @@ export default function (pi: ExtensionAPI) {
   let affordabilityRetryAttempted = false;
   let inFlightRetryCount = 0;
   let total402RetryCount = 0;
+  let timeoutResume: "awaiting-input" | "next-request" | undefined;
 
   pi.registerProvider("vinci", {
     name: "Vinci (SimpleDirect)",
@@ -360,7 +365,23 @@ export default function (pi: ExtensionAPI) {
     pending402RetryAfterMs = vinciRetryAfterMs(undefined, retryAfter);
   });
 
+  pi.on("session_start", () => {
+    timeoutResume = undefined;
+  });
+
+  pi.on("agent_end", (event) => {
+    const last = event.messages.filter((message) => message.role === "assistant").at(-1);
+    timeoutResume = !event.willRetry && last && isVinciGatewayTimeout(last) ? "awaiting-input" : undefined;
+  });
+
+  pi.on("input", (event) => {
+    timeoutResume = timeoutResume === "awaiting-input" && RESUME_PROMPT.test(event.text) ? "next-request" : undefined;
+  });
+
   pi.on("before_provider_request", async (event, ctx) => {
+    // Consume before any await or early return so a retry cannot inherit the instruction.
+    const smallerSteps = timeoutResume === "next-request";
+    timeoutResume = undefined;
     // A transport failure without a response must not inherit a previous call's status/header.
     pendingResponseStatus = undefined;
     pending402RetryAfterMs = undefined;
@@ -379,9 +400,31 @@ export default function (pi: ExtensionAPI) {
     }
     if (typeof event.payload !== "object" || event.payload === null) return;
     const original = event.payload as Record<string, unknown>;
-    const payload = typeof original.model === "string"
+    let payload = typeof original.model === "string"
       ? { ...original, model: canonicalVinciClass(original.model) }
       : original;
+    // CLI-120: the first request after a typed continue that follows the gateway's 120 s timeout
+    // carries one instruction line, in this outgoing payload only (never stored); max_tokens unchanged.
+    // It goes at the END, on the last user message (the typed continue): the system prompt and the
+    // earlier messages stay byte-identical, so the prompt-cache prefix still hits. No extra system
+    // message: some served chat templates reject a system message that is not first.
+    if (smallerSteps && Array.isArray(payload.messages)) {
+      const messages: unknown[] = [...payload.messages];
+      for (let index = messages.length - 1; index >= 0; index--) {
+        const message = messages[index];
+        if (!message || typeof message !== "object" || (message as { role?: unknown }).role !== "user") continue;
+        const content = (message as { content?: unknown }).content;
+        if (typeof content === "string") {
+          messages[index] = { ...message, content: `${content}\n\n${CONTINUE_SMALLER_STEPS}` };
+        } else if (Array.isArray(content)) {
+          messages[index] = { ...message, content: [...content, { type: "text", text: CONTINUE_SMALLER_STEPS }] };
+        } else {
+          break;
+        }
+        payload = { ...payload, messages };
+        break;
+      }
+    }
     if (affordableTokenLimit === undefined) return payload === original ? undefined : payload;
     const currentMaxTokens = payload.max_tokens;
     const maxTokens = affordableTokenLimit;

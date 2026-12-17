@@ -493,7 +493,10 @@ export const stream: StreamFunction<"openai-completions", OpenAICompletionsOptio
 				delete (block as { streamIndex?: number }).streamIndex;
 			}
 			output.stopReason = options?.signal?.aborted ? "aborted" : "error";
-			output.errorMessage = formatProviderError(normalizeProviderError(error));
+			// [vinci] Preserve the provider code independently of the displayed error.
+			const normalized = normalizeProviderError(error);
+			output.errorMessage = formatProviderError(normalized);
+			if (normalized.code) output.errorCode = normalized.code;
 			// Some providers via OpenRouter give additional information in this field.
 			// normalizeProviderError already stringifies the parsed body (error.error)
 			// into errorMessage, so only append the raw metadata when it is not already
