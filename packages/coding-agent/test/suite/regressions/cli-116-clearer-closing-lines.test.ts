@@ -16,7 +16,7 @@ import { resetVinciVerificationState } from "../../../../../vinci/extensions/lib
 import guard from "../../../../../vinci/extensions/vinci-guard.ts";
 import receipt from "../../../../../vinci/extensions/vinci-receipt.ts";
 import scope from "../../../../../vinci/extensions/vinci-scope.ts";
-import { questionCheckReport } from "../../../../../vinci/extensions/vinci-verification.ts";
+import verification, { questionCheckReport } from "../../../../../vinci/extensions/vinci-verification.ts";
 import { initTheme, type Theme, theme } from "../../../src/modes/interactive/theme/theme.ts";
 
 const tempDirs: string[] = [];
@@ -313,6 +313,62 @@ describe("CLI-116: the closing line after a held step", () => {
 	])("removes control and invisible characters and keeps the words (held: %s)", (vinciBlocked, line) => {
 		const command = "rm \u001b[31mred\u0007\u202e.txt";
 		expect(reasons([call("b1", command), result("b1", "no \u001b]0;title\u0007way", vinciBlocked)])).toEqual([line]);
+	});
+
+	it("explains the hidden exit code under the answer to a question", async () => {
+		const f = createInteractiveFixture([verification], () => undefined);
+		await f.type("Why is the addition test failing?");
+		await f.callBash("b1", "npm test | head", "Expected 5, received -1");
+		const shown = await f.answer("The test fails because add subtracts.");
+		expect(shown).toBe(
+			"The test fails because add subtracts.\n\nThe project’s check (npm test | head) ran through a pipe, which hides its exit code, so I can’t confirm whether it passes. I haven’t changed anything.",
+		);
+		expect(shown).not.toContain("didn’t give a result I could confirm");
+		expect(shown).not.toContain("later commands can hide");
+	});
+
+	it("does not call a compound check piped under the answer to a question", async () => {
+		const f = createInteractiveFixture([verification], () => undefined);
+		await f.type("Why is the addition test failing?");
+		await f.callBash("b1", "npm test; echo done", "Expected 5, received -1");
+		const shown = await f.answer("The test fails because add subtracts.");
+		expect(shown).toBe(
+			"The test fails because add subtracts.\n\nThe project’s check (npm test; echo done) ran together with other commands, which can hide its exit code, so I can’t confirm whether it passes. I haven’t changed anything.",
+		);
+		expect(shown).not.toContain("pipe");
+	});
+
+	it("keeps the original question report for an inconclusive direct check", async () => {
+		const f = createInteractiveFixture([verification], () => undefined);
+		await f.type("Why is the addition test failing?");
+		await f.callBash("b1", "npm test", "Command timed out", true);
+		expect(await f.answer("The runner timed out.")).toBe(
+			"The runner timed out.\n\nThe project’s check (npm test) didn’t give a result I could confirm, so I can’t say whether it passes. I haven’t changed anything.",
+		);
+	});
+
+	it.each(["npm test | head", "npm test"])("reports a stale check after edits and recovery (%s)", async (command) => {
+		const f = createInteractiveFixture([verification], () => undefined);
+		await f.type("Fix the addition function.");
+		await f.callTool("w1", "write", { path: "sub/tracked.js", content: "export const add = (a, b) => a + b;" });
+		const piped = command === "npm test | head";
+		await f.callBash("b1", command, piped ? "Running tests" : "Command timed out", !piped);
+		// Exhaust both recovery turns without supplying new evidence.
+		await f.answer("I edited add.");
+		await f.answer("I edited add.");
+		const shown = await f.answer("I edited add.");
+		if (piped) {
+			expect(shown).toContain(
+				"My changes are in your files, but the project’s check (npm test | head) ran through a pipe, which hides its exit code, so I couldn’t prove they work — don’t treat this as done.",
+			);
+			expect(shown).not.toContain("couldn’t run");
+			expect(shown).not.toContain("What the check last reported");
+			expect(shown).not.toContain("later commands can hide");
+		} else {
+			expect(shown).toContain(
+				"My changes are in your files, but I couldn’t run the project’s check to prove they work — don’t treat this as done.",
+			);
+		}
 	});
 
 	it("masks the command and folder in the line about the project's check, and keeps its wording", () => {

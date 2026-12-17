@@ -1787,6 +1787,16 @@ function recoveryMessage(
     : `I haven’t changed anything yet — running ${check}${directory} to see where things stand.`;
 }
 
+export const UNPROVABLE_CHECK_SUMMARY =
+  "A piped or compound check cannot prove success because later commands can hide its exit code.";
+
+// CLI-116: why a piped or compound check proved nothing, in words for the user.
+function hiddenExitCodeReason(command: string): string {
+  return /(^|[^|])\|(?!\|)/.test(command)
+    ? "ran through a pipe, which hides its exit code"
+    : "ran together with other commands, which can hide its exit code";
+}
+
 // CLI-112 (#360): a question the scope extension keeps read-only (it blocks edits for it), answered
 // with no change made. The check is reported under the model's answer; nothing is repaired.
 export function questionCheckReport(
@@ -1797,6 +1807,9 @@ export function questionCheckReport(
   sessionCwd: string,
 ): string {
   const check = `The project’s check${command ? ` (${shortCommand(command)})${commandDirectorySuffix(commandCwd, sessionCwd)}` : ""}`;
+  if (status === "stale" && summary === UNPROVABLE_CHECK_SUMMARY) {
+    return `${check} ${hiddenExitCodeReason(command)}, so I can’t confirm whether it passes. I haven’t changed anything.`;
+  }
   if (status === "stale") return `${check} didn’t give a result I could confirm, so I can’t say whether it passes. I haven’t changed anything.`;
   const evidence = summary ? ` What the check last reported: ${redactSecrets(summary)}` : "";
   return `${check} is not passing; I haven’t changed anything.${evidence}`;
@@ -1818,7 +1831,8 @@ function blockedMessage(
   madeChanges: boolean,
   includeRemedy = true,
 ): string {
-  const evidence = summary ? ` What the check last reported: ${redactSecrets(summary)}` : "";
+  const piped = status === "stale" && summary === UNPROVABLE_CHECK_SUMMARY;
+  const evidence = summary && !piped ? ` What the check last reported: ${redactSecrets(summary)}` : "";
   const directory = commandDirectorySuffix(commandCwd, sessionCwd);
   if (status === "failed" && !command) {
     const remedy = includeRemedy ? " To move forward, tell me more about what you want, or say “try again”." : "";
@@ -1839,10 +1853,12 @@ function blockedMessage(
       `pass as things stand — this looks like a pre-existing failure rather than something I did.${remedy}${evidence}`
     );
   }
-  const stateLine =
-    status === "stale"
-      ? `My changes are in your files, but I couldn’t run the project’s check${command ? ` (${shortCommand(command)})${directory}` : ""} to prove they work — don’t treat this as done.`
-      : `My changes are in your files, but the project’s check${command ? ` (${shortCommand(command)})${directory}` : ""} still doesn’t pass, and my attempts to fix that didn’t get it there.`;
+  const check = `the project’s check${command ? ` (${shortCommand(command)})${directory}` : ""}`;
+  const stateLine = piped
+    ? `My changes are in your files, but ${check} ${hiddenExitCodeReason(command)}, so I couldn’t prove they work — don’t treat this as done.`
+    : status === "stale"
+      ? `My changes are in your files, but I couldn’t run ${check} to prove they work — don’t treat this as done.`
+      : `My changes are in your files, but ${check} still doesn’t pass, and my attempts to fix that didn’t get it there.`;
   const remedy = includeRemedy ? " To move forward, tell me more about what you expected, or say “try again”." : "";
   return (
     `Blocked: I have to stop here — I couldn’t confirm this works. ${stateLine} ` +
@@ -2852,7 +2868,7 @@ export default function (pi: ExtensionAPI) {
       !outputFailed &&
       !noTestEvidence;
     const summary = unprovable
-      ? "A piped or compound check cannot prove success because later commands can hide its exit code."
+      ? UNPROVABLE_CHECK_SUMMARY
       : noTestEvidence
         ? "The test command ran without executing any tests."
       : verificationSummary(output, failed ? "The check returned a failure." : "The direct check passed.", !failed);
@@ -3096,6 +3112,9 @@ export default function (pi: ExtensionAPI) {
       state.status === "failed" ? "failed" : "stale";
     const recoveryCommand = state.requiredCommand || state.command;
     const recoverySummary = state.summary;
+    // A filtered attempt is recorded separately from the command available for replay.
+    const piped = recoveryStatus === "stale" && recoverySummary === UNPROVABLE_CHECK_SUMMARY;
+    const reportCommand = piped ? state.behavioralAttemptCommand || recoveryCommand : recoveryCommand;
     const recoveryAttempts = state.recoveryAttempts;
     // An edit that never applied (failed, no check command): the model's text describes a change that is
     // not there, so that closure still stands alone (CLI-112 rule 1). Every other closure keeps the answer.
@@ -3194,8 +3213,8 @@ export default function (pi: ExtensionAPI) {
       const foreign = stop.source === "other" && stop.reason;
       const foreignHasRemedy = Boolean(foreign && /\bType continue\b/i.test(stop.reason));
       const closure = foreign
-        ? `${blockedMessage(recoveryStatus, recoveryCommand, "", state.commandCwd, ctx.cwd, state.mutationRevision > 0, !foreignHasRemedy)}\n\nWhy I stopped: ${stop.reason}`
-        : blockedMessage(recoveryStatus, recoveryCommand, recoverySummary, state.commandCwd, ctx.cwd, state.mutationRevision > 0);
+        ? `${blockedMessage(recoveryStatus, reportCommand, piped ? recoverySummary : "", state.commandCwd, ctx.cwd, state.mutationRevision > 0, !foreignHasRemedy)}\n\nWhy I stopped: ${stop.reason}`
+        : blockedMessage(recoveryStatus, reportCommand, recoverySummary, state.commandCwd, ctx.cwd, state.mutationRevision > 0);
       const blocked = replaceAssistantText(event.message, withAnswer(closure));
       const annotated = await maybeAnnotateDeviation(
         blocked,
@@ -3212,7 +3231,7 @@ export default function (pi: ExtensionAPI) {
       const blocked = replaceAssistantText(
         event.message,
         withAnswer(
-          blockedMessage(recoveryStatus, recoveryCommand, recoverySummary, state.commandCwd, ctx.cwd, state.mutationRevision > 0),
+          blockedMessage(recoveryStatus, reportCommand, recoverySummary, state.commandCwd, ctx.cwd, state.mutationRevision > 0),
         ),
       );
       const annotated = await maybeAnnotateDeviation(
@@ -3235,7 +3254,7 @@ export default function (pi: ExtensionAPI) {
       setVinciQuestionAnswered(currentRequestText(ctx) ?? "");
       const report = questionCheckReport(
         recoveryStatus,
-        recoveryCommand || state.behavioralAttemptCommand,
+        reportCommand || state.behavioralAttemptCommand,
         recoverySummary,
         state.commandCwd,
         ctx.cwd,
