@@ -399,6 +399,8 @@ export interface AssistantMessage {
 	usage: Usage;
 	stopReason: StopReason;
 	errorMessage?: string;
+	// [vinci] Machine-readable provider error code for retry decisions.
+	errorCode?: string;
 	timestamp: number; // Unix timestamp in milliseconds
 }
 

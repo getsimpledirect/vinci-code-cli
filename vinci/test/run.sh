@@ -370,6 +370,7 @@ run_group check-secrets-patterns node --test "${ROOT}/scripts/check-secrets.test
 run_group release-bookkeeping node --test "${ROOT}/scripts/check-commit-message.test.mjs" "${ROOT}/vinci/scripts/prepare-release.test.mjs"
 run_group install-guard-integration node "${ROOT}/vinci/test/install-guard-integration.mjs"
 run_group priority-integration node "${ROOT}/vinci/test/priority-integration.mjs"
+run_group cli-120-timeout-retry-integration node "${ROOT}/vinci/test/cli-120-timeout-retry-integration.mjs"
 run_group update-integration node "${ROOT}/vinci/test/update-integration.mjs"
 run_group release-manifest-cas node "${ROOT}/vinci/test/release-manifest-cas.mjs"
 run_group release-candidate-gates node --test "${ROOT}/vinci/test/release-candidate-gates.mjs"

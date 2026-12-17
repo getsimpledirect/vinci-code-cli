@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { fauxAssistantMessage, registerFauxProvider } from "@earendil-works/pi-ai/compat";
+import { fauxAssistantMessage, fauxToolCall, registerFauxProvider } from "@earendil-works/pi-ai/compat";
 import { createJiti } from "jiti/static";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -97,6 +97,76 @@ try {
 	assert.equal(result.synthesis, "single synthesis");
 } finally {
 	plannerFaux.unregister();
+}
+
+// CLI-120: the Vinci gateway's own 120 s limit (provider "vinci", errorCode "timeout") is never resent,
+// on any orchestrator call; every other error keeps today's 5 tries. The gateway sentence is the real one.
+const GATEWAY_TIMEOUT = "The request exceeded the 120 second limit. Use a shorter max_tokens or retry later.";
+const gatewayError = (coded, provider = "vinci") => ({
+	stopReason: "error",
+	provider,
+	errorMessage: GATEWAY_TIMEOUT,
+	...(coded ? { errorCode: "timeout" } : {}),
+});
+for (const [name, result, expected] of [
+	["coded Vinci timeout", gatewayError(true), 1],
+	["uncoded Vinci error", gatewayError(false), 5],
+	["timeout code from another provider", gatewayError(true, "openai"), 5],
+]) {
+	let calls = 0;
+	const returned = await orchestrate.withRetry(async () => {
+		calls++;
+		return result;
+	});
+	assert.equal(returned.stopReason, "error");
+	assert.equal(calls, expected, `withRetry, ${name}: expected ${expected} calls, got ${calls}`);
+}
+
+// The worker's forced final answer (after its exploration steps run out) takes the same rule.
+for (const [coded, expectedFinals] of [
+	[true, 1],
+	[false, 5],
+]) {
+	const counts = { planner: 0, worker: 0, final: 0, grader: 0, synth: 0 };
+	const step = (context) => {
+		const system = context.systemPrompt ?? "";
+		if (system.startsWith("You are Vinci's planner")) return counts.planner++, fauxAssistantMessage("  \n");
+		if (system.includes("out of exploration steps")) {
+			counts.final++;
+			return {
+				...fauxAssistantMessage(""),
+				stopReason: "error",
+				errorMessage: GATEWAY_TIMEOUT,
+				...(coded ? { errorCode: "timeout" } : {}),
+			};
+		}
+		if (system.startsWith("You are one focused sub-agent")) {
+			counts.worker++;
+			return fauxAssistantMessage([fauxToolCall("ls", { path: "." })], { stopReason: "toolUse" });
+		}
+		if (system.startsWith("You are a strict reviewer")) return counts.grader++, fauxAssistantMessage("PASS\nok");
+		return counts.synth++, fauxAssistantMessage("synthesis");
+	};
+	const finalFaux = registerFauxProvider({ api: `faux:orchestrate-final-${coded}`, provider: "vinci", models: [{ id: "forte" }] });
+	try {
+		finalFaux.setResponses(Array.from({ length: 40 }, () => step));
+		await orchestrate.runOrchestrator(
+			finalFaux.getModel("forte"),
+			{ apiKey: "faux-key" },
+			"Exhaust the worker's exploration steps",
+			resolve(here, "../.."),
+			{ find: () => undefined },
+			`orchestrate-final-${coded}`,
+		);
+		assert.equal(counts.worker, 4, "the worker must use all four exploration steps first");
+		assert.equal(
+			counts.final,
+			expectedFinals,
+			`worker final, ${coded ? "coded" : "uncoded"}: expected ${expectedFinals} calls, got ${counts.final}`,
+		);
+	} finally {
+		finalFaux.unregister();
+	}
 }
 
 console.log("orchestrate-integration: completion degradation checks passed");
