@@ -338,6 +338,17 @@ describe("CLI-116: the closing line after a held step", () => {
 		expect(shown).not.toContain("pipe");
 	});
 
+	it("does not call an '||' fallback a pipe under the answer to a question", async () => {
+		const f = createInteractiveFixture([verification], () => undefined);
+		await f.type("Why is the addition test failing?");
+		await f.callBash("b1", "npm test || true", "Expected 5, received -1");
+		const shown = await f.answer("The test fails because add subtracts.");
+		expect(shown).toBe(
+			"The test fails because add subtracts.\n\nThe project’s check (npm test || true) ran together with other commands, which can hide its exit code, so I can’t confirm whether it passes. I haven’t changed anything.",
+		);
+		expect(shown).not.toContain("pipe");
+	});
+
 	it("keeps the original question report for an inconclusive direct check", async () => {
 		const f = createInteractiveFixture([verification], () => undefined);
 		await f.type("Why is the addition test failing?");
