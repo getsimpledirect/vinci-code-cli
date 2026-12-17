@@ -44,6 +44,7 @@ import {
   type VerdictStatus,
 } from "./canonical-verdicts.ts";
 import { registerVeroTaskOutcomeSource } from "./vero-presentation.ts";
+import { isVinciGatewayTimeout, vinciGatewayTimeoutText } from "./vinci-gateway-timeout.ts";
 
 export const VINCI_TASK_OUTCOME_ENTRY = "vinci-task-outcome";
 export const VINCI_FALSE_COMPLETION_ENTRY = "vinci-false-completion-report";
@@ -190,6 +191,7 @@ type MessageLike = {
   model?: unknown;
   responseModel?: unknown;
   stopReason?: unknown;
+  errorCode?: unknown;
   errorMessage?: unknown;
   usage?: UsageLike;
 };
@@ -512,7 +514,9 @@ export function classifyVinciLocalTaskState(
   const zeroCollection = hasVinciZeroCollectionAttempt(verification);
   const verificationPassed = verification.status === "passed" && !incompleteBehavioralAttempt;
   if (last?.stopReason === "error" || last?.stopReason === "aborted") {
-    const error = typeof last.errorMessage === "string" ? last.errorMessage.trim() : "";
+    const error = isVinciGatewayTimeout(last)
+      ? vinciGatewayTimeoutText()
+      : typeof last.errorMessage === "string" ? last.errorMessage.trim() : "";
     // "passed" is only set while verifiedRevision === mutationRevision (any later edit flips it
     // to stale), so verified changed work interrupted at the very end is complete — telling the
     // user BLOCKED here reads as a failed task when only the wrap-up died (observed live: a

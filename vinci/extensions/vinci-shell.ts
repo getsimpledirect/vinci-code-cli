@@ -36,6 +36,7 @@ import { containsVerificationCommand } from "./vinci-verification.ts";
 import { getVeroPresentation } from "./lib/vero-state.ts";
 import { vinciCarriesOperations, vinciRequiredOperations, type VinciRequiredOperation } from "./lib/required-operations.ts";
 import { getVinciTaskOutcome } from "./lib/task-outcome.ts";
+import { isVinciGatewayTimeout, vinciGatewayTimeoutText } from "./lib/vinci-gateway-timeout.ts";
 
 export const VINCI_PULSE_FRAMES = ["·", "•", "●", "•"] as const;
 const ASCII_PULSE_FRAMES = [".", "o", "*", "o"] as const;
@@ -455,7 +456,10 @@ export default function (pi: ExtensionAPI) {
     if (message.stopReason === "error") {
       const error = message.errorMessage || "The provider could not complete this activity.";
       const provider = message.provider || ctx?.model?.provider;
-      providerBlocker = { provider, reason: formatVinciRecoveryMessage(error, provider) };
+      providerBlocker = {
+        provider,
+        reason: isVinciGatewayTimeout(message) ? vinciGatewayTimeoutText() : formatVinciRecoveryMessage(error, provider),
+      };
       publishRecovery();
       if (getVinciRecoveryGuidance(error, provider).kind === "authentication") setVinciConnection("reconnect");
       return;

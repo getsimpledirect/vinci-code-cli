@@ -2,6 +2,10 @@ import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { getOverflowPatterns, isContextOverflow } from "@earendil-works/pi-ai";
 import { Container, Markdown, type MarkdownTheme, Spacer, Text } from "@earendil-works/pi-tui";
 import { vinciPlainPresentation } from "../../../../../../vinci/extensions/lib/cli-presentation.ts";
+import {
+	isVinciGatewayTimeout,
+	vinciGatewayTimeoutText,
+} from "../../../../../../vinci/extensions/lib/vinci-gateway-timeout.ts";
 import { formatVinciRecoveryMessage, getVinciRecoveryGuidance } from "../../../core/auth-guidance.ts";
 import { vinciMaskSecrets } from "../../../core/vinci-mask-secrets.ts";
 import { VinciIncrementalMasker } from "../../../core/vinci-stream-mask.ts";
@@ -24,7 +28,7 @@ function vinciErrorText(text: string): string {
 	return vinciMaskSecrets(vinciStripControlText(text));
 }
 function vinciCalmsOverflow(message: AssistantMessage): boolean {
-	if (!VINCI || !message.errorMessage) return false;
+	if (!VINCI || !message.errorMessage || isVinciGatewayTimeout(message)) return false;
 	// isContextOverflow covers the canonical stopReason==="error" case (the exact condition the
 	// auto-recovery keys on). The extra checks catch an aborted-mid-overflow turn and the underscore
 	// form our own gateway returns ("context_length_exceeded: 400: …").
@@ -39,7 +43,9 @@ function vinciCalmsOverflow(message: AssistantMessage): boolean {
 export function vinciFriendlyError(
 	errorMessage?: string,
 	vinci = VINCI,
+	message?: { provider?: string; errorCode?: string },
 ): { text: string; tone: "muted" | "warning" } | null {
+	if (vinci && message && isVinciGatewayTimeout(message)) return { text: vinciGatewayTimeoutText(), tone: "warning" };
 	if (!vinci || !errorMessage) return null;
 	const m = errorMessage;
 	const recovery = getVinciRecoveryGuidance(m);
@@ -297,7 +303,7 @@ export class AssistantMessageComponent extends Container {
 					0,
 				),
 			);
-		} else if (!hasToolCalls) {
+		} else if (!hasToolCalls || (VINCI && isVinciGatewayTimeout(message))) {
 			if (vinciCalmsOverflow(message)) {
 				// Recoverable context overflow — a calm, muted line instead of the raw 400.
 				this.contentContainer.addChild(new Spacer(1));
@@ -310,7 +316,7 @@ export class AssistantMessageComponent extends Container {
 				this.contentContainer.addChild(new Spacer(1));
 				this.contentContainer.addChild(new Text(vinciErrorLine(abortMessage, "muted"), this.outputPad, 0));
 			} else if (message.stopReason === "error") {
-				const friendly = vinciFriendlyError(message.errorMessage);
+				const friendly = vinciFriendlyError(message.errorMessage, VINCI, message);
 				this.contentContainer.addChild(new Spacer(1));
 				if (friendly) {
 					this.contentContainer.addChild(

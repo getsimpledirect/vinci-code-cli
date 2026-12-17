@@ -8,6 +8,10 @@
 
 import { writeSync } from "node:fs";
 import type { AssistantMessage, ImageContent } from "@earendil-works/pi-ai";
+import {
+	isVinciGatewayTimeout,
+	vinciGatewayTimeoutText,
+} from "../../../../vinci/extensions/lib/vinci-gateway-timeout.ts";
 import type { AgentSessionRuntime } from "../core/agent-session-runtime.ts";
 import { emitSessionBeforeExitEvent } from "../core/extensions/runner.ts";
 import { flushRawStdout, writeRawStdout } from "../core/output-guard.ts";
@@ -231,7 +235,9 @@ export function printModeExitCode({
 	deferredCapAbort = false,
 }: {
 	mode: "text" | "json";
-	lastMessage: { role?: string; stopReason?: string; errorMessage?: string } | undefined;
+	lastMessage:
+		| { role?: string; stopReason?: string; errorMessage?: string; provider?: string; errorCode?: string }
+		| undefined;
 	submitted: string[];
 	headlessExitHint?: number;
 	deferredCapAbort?: boolean;
@@ -254,7 +260,13 @@ export function printModeExitCode({
 		};
 	}
 	if (lastMessage.stopReason === "error") {
-		return { exitCode: 1, emitText: false, message: lastMessage.errorMessage || "Request error" };
+		return {
+			exitCode: 1,
+			emitText: false,
+			message: isVinciGatewayTimeout(lastMessage)
+				? vinciGatewayTimeoutText()
+				: lastMessage.errorMessage || "Request error",
+		};
 	}
 	if (lastMessage.stopReason === "aborted") {
 		return {
