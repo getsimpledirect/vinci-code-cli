@@ -185,12 +185,13 @@ export default function (pi: ExtensionAPI) {
   let branch: string | undefined;
   let frame = 0;
 
-  // /thinking — let the user trade speed for depth. Vinci Forte (GLM 5.2) has three usable levels:
-  // Quick disables reasoning entirely (~instant first token), Balanced is the thoughtful default, Deep
-  // spends the most on hard problems. (GLM collapses low/medium/high into one, so we expose exactly
-  // these three; the gateway honors the choice — see the reasoning_effort plumbing.)
+  // /thinking — let the user trade speed for depth. Quick sends reasoning_effort "none" (the
+  // "medium" level, see thinkingLevelMap in vinci-provider.ts): a class that can switch thinking off
+  // does so; Forte cannot, and the gateway runs it at its lowest level, billed as usual (CLI-121).
+  // Auto takes whichever class the server picks. Balanced = "high", the default; Deep = "xhigh".
+  // CLI-122: the Quick text must stay true for every class, so it promises the minimum, not "off".
   const THINKING_CHOICES: ReadonlyArray<{ level: ThinkingLevel; name: string; blurb: string }> = [
-    { level: "medium", name: "Quick", blurb: "answers right away — skips deep thinking (fastest)" },
+    { level: "medium", name: "Quick", blurb: "thinks as little as the model allows — fastest answers" },
     { level: "high", name: "Balanced", blurb: "thinks first, then answers — the default" },
     { level: "xhigh", name: "Deep", blurb: "maximum reasoning for hard problems (slowest)" },
   ];
