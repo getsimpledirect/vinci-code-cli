@@ -19,6 +19,7 @@ jobs:
     # Trunk's own gates are `vinci-tests` and `PR Gate`.
     if: github.event_name != 'pull_request' || github.head_ref != 'vinci'
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - name: Checkout
         uses: actions/checkout@v4

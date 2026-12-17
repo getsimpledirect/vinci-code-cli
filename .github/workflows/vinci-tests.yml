@@ -73,6 +73,7 @@ jobs:
   # matrix below.
   check:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
         with:
@@ -152,6 +153,7 @@ jobs:
   # flipping it required is a branch-protection decision.
   upstream-suite:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -167,6 +169,7 @@ jobs:
 
   sandbox-macos:
     runs-on: macos-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -187,6 +190,7 @@ jobs:
   offline-shard:
     # Pinned: ubuntu-26.04 lacks the bwrap-userns-restrict AppArmor profile the Bubblewrap step loads (#244).
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     strategy:
       matrix:
         # A DRAFT pull request runs the Node 24 leg only; every other event
@@ -271,6 +275,7 @@ jobs:
   # Keep the required names and the draft's missing (therefore pending) Node 22 context.
   offline:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     needs: [offline-shard]
     if: always()
     strategy:
