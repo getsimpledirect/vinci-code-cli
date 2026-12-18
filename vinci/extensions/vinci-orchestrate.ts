@@ -16,7 +16,7 @@
  *
  * Additive: no core edits. Reuses Pi's resolved auth for the Vinci provider.
  */
-import { classifyCompletionResult, complete, type UserMessage } from "@earendil-works/pi-ai/compat";
+import { classifyCompletionResult, complete, isRetryableAssistantError, type UserMessage } from "@earendil-works/pi-ai/compat";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
   BorderedLoader,
@@ -31,8 +31,10 @@ import { Container, Markdown, matchesKey, Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { sanitizePlainInline, sanitizePlainText, vinciPlainPresentation } from "./lib/cli-presentation.ts";
 import { canonicalVinciClass } from "./lib/vinci-class.ts";
+import { displaySafeText } from "./lib/secrets.ts";
 import { recordVinciHardStop, resolveVinciHardStopBySource, vinciTaskIdOf } from "./lib/hard-stop.ts";
 import { isVinciGatewayTimeout, TIMEOUT_CHARGE_SENTENCE } from "./lib/vinci-gateway-timeout.ts";
+import { vinciBudgetBlockedMessage } from "./vinci-provider.ts";
 import {
   installVinciUsageAccumulator,
   recordVinciTaskCall,
@@ -100,6 +102,36 @@ async function waitForRetry(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
+type ErrorShaped = { stopReason?: string; errorMessage?: string; errorCode?: string; provider?: string };
+
+// CLI-124: a request refused for a reason that a resend cannot change: no credit, a bad key, or a
+// refused request. Codes only as standalone numbers, as in pi-ai's retry classifier.
+const REFUSED_REQUEST = /(?<![=\w.-])(?:400|401|403|404|413|422)(?![\w.-])|invalid_api_key|\brefusal\b/i;
+const OTHER_PROVIDER_NO_CREDIT = /(?<![=\w.-])402(?![\w.-])|insufficient_quota|quota exceeded|out of budget|billing/i;
+
+/**
+ * CLI-124: the customer-facing reason when this error-shaped result can never succeed on a resend,
+ * else undefined. A transient error (rate limit, 5xx, capacity, network: pi-ai's own retry classifier)
+ * and the gateway's 120 s timeout are never final here. Vinci's billing refusals use the same rule and
+ * wording as the main loop (vinciBudgetBlockedMessage), so an in-flight-budget or affordability 402
+ * still waits and retries as before. An unknown error also keeps its retries.
+ */
+export function finalErrorReason(result: ErrorShaped, taskId = ""): string | undefined {
+  if (result.stopReason !== "error" || !result.errorMessage) return undefined;
+  if (isVinciGatewayTimeout(result as never)) return undefined;
+  if (isRetryableAssistantError(result as never)) return undefined;
+  const message = result.errorMessage;
+  if (result.provider === "vinci") {
+    // Not on Vinci's own retryable "max_tokens=402; please retry": the main loop's helper matches any 402.
+    const numeric402 = /\b402\b/.test(message);
+    const budget = vinciBudgetBlockedMessage(message, taskId);
+    if (budget && (!numeric402 || /(?<![=\w.-])402(?![\w.-])/.test(message))) return budget;
+  } else if (OTHER_PROVIDER_NO_CREDIT.test(message)) {
+    return SPLIT_REFUSED(message);
+  }
+  return REFUSED_REQUEST.test(message) ? SPLIT_REFUSED(message) : undefined;
+}
+
 export async function withRetry<T extends { stopReason?: string; errorMessage?: string; errorCode?: string; provider?: string }>(fn: () => Promise<T>, signal?: AbortSignal, tries = 5): Promise<T> {
   let last: unknown;
   for (let i = 0; i < tries; i++) {
@@ -110,6 +142,8 @@ export async function withRetry<T extends { stopReason?: string; errorMessage?: 
       // CLI-120: the gateway's own 120 s limit (code "timeout") is never resent: the same long request
       // would likely time out again, and every attempt is charged for what it streamed.
       if (result.stopReason === "error" && result.provider === "vinci" && result.errorCode === "timeout") return result;
+      // CLI-124: no credit or a refused request: a resend cannot succeed, it only delays the real message.
+      if (finalErrorReason(result) !== undefined) return result;
       // Check if result is error-shaped (stopReason="error") — if so, trigger a retry.
       if (result.stopReason === "error" && i < tries - 1) {
         last = new Error(result.errorMessage || `Completion ${result.stopReason}`);
@@ -131,10 +165,18 @@ export async function withRetry<T extends { stopReason?: string; errorMessage?: 
 async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T, i: number) => Promise<R>): Promise<R[]> {
   const out: R[] = new Array(items.length);
   let next = 0;
+  // CLI-124: once one item throws, the other lanes start no new item (a final refusal must not be
+  // followed by more calls); items already running finish on their own.
+  let failed = false;
   const worker = async () => {
-    while (next < items.length) {
+    while (!failed && next < items.length) {
       const i = next++;
-      out[i] = await fn(items[i], i);
+      try {
+        out[i] = await fn(items[i], i);
+      } catch (error) {
+        failed = true;
+        throw error;
+      }
     }
   };
   await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
@@ -186,6 +228,22 @@ class CompletionClassificationError extends Error {
     this.timeout = timeout;
   }
 }
+
+/** CLI-124: a final refusal (no credit, refused request). It ends the whole split task: no later call can succeed. */
+export class OrchestrationStoppedError extends Error {
+  readonly reason: string;
+
+  constructor(reason: string) {
+    super(reason);
+    this.reason = reason;
+  }
+}
+
+/** Throw OrchestrationStoppedError when this response is a final refusal; otherwise do nothing. */
+function stopOnFinalError(result: ErrorShaped, taskId: string): void {
+  const reason = finalErrorReason(result, taskId);
+  if (reason !== undefined) throw new OrchestrationStoppedError(reason);
+}
 // The retry worker runs a full multi-step tool loop, so it gets a longer budget than a single-call
 // guard (loopbreak's 9s) — enough for legit exploration, but still bounding a slow route.
 const ESCALATE_TIMEOUT_MS = 45000;
@@ -232,6 +290,7 @@ async function toolLoopWorker(
       opts.signal,
     );
     recordVinciTaskCall(taskId, resp, "orchestrate:worker");
+    stopOnFinalError(resp, taskId);
     // biome-ignore lint/suspicious/noExplicitAny: content is a discriminated union; we filter toolCalls.
     const calls = (resp.content as any[]).filter((c) => c.type === "toolCall");
     if (calls.length === 0 || resp.stopReason === "error" || resp.stopReason === "aborted") {
@@ -265,6 +324,7 @@ async function toolLoopWorker(
     opts.signal,
   );
   recordVinciTaskCall(taskId, final, "orchestrate:worker-final");
+  stopOnFinalError(final, taskId);
   const finalStatus = classifyCompletionResult(final);
   if (!finalStatus.ok) {
     throw new CompletionClassificationError(finalStatus.error || "Final answer returned no valid content", isVinciGatewayTimeout(final));
@@ -288,6 +348,7 @@ export async function runOrchestrator(
       opts.signal,
     );
     recordVinciTaskCall(taskId, response, source);
+    stopOnFinalError(response, taskId);
     const status = classifyCompletionResult(response);
     if (!status.ok) {
       throw new CompletionClassificationError(status.error || "Completion returned no valid content", isVinciGatewayTimeout(response));
@@ -339,6 +400,7 @@ export async function runOrchestrator(
       const result = await toolLoopWorker(model, opts, task, st, tools, taskId);
       return { task: st, result };
     } catch (error) {
+      if (error instanceof OrchestrationStoppedError) throw error;
       console.warn(`Orchestrator worker failed for subtask "${st}": ${error instanceof Error ? error.message : String(error)}`);
       const timeout = error instanceof CompletionClassificationError && error.timeout === true;
       return { task: st, result: "", failure: { kind: "part" as const, index: i + 1, task: st, timeout } };
@@ -388,7 +450,8 @@ export async function runOrchestrator(
         p.critique = v.critique;
         p.tier = stronger.name ?? stronger.id;
         if (v.verdict === "pass") break; // good enough — stop climbing
-      } catch {
+      } catch (error) {
+        if (error instanceof OrchestrationStoppedError) throw error;
         break; // this tier isn't serving (dormant) or timed out — keep the current result
       }
       stronger = nextTier(stronger, registry);
@@ -427,6 +490,15 @@ export const SPLIT_PARTS_FAILED = (label: string) => `${label} of the split task
 export const SPLIT_PARTS_TIMED_OUT = (label: string, several: boolean) =>
   `${label} of the split task failed because ${several ? "they" : "it"} hit the 120-second limit and produced no result.`;
 export const SPLIT_NEXT_STEP = "Try again, or ask only for what is missing.";
+// CLI-124 (PL-approved 2026-12-18): a refused request that is not a Vinci billing refusal (those keep the main
+// loop's text). The provider's text is shown with secrets masked and control characters and line breaks removed,
+// and only then cut to 240 characters; nothing left → the sentence ends at "refused.".
+export const SPLIT_REFUSED = (message: string) => {
+  const shown = displaySafeText(message).replace(/\s+/g, " ").trim().slice(0, 240).trim();
+  return shown
+    ? `The split task stopped because the request was refused: ${shown}`
+    : "The split task stopped because the request was refused.";
+};
 
 /** Model-facing first line and the customer sentence (receipt, print stderr, /orchestrate) for failed work. */
 export function failureNotice(failures: readonly OrchestrationFailure[]): { prefix: string; reason: string } {
@@ -463,6 +535,13 @@ export function failureNotice(failures: readonly OrchestrationFailure[]): { pref
   };
 }
 
+/** /orchestrate's text when the run threw: a final refusal shows its own message (CLI-124), anything else the generic line. */
+function orchestrationErrorText(error: unknown): string {
+  return error instanceof OrchestrationStoppedError
+    ? error.reason
+    : "The orchestrator couldn't finish that one — mind trying again in a moment?";
+}
+
 /** Compact, model-facing trace so the agent can act on what the orchestrator found. */
 function traceForModel(o: Orchestration): string {
   const trace = o.parts
@@ -496,21 +575,31 @@ export default function (pi: ExtensionAPI) {
     promptGuidelines: ["Prefer orchestrate for multi-part work; do single-step tasks directly."],
     parameters: ORCH_PARAMS,
     async execute(_toolCallId, params, signal, _onUpdate, ctx: ExtensionContext) {
-      const details = { tool: "orchestrate", failures: [] as OrchestrationFailure[] };
+      const details: { tool: string; failures: OrchestrationFailure[]; stopped?: string } = { tool: "orchestrate", failures: [] };
       if (!ctx.model) return { content: [{ type: "text", text: "Orchestration unavailable: no model selected." }], details };
       const auth = await ctx.modelRegistry.getApiKeyAndHeaders(ctx.model);
       if (!auth.ok || !auth.apiKey) {
         return { content: [{ type: "text", text: "Orchestration unavailable: not signed in (run /login vinci)." }], details };
       }
       const taskId = vinciTaskIdOf(ctx);
-      const o = await runOrchestrator(
-        ctx.model,
-        { apiKey: auth.apiKey, headers: auth.headers, env: auth.env, signal },
-        params.task,
-        ctx.cwd,
-        ctx.modelRegistry,
-        taskId,
-      );
+      let o: Orchestration;
+      try {
+        o = await runOrchestrator(
+          ctx.model,
+          { apiKey: auth.apiKey, headers: auth.headers, env: auth.env, signal },
+          params.task,
+          ctx.cwd,
+          ctx.modelRegistry,
+          taskId,
+        );
+      } catch (error) {
+        if (!(error instanceof OrchestrationStoppedError)) throw error;
+        // CLI-124: stop at the first final refusal, with its own message, and never report it as done.
+        details.stopped = error.reason;
+        recordVinciHardStop(taskId, "orchestrate", error.reason);
+        const text = `NOT FINISHED: the split task stopped after a request was refused; it cannot succeed by retrying. Do not report the task as done.\n\n${error.reason}`;
+        return { content: [{ type: "text", text }], details };
+      }
       details.failures = o.failures;
       const { prefix, reason } = failureNotice(o.failures);
       if (o.failures.length) recordVinciHardStop(taskId, "orchestrate", reason);
@@ -547,7 +636,7 @@ export default function (pi: ExtensionAPI) {
           registry,
           taskId,
           (msg) => ctx.ui.notify(`Taking charge - ${sanitizePlainText(msg)}`, "info"),
-        ).catch((): Orchestration => ({ synthesis: "The orchestrator couldn't finish that one — mind trying again in a moment?", parts: [], failures: [] }));
+        ).catch((error): Orchestration => ({ synthesis: orchestrationErrorText(error), parts: [], failures: [] }));
         if (!result?.synthesis) return void ctx.ui.notify("Orchestration cancelled", "info");
         const markPlain = (v: Verdict) => (v === "pass" ? "pass" : v === "needs-work" ? "needs-work" : "pending");
         const breakdown = result.parts.length
@@ -571,7 +660,7 @@ export default function (pi: ExtensionAPI) {
         loader.onAbort = () => done(null);
         runOrchestrator(model, { ...opts, signal: loader.signal }, task, cwd, registry, taskId, (msg) => setPhase(loader, `Taking charge · ${msg}`))
           .then((o) => done(o.synthesis ? o : null))
-          .catch(() => done({ synthesis: "The orchestrator couldn't finish that one — mind trying again in a moment?", parts: [], failures: [] }));
+          .catch((error) => done({ synthesis: orchestrationErrorText(error), parts: [], failures: [] }));
         return loader;
       });
 
