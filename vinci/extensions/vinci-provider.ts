@@ -374,8 +374,23 @@ export default function (pi: ExtensionAPI) {
     timeoutResume = !event.willRetry && last && isVinciGatewayTimeout(last) ? "awaiting-input" : undefined;
   });
 
-  pi.on("input", (event) => {
-    timeoutResume = timeoutResume === "awaiting-input" && RESUME_PROMPT.test(event.text) ? "next-request" : undefined;
+  pi.on("input", (event, ctx) => {
+    const pending = timeoutResume === "awaiting-input";
+    timeoutResume = undefined;
+    if (!RESUME_PROMPT.test(event.text)) return;
+    if (!pending) {
+      // After a restart only the last message on this branch can arm a continuation.
+      try {
+        const last = ctx.sessionManager.getBranch()
+          .filter((entry) => entry.type === "message")
+          .map((entry) => entry.message)
+          .at(-1);
+        if (last?.role !== "assistant" || !isVinciGatewayTimeout(last)) return;
+      } catch {
+        return;
+      }
+    }
+    timeoutResume = "next-request";
   });
 
   pi.on("before_provider_request", async (event, ctx) => {

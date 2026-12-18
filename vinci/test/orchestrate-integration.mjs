@@ -60,6 +60,10 @@ try {
 	);
 	assert.equal(result.parts.length, 2);
 	assert.equal(result.parts[0].result, "");
+	assert.deepEqual(result.failures, [
+		{ kind: "part", index: 1, task: "Empty worker part", timeout: false },
+		{ kind: "synthesis", timeout: false },
+	]);
 	assert.deepEqual(
 		{ verdict: result.parts[0].verdict, critique: result.parts[0].critique },
 		{ verdict: "needs-work", critique: "grader returned no usable output" },
@@ -95,6 +99,7 @@ try {
 	assert.equal(result.parts.length, 1);
 	assert.equal(result.parts[0].task, "Use the original task");
 	assert.equal(result.synthesis, "single synthesis");
+	assert.deepEqual(result.failures, []);
 } finally {
 	plannerFaux.unregister();
 }
@@ -167,6 +172,85 @@ for (const [coded, expectedFinals] of [
 	} finally {
 		finalFaux.unregister();
 	}
+}
+
+// CLI-125: exercise the registered tool and the registry seen by the receipt.
+const stops = await loader.import(resolve(here, "../extensions/lib/hard-stop.ts"), { default: false });
+const toolFaux = registerFauxProvider({ api: "faux:orchestrate-tool", provider: "vinci", models: [{ id: "forte" }] });
+const taskId = "orchestrate-tool-test";
+try {
+	let tool;
+	orchestrate.default({
+		registerTool(definition) { tool = definition; },
+		registerCommand() {},
+	});
+	const ctx = {
+		cwd: resolve(here, "../.."),
+		model: toolFaux.getModel("forte"),
+		modelRegistry: {
+			getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "faux-key" }),
+			find: () => undefined,
+		},
+		sessionManager: { getSessionId: () => taskId },
+	};
+	const timeout = (coded = true) => ({ ...fauxAssistantMessage(""), ...gatewayError(coded) });
+	const run = async (workers = ["first", "second"], synthesis = "combined") => {
+		const responses = [
+			workers.map((_, index) => `${index + 1}. Task ${index + 1}`).join("\n"),
+			...workers,
+			...workers.map(() => "PASS"),
+			...(Array.isArray(synthesis) ? synthesis : [synthesis]),
+		];
+		toolFaux.setResponses(responses.map((response) => typeof response === "string" ? fauxAssistantMessage(response) : response));
+		return tool.execute("split", { task: "Complete the parts" }, undefined, undefined, ctx);
+	};
+	const success = await run();
+	assert.doesNotMatch(success.content[0].text, /NOT FINISHED/);
+	assert.deepEqual(success.details, { tool: "orchestrate", failures: [] });
+	assert.equal(stops.getVinciHardStop(taskId), undefined);
+
+	for (const coded of [true, false]) {
+		// Uncoded gateway errors retain the existing five attempts.
+		const result = await run(undefined, Array.from({ length: coded ? 1 : 5 }, () => timeout(coded)));
+		assert.ok(result.content[0].text.startsWith(
+			`NOT FINISHED: the final summary of this split task failed${coded ? " (it hit the 120-second limit)" : ""}, so the parts were not combined. Do not report the task as done.\n\n`,
+		));
+		assert.deepEqual(result.details.failures, [{ kind: "synthesis", timeout: coded }]);
+		const stop = stops.getVinciHardStop(taskId);
+		assert.equal(stop.source, "orchestrate");
+		assert.equal(stop.reason, coded
+			? "The final summary of the split task failed because it hit the 120-second limit, so its parts were not combined into one result. What was used up to that point is charged. Try again, or ask only for what is missing."
+			: "The final summary of the split task failed, so its parts were not combined into one result. Try again, or ask only for what is missing.");
+		assert.equal(stops.resolveVinciHardStopByFinalization(ctx, "git commit -m done"), false);
+		await run();
+		assert.equal(stops.getVinciHardStop(taskId), undefined);
+	}
+
+	const worker = await run(["first", timeout()]);
+	assert.ok(worker.content[0].text.startsWith('NOT FINISHED: part 2 ("Task 2") failed and produced no result (it hit the 120-second limit). Do not report the task as done.\n\ncombined'));
+	assert.deepEqual(worker.details.failures, [{ kind: "part", index: 2, task: "Task 2", timeout: true }]);
+	assert.equal(stops.getVinciHardStop(taskId).source, "orchestrate");
+	assert.equal(stops.getVinciHardStop(taskId).reason, "Part 2 of the split task failed because it hit the 120-second limit and produced no result. What was used up to that point is charged. Try again, or ask only for what is missing.");
+	await run();
+
+	const both = await run(["first", timeout(), "  "], "  ");
+	assert.match(both.content[0].text, /^NOT FINISHED: the final summary .*parts 2 and 3 failed .*Do not report the task as done\.\n\n/);
+	// Part 2 timed out, part 3 did not: no limit clause, but the timed-out part was charged, so the charge
+	// sentence appears (lead ruling n1 → b); each added sentence once, at the end.
+	assert.equal(stops.getVinciHardStop(taskId).reason, "The final summary of the split task failed, so its parts were not combined into one result. Parts 2 and 3 of the split task failed and produced no result. What was used up to that point is charged. Try again, or ask only for what is missing.");
+	await run();
+
+	const allTimedOut = await run([timeout(), timeout()]);
+	assert.deepEqual(allTimedOut.details.failures.map((failure) => failure.timeout), [true, true]);
+	assert.equal(stops.getVinciHardStop(taskId).reason, "Parts 1 and 2 of the split task failed because they hit the 120-second limit and produced no result. What was used up to that point is charged. Try again, or ask only for what is missing.");
+	await run();
+
+	stops.recordVinciHardStop(taskId, "latch", "Frozen");
+	await run();
+	assert.equal(stops.getVinciHardStop(taskId).source, "latch");
+} finally {
+	stops.clearVinciHardStop(taskId);
+	toolFaux.unregister();
 }
 
 console.log("orchestrate-integration: completion degradation checks passed");

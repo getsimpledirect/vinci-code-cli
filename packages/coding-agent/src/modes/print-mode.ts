@@ -8,9 +8,11 @@
 
 import { writeSync } from "node:fs";
 import type { AssistantMessage, ImageContent } from "@earendil-works/pi-ai";
+// [vinci] Print-mode recovery instructions depend on session persistence.
 import {
 	isVinciGatewayTimeout,
-	vinciGatewayTimeoutText,
+	vinciGatewayTimeoutPrintText,
+	vinciWrapUpTimeoutPrintText,
 } from "../../../../vinci/extensions/lib/vinci-gateway-timeout.ts";
 import type { AgentSessionRuntime } from "../core/agent-session-runtime.ts";
 import { emitSessionBeforeExitEvent } from "../core/extensions/runner.ts";
@@ -210,6 +212,8 @@ export interface PrintModeOptions {
 	initialMessage?: string;
 	/** Images to attach to the initial message */
 	initialImages?: ImageContent[];
+	/** [vinci] Session selection permits resuming with a bare -c. */
+	continueCommand?: boolean;
 }
 
 /**
@@ -232,6 +236,10 @@ export function printModeExitCode({
 	lastMessage,
 	submitted,
 	headlessExitHint,
+	// [vinci] Terminal notices shared by text and JSON.
+	closingNotice,
+	continueCommand = false,
+	verifiedWrapUpTimeout = false,
 	deferredCapAbort = false,
 }: {
 	mode: "text" | "json";
@@ -240,6 +248,11 @@ export function printModeExitCode({
 		| undefined;
 	submitted: string[];
 	headlessExitHint?: number;
+	// [vinci]
+	closingNotice?: string;
+	continueCommand?: boolean;
+	/** [vinci] The recorded outcome is DONE: the work was verified before the wrap-up hit the limit. */
+	verifiedWrapUpTimeout?: boolean;
 	deferredCapAbort?: boolean;
 }): { exitCode: number; emitText: boolean; message?: string } {
 	if (lastMessage?.role !== "assistant") {
@@ -264,7 +277,9 @@ export function printModeExitCode({
 			exitCode: 1,
 			emitText: false,
 			message: isVinciGatewayTimeout(lastMessage)
-				? vinciGatewayTimeoutText()
+				? verifiedWrapUpTimeout
+					? vinciWrapUpTimeoutPrintText() // [vinci] verified work is complete: no "wasn't finished", no command
+					: vinciGatewayTimeoutPrintText(continueCommand) // [vinci]
 				: lastMessage.errorMessage || "Request error",
 		};
 	}
@@ -284,7 +299,36 @@ export function printModeExitCode({
 			message: "Warning: the response was cut off at the output limit and is incomplete.",
 		};
 	}
-	return { exitCode: headlessExitHint ?? 0, emitText: mode === "text" };
+	// [vinci] Preserve assistant stdout even when the outcome contradicts its closing claim.
+	return {
+		exitCode: headlessExitHint ?? 0,
+		emitText: mode === "text",
+		...(headlessExitHint === 3 && closingNotice ? { message: closingNotice } : {}),
+	};
+}
+
+/**
+ * [vinci] The task outcome recorded for THIS run: a "vinci-task-outcome" custom entry that comes after the
+ * last message entry on the branch (the receipt appends it at agent_end, after the final assistant
+ * message). An outcome before that message belongs to an earlier run of a resumed session, and is
+ * never used (it could name a failure this run did not have).
+ */
+export function latestRunOutcome(
+	branch: readonly { type?: string; customType?: string; data?: unknown }[],
+): Partial<{ state: string; hardStop: { source: string }; reason: string; wrapUpInterrupted: string }> | undefined {
+	for (let index = branch.length - 1; index >= 0; index--) {
+		const entry = branch[index];
+		if (entry?.type === "message") return undefined;
+		if (entry?.type === "custom" && entry.customType === "vinci-task-outcome") {
+			return entry.data as Partial<{
+				state: string;
+				hardStop: { source: string };
+				reason: string;
+				wrapUpInterrupted: string;
+			}>;
+		}
+	}
+	return undefined;
 }
 
 export async function runPrintMode(runtimeHost: AgentSessionRuntime, options: PrintModeOptions): Promise<number> {
@@ -551,8 +595,33 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntime, options: Pr
 			// always-0 while text mode was fixed; printModeExitCode is unit-tested for both modes.
 			const headlessExitHint = session.extensionRunner?.getHeadlessExitHint();
 			deferredCapAbort = session.extensionRunner?.isDeferredCapAbort?.() ?? false;
+			// [vinci] The latest outcome on this branch explains a blocked orchestration (CLI-125) or a
+			// verified run whose wrap-up hit the 120-second limit.
+			let closingNotice: string | undefined;
+			let verifiedWrapUpTimeout = false;
+			if (lastMessage?.role === "assistant") {
+				const data = latestRunOutcome(session.sessionManager.getBranch?.() ?? []);
+				if (
+					headlessExitHint === 3 &&
+					lastMessage.stopReason === "stop" &&
+					data?.state === "BLOCKED" &&
+					data.hardStop?.source === "orchestrate" &&
+					typeof data.reason === "string"
+				) {
+					closingNotice = data.reason;
+				}
+				verifiedWrapUpTimeout =
+					lastMessage.stopReason === "error" && data?.state === "DONE" && data.wrapUpInterrupted === "timeout";
+			}
 			const decision = printModeExitCode({
 				mode,
+				// [vinci] Check the active session again after any runtime rebind.
+				closingNotice,
+				verifiedWrapUpTimeout,
+				continueCommand:
+					options.continueCommand &&
+					session.sessionManager.isPersisted?.() &&
+					session.sessionManager.usesDefaultSessionDir?.(),
 				lastMessage,
 				submitted,
 				headlessExitHint,

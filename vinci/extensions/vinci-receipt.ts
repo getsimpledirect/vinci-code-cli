@@ -17,6 +17,7 @@ import {
   type RemoteIssuedAcceptanceVerdict,
 } from "./lib/verification-state.ts";
 import { vinciVerificationDisabled } from "./lib/verification-control.ts";
+import { WRAP_UP_TIMEOUT_SENTENCE } from "./lib/vinci-gateway-timeout.ts";
 import { getVinciCrewStatus } from "./lib/crew-status.ts";
 import { VINCI_BILLING_URL } from "./vinci-links.ts";
 import { closeCompletedQaAllowance } from "./lib/qa-allowance.ts";
@@ -166,6 +167,9 @@ function receiptWidget(outcome: Readonly<VinciTaskOutcome>, remoteVerdict?: Para
       return [
         truncateToWidth(head, width, theme.fg("dim", "…")),
         ...(partial ? wrapIndented(theme.fg("warning", `  ${partial}`), "muted") : []),
+        ...(displayState === "DONE" && outcome.wrapUpInterrupted === "timeout"
+          ? wrapIndented(theme.fg("warning", `  ${WRAP_UP_TIMEOUT_SENTENCE}`), "muted")
+          : []),
         ...wrapIndented(detail, "muted"),
         ...wrapIndented(usage, "dim"),
         ...(billing ? wrapIndented(billing, "dim") : []),
