@@ -253,4 +253,104 @@ try {
 	toolFaux.unregister();
 }
 
+// CLI-124: a request that cannot succeed on a resend (no credit, refused) is sent once; outages keep retrying.
+const BALANCE_402 = '402: {"error":{"code":"balance_exhausted","message":"Your Vinci balance is exhausted."}}';
+const IN_FLIGHT_402 = '402: {"error":{"code":"in_flight_budget_exhausted","message":"Other requests hold your remaining credit."}}';
+const AFFORD_402 = "402 You requested up to 1200 tokens, but can only afford 300";
+const refusedError = (errorMessage, provider = "vinci") => ({ stopReason: "error", provider, errorMessage });
+for (const [name, result, expected] of [
+	["Vinci balance exhausted (402)", refusedError(BALANCE_402), 1],
+	["Vinci 402 without a code", refusedError("402 Payment Required"), 1],
+	["invalid key (401)", refusedError("401 invalid_api_key"), 1],
+	["forbidden (403)", refusedError("403 Forbidden"), 1],
+	["bad request (400)", refusedError("400 Bad Request: messages is malformed"), 1],
+	["another provider without quota", refusedError("429 insufficient_quota", "openai"), 1],
+	// Positive controls: these keep today's retries (2 tries here, to keep the backoff short).
+	["Vinci in-flight budget (402, waits for other requests)", refusedError(IN_FLIGHT_402), 2],
+	["Vinci affordability (402, can be met later)", refusedError(AFFORD_402), 2],
+	["rate limit (429)", refusedError("429 Too Many Requests"), 2],
+	["outage (503)", refusedError("503 Service Unavailable"), 2],
+	["Vinci capacity", refusedError("Vinci is at capacity right now"), 2],
+	["connection refused", refusedError("connect ECONNREFUSED: connection refused"), 2],
+	["Vinci's own max_tokens=402 message", refusedError("max_tokens=402; please retry"), 2],
+	["unknown error", refusedError("something unexpected happened"), 2],
+	["no message", { stopReason: "error", provider: "vinci" }, 2],
+]) {
+	let calls = 0;
+	const returned = await orchestrate.withRetry(async () => {
+		calls++;
+		return result;
+	}, undefined, 2);
+	assert.equal(returned.stopReason, "error");
+	assert.equal(calls, expected, `withRetry, ${name}: expected ${expected} calls, got ${calls}`);
+}
+assert.match(
+	orchestrate.finalErrorReason(refusedError(BALANCE_402), "task-1"),
+	/^BLOCKED: budget — Vinci credits are exhausted\. Review or restore credits at \S+\.$/,
+	"a Vinci no-credit refusal keeps the main loop's own message",
+);
+assert.equal(
+	orchestrate.finalErrorReason(refusedError("403 Forbidden: this key cannot use forte")),
+	"The split task stopped because the request was refused: 403 Forbidden: this key cannot use forte",
+);
+assert.equal(orchestrate.finalErrorReason({ ...gatewayError(true) }), undefined, "the coded 120 s timeout stays a CLI-120 case");
+// PL conditions on the provider's text: secrets masked BEFORE the 240-character cut, control characters and
+// line breaks removed, and an empty remainder ends the sentence at "refused.".
+const KEY = `sk-${"A1b2C3d4E5f6G7h8".repeat(3)}`;
+const keyed = orchestrate.SPLIT_REFUSED(`403 Forbidden: key ${KEY} may not use this model`);
+assert.ok(!keyed.includes(KEY) && !keyed.includes(KEY.slice(3, 23)), `the key must be masked: ${keyed}`);
+assert.match(keyed, /^The split task stopped because the request was refused: 403 Forbidden: key \S+ may not use this model$/);
+// A key that straddles character 240 is masked before the cut, so no part of it shows.
+const straddle = orchestrate.SPLIT_REFUSED(`403 ${"x".repeat(225)} ${KEY}`);
+assert.ok(!straddle.includes(KEY.slice(0, 8)), `a key cut at 240 must not show its start: ${straddle}`);
+const cleaned = orchestrate.SPLIT_REFUSED("403 Forbidden\r\n\x1b[31mred\x1b[0m\x07 and\ttabbed");
+assert.equal(cleaned, "The split task stopped because the request was refused: 403 Forbidden red and tabbed");
+assert.equal(orchestrate.SPLIT_REFUSED("\x1b[2J\r\n\x07  "), "The split task stopped because the request was refused.");
+assert.ok(orchestrate.SPLIT_REFUSED(`400 ${"y".repeat(500)}`).length <= "The split task stopped because the request was refused: ".length + 240);
+
+// The whole split task stops at the first final refusal: no other part, review or summary is sent,
+// the task is not reported as done, and the customer sees the refusal's own message.
+const stopFaux = registerFauxProvider({ api: "faux:orchestrate-stop", provider: "vinci", models: [{ id: "forte" }] });
+const stopTaskId = "orchestrate-stop-test";
+try {
+	let tool;
+	orchestrate.default({ registerTool(definition) { tool = definition; }, registerCommand() {} });
+	const ctx = {
+		cwd: resolve(here, "../.."),
+		model: stopFaux.getModel("forte"),
+		modelRegistry: { getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "faux-key" }), find: () => undefined },
+		sessionManager: { getSessionId: () => stopTaskId },
+	};
+	const refused = (message) => ({ ...fauxAssistantMessage(""), ...refusedError(message) });
+	for (const [name, plan, workers, expected] of [
+		// planner refused: nothing else is sent (old code: 5 planner tries, then a part, its review and the summary)
+		["planner", refused(BALANCE_402), [], { planner: 1, worker: 0, grader: 0, synth: 0 }],
+		// 3 parts, 2 at a time: part 1 refused, part 2 (already running) finishes, part 3 never starts; no review, no summary
+		["worker", fauxAssistantMessage("1. Task 1\n2. Task 2\n3. Task 3"), [refused(BALANCE_402), fauxAssistantMessage("second")], { planner: 1, worker: 2, grader: 0, synth: 0 }],
+	]) {
+		const counts = { planner: 0, worker: 0, grader: 0, synth: 0 };
+		const step = (context) => {
+			const system = context.systemPrompt ?? "";
+			if (system.startsWith("You are Vinci's planner")) return counts.planner++, plan;
+			if (system.startsWith("You are one focused sub-agent")) return workers[counts.worker++] ?? fauxAssistantMessage("third");
+			if (system.startsWith("You are a strict reviewer")) return counts.grader++, fauxAssistantMessage("PASS\nok");
+			return counts.synth++, fauxAssistantMessage("synthesis");
+		};
+		stopFaux.setResponses(Array.from({ length: 30 }, () => step));
+		const result = await tool.execute("split", { task: "Complete the parts" }, undefined, undefined, ctx);
+		await new Promise((settle) => setTimeout(settle, 100)); // let a part that was already running finish
+		assert.deepEqual(counts, expected, `${name} refusal: model calls ${JSON.stringify(counts)}`);
+		assert.ok(result.content[0].text.startsWith("NOT FINISHED: the split task stopped after a request was refused"), `${name}: ${result.content[0].text}`);
+		assert.match(result.content[0].text, /BLOCKED: budget — Vinci credits are exhausted\./);
+		assert.match(result.details.stopped, /^BLOCKED: budget — Vinci credits are exhausted\./);
+		const stop = stops.getVinciHardStop(stopTaskId);
+		assert.equal(stop.source, "orchestrate");
+		assert.equal(stop.reason, result.details.stopped);
+		stops.clearVinciHardStop(stopTaskId);
+	}
+} finally {
+	stops.clearVinciHardStop(stopTaskId);
+	stopFaux.unregister();
+}
+
 console.log("orchestrate-integration: completion degradation checks passed");
