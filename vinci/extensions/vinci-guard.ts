@@ -1828,7 +1828,7 @@ export function interpreterWriteTargets(command: string, depth = 0): string[] {
 }
 
 const CHANGES_FILES = /^(?:mv|cp|touch|mkdir|ln|tee|dd|install|truncate|rename|shred|unlink|rmdir|chmod|chown|patch|rsync)$/;
-const GIT_CHANGES = /^(?:add|am|apply|checkout|cherry-pick|clean|commit|merge|mv|pull|rebase|reset|restore|revert|rm|switch)$/;
+const GIT_CHANGES = /^(?:add|am|apply|checkout|cherry-pick|clean|commit|merge|mv|pull|push|rebase|reset|restore|revert|rm|switch)$/;
 // Inline code that changes files other than through open/writeFile, which interpreterWriteTargets reads.
 const INLINE_CHANGES: Record<InterpreterKind, RegExp> = {
   python: /\b(?:os\.(?:rename|renames|replace|remove|unlink|mkdir|makedirs|rmdir|removedirs|truncate|link|symlink|chmod|system)|shutil\.(?:copy\w*|move|rmtree)|\w*\.?(?:write_text|write_bytes|unlink|touch|mkdir|rmdir))\s*\(/,
@@ -1862,7 +1862,8 @@ export function shellCommandChangesFiles(command: string): boolean {
     while (words[index]?.startsWith("-")) index += /^-[Cc]$/.test(words[index]) ? 2 : 1;
     const action = words[index] ?? "";
     if (action === "stash") return !/^(?:list|show)$/.test(words[index + 1] ?? "");
-    return GIT_CHANGES.test(action) && !words.includes("--dry-run") && !(action === "apply" && words.includes("--check"));
+    if (action === "branch") return words.slice(index + 1).some((word) => /^(?:-[dDmMcCf]|--(?:delete|move|copy|force))$/.test(word));
+    return GIT_CHANGES.test(action) && !words.includes("--dry-run") && !(action === "clean" && words.some((word) => /^-[a-zA-Z]*n/.test(word))) && !(action === "apply" && words.includes("--check"));
   };
   visitShellCommands(
     command,

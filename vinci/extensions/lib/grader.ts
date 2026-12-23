@@ -155,23 +155,29 @@ export const NO_EDIT_STEER_LINE = "The user asked for no changes in this task; d
 const NOT_TO = String.raw`(?:(?:do|must|should|may|can) not|cannot|(?:don|mustn|shouldn|can)['’]?t|never)(?: please)?`;
 // CLI-145: "edit or change", "create, update or delete": a list counts when one of its verbs means any change.
 const ANY_CHANGE = "(?:change|edit|modify|touch|write|update|alter)";
-const LISTED_CHANGE = "(?:change|edit|modify|touch|write|update|alter|create|add|delete|remove|rename|move|fix|refactor|rewrite)";
+const LISTED_CHANGE = "(?:change|edit|modify|touch|write|update|alter|create|add|delete|remove|rename|move|fix|refactor|rewrite|commit)";
 const CHANGE_LIST = String.raw`(?:${LISTED_CHANGE}(?:\s*,\s*(?:or\s+|and\s+)?|\s+(?:or|and)\s+))*${ANY_CHANGE}(?:(?:\s*,\s*(?:or\s+|and\s+)?|\s+(?:or|and)\s+)${LISTED_CHANGE})*`;
 const NOT_SCOPED = String.raw`(?!['’]s\b|\s+(?:else|in|under|outside|except|other than|besides|apart from)\b)`;
 // "code" also names smaller things ("the code style"), so only words that end or join a clause may follow it.
 const WHOLE_CODE = String.raw`(?:any(?: of)?\s+|all\s+)?(?:(?:the|my|our|your|this|existing|source|project)\s+){0,2}code(?:base)?(?=\s*(?:$|[.,;:!?)\n–—-]|(?:and|but|or|so|just|only|yet|please|at all|for now|here|now|itself|anywhere)\b))`;
 const WHOLE_PROJECT = String.raw`(?!any\s+other\b)(?:anything|any(?: of)?(?: the| my| your)?(?: other| project)? files?|(?:the|my|project) files|files|the project|the repo(?:sitory)?|${WHOLE_CODE})\b${NOT_SCOPED}`;
 const NOT_SCOPED_CHANGES = String.raw`(?!\s+(?:to|in|under|outside|except|other than|besides|apart from)\b)`;
+const CHANGES = String.raw`(?:any\s+)?(?:(?:code|file)\s+)?(?:changes|edits|modifications)`;
+// "Don't edit." and "do not fix it" are requests only at a clause start ("these patches do not fix it" is not one).
+const CLAUSE_START = String.raw`(?:^|[.!?;:,\n]|\b(?:and|but|please|just|you))\s*`;
 const PLAIN_NO_EDIT = [
+	new RegExp(String.raw`${CLAUSE_START}${NOT_TO}\s+(?:(?:edit|modify|fix)|(?:fix|repair)\s+(?:it|this|that|them|anything))(?:\s+(?:yet|now|for now))?\s*(?:[.,;:!?]|$)`, "i"),
+	new RegExp(String.raw`\b(?:I|we)\s+(?:do not|don['’]?t)\s+want\s+(?:${CHANGES}\b${NOT_SCOPED_CHANGES}|you\s+to\s+${CHANGE_LIST}\s+${WHOLE_PROJECT})`, "i"),
+	/\bleave\s+(?:everything|(?:all\s+)?(?:the|my|our)\s+(?:code|codebase|files|project|repo))\s+(?:alone|unchanged|untouched|as\s+(?:it\s+)?is|as\s+they\s+are)\b/i,
 	new RegExp(String.raw`\b${NOT_TO}\s+${CHANGE_LIST}\s+${WHOLE_PROJECT}`, "i"),
-	new RegExp(String.raw`\b${NOT_TO}\s+make\s+(?:any\s+)?(?:changes|edits)\b${NOT_SCOPED_CHANGES}`, "i"),
+	new RegExp(String.raw`\b${NOT_TO}\s+make\s+${CHANGES}\b${NOT_SCOPED_CHANGES}`, "i"),
 	// "Make no changes": an instruction only at a clause start ("why do my edits make no changes?" is not one).
 	new RegExp(String.raw`(?:^|[.!?;:,\n]|\b(?:please|and|but|then|just|(?:must|should)))\s*make\s+no\s+(?:changes|edits)\b${NOT_SCOPED_CHANGES}`, "i"),
 	new RegExp(String.raw`\bwithout\s+(?:changing|editing|modifying|touching|updating|altering)\s+${WHOLE_PROJECT}`, "i"),
 	new RegExp(String.raw`\bwithout\s+making\s+(?:any\s+)?(?:changes|edits)\b${NOT_SCOPED_CHANGES}`, "i"),
 	/\b(?:only|just|review|explain|audit)\b[^.!?\n]*,\s*no (?:changes|edits)(?: please)?\s*(?:[.!;,]|$)/i,
 	/(?:^\s*|[.!?;:]\s+)this is read-only\s*(?:[.!;:,]|$)/i,
-	/(?:^\s*|[.!?;:]\s+)no (?:changes|edits)(?: please)?\s*(?:[.!;,]|$)/i,
+	/(?:^\s*|[.!?;:]\s+)no (?:(?:code|file) )?(?:changes|edits)(?: please)?\s*(?:[.!;,]|$)/i,
 	/\b(?:this is a|keep (?:it|this)|stay|be)\s+read-only\b|\bread-only (?:request|task|question|review|look)\b/i,
 	/\bjust (?:look|looking|take a look)\b/i,
 	/\b(?:only (?:explain|an explanation)|(?:I|we) only want an? (?:explanation|answer|review))\b/i,
@@ -186,8 +192,10 @@ const POSITIVE_EDIT =
 // otherwise it is a noun in a list ("the create, update and delete handlers", "between add and remove").
 const EDIT_WORD =
 	"(?:fix|repair|implement|update|refactor|rewrite|patch|add|create|edit|change|modify|apply|commit|write|delete|remove|replace|insert|append|revert)";
+// At a clause start these can only be instructions, so they count there and not in a list.
+const OPENING_EDIT = `(?:${EDIT_WORD}|clean\\s+up|tidy|rename|move|bump|simplify|extract|convert|migrate)`;
 const EDIT_INSTRUCTION = new RegExp(
-	String.raw`(?:^|[.;:!?\n]|\b(?:just|but|then|please|now))\s*(?:(?:just|but|then|please|now)\s+)*${EDIT_WORD}\b(?!\s*,\s*(?:(?:and|or)\s+)?${EDIT_WORD}\b(?!\s+(?:it|them|the|this|that|these|those|my|our|a|an|any|all|every|each)\b))|(?:,|\band)\s*${EDIT_WORD}\s+(?:it|them|this|that|these|those|the|a|an|any|all|every|each|my|our|your|its|their|both|what(?:ever)?)\b`,
+	String.raw`(?:^|[.;:!?\n]|\b(?:just|only|but|then|please|now))\s*(?:(?:just|only|but|then|please|now)\s+)*${OPENING_EDIT}\b(?!\s*,\s*(?:(?:and|or)\s+)?${EDIT_WORD}\b(?!\s+(?:it|them|the|this|that|these|those|my|our|a|an|any|all|every|each)\b))|(?:,|\band)\s*${EDIT_WORD}\s+(?:it|them|this|that|these|those|the|a|an|any|all|every|each|my|our|your|its|their|both|what(?:ever)?)\b`,
 	"i",
 );
 const QUESTION_CLAUSE =
