@@ -26,6 +26,7 @@ import {
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { recordVinciTaskCall } from "./usage-accumulator.ts";
 import { vinciVerificationDisabled } from "./verification-control.ts";
+import { getVinciVerificationState } from "./verification-state.ts";
 
 // Re-export the primitives under the names the tools already import (stable API for this layer).
 export { GRADER_SYSTEM, gatherDiff, parseGraderVerdict, runReview } from "@earendil-works/pi-coding-agent";
@@ -128,13 +129,14 @@ export function currentRequestForbidsEdits(ctx: ExtensionContext): boolean {
 		const text = typeof content === "string" ? content : content.filter((part) => part.type === "text").map((part) => part.text).join("\n");
 		// A blank message (an image alone) gives no new instruction; the checkpoint reads it the same way.
 		if (!text.trim() || CONTINUEISH_PROMPT.test(text)) continue;
-		return requestTextHoldsEdits(text);
+		// CLI-145: a task that has changed a file was not a "change nothing" task by an added wording alone.
+		return requestTextHoldsEdits(text, getVinciVerificationState().mutationRevision > 0);
 	}
 	return false;
 }
 
 /** The same test for one user message's text (e.g. before_agent_start, before it is on the branch). */
-export function requestTextForbidsEdits(text: string): boolean {
+export function requestTextForbidsEdits(text: string, fileChanged = false): boolean {
 	const prose = text
 		.replace(/```[\s\S]*?(?:```|$)|~~~[\s\S]*?(?:~~~|$)/g, " ")
 		.replace(/^\s*>.*$/gm, " ")
@@ -143,7 +145,7 @@ export function requestTextForbidsEdits(text: string): boolean {
 	const declared =
 		/(?:^|[.!?;]\s+)This is a read-only (?:verification|review|assessment) request\s*[:,.]/i.test(prose) &&
 		/\b(?:do|must) not edit(?:, write, stage, commit, restore, or remove)? any project files?\b/i.test(prose);
-	return declared || plainNoEditRequest(prose);
+	return declared || plainNoEditRequest(prose, fileChanged);
 }
 
 /** Line every automatic message adds while the current request forbids edits (CLI-110). */
@@ -233,8 +235,12 @@ function onlyLooks(rest: string): boolean {
 	});
 }
 
-/** `prose` is searched for the no-edit words; `source` (quotes removed) for the work that cancels them. */
-function holdsNoEdit(prose: string, source: string): boolean {
+/**
+ * `prose` is searched for the no-edit words; `source` (quotes removed) for the work that cancels them.
+ * Once a file has changed in the task, the added wordings no longer count: work can start with a look word
+ * ("reproduce the bug in a new test"), and the user must not read that they asked for no changes.
+ */
+function holdsNoEdit(prose: string, source: string, fileChanged: boolean): boolean {
 	const withoutNegated = (text: string) =>
 		text.replace(/\b(?:do not|don['’]?t|never|not|no|without)\b.*?(?=\b(?:but|and|then|instead|just)\b|[.;:!?,\n]|$)/gim, " ");
 	if (PLAIN_NO_EDIT.some((pattern) => pattern.test(prose))) {
@@ -244,14 +250,14 @@ function holdsNoEdit(prose: string, source: string): boolean {
 			.filter((clause) => !QUESTION_CLAUSE.test(clause))
 			.some((clause) => EDIT_INSTRUCTION.test(clause) || (!startsWithLook(clause) && POSITIVE_EDIT.test(clause)));
 	}
-	if (!MORE_NO_EDIT.some((pattern) => pattern.test(prose))) return false;
+	if (fileChanged || !MORE_NO_EDIT.some((pattern) => pattern.test(prose))) return false;
 	let rest = source;
 	for (const pattern of MORE_NO_EDIT) rest = rest.replace(new RegExp(pattern.source, "gi"), ". ");
 	return onlyLooks(withoutNegated(rest));
 }
 
-function plainNoEditRequest(prose: string): boolean {
-	return holdsNoEdit(prose, prose.replace(/[\w-]*(?:[\\/.][\w-]+)+[\\/]?|[\w-]+[\\/]/g, " the file "));
+function plainNoEditRequest(prose: string, fileChanged: boolean): boolean {
+	return holdsNoEdit(prose, prose.replace(/[\w-]*(?:[\\/.][\w-]+)+[\\/]?|[\w-]+[\\/]/g, " the file "), fileChanged);
 }
 
 /**
@@ -266,8 +272,8 @@ function plainNoEditRequest(prose: string): boolean {
  * - the log says 'Error. Do not change any files.' (a quote that crosses a sentence end)
  * - a single-quoted span longer than 400 characters that contains a no-edit sentence
  */
-export function requestTextHoldsEdits(text: string): boolean {
-	return requestTextForbidsEdits(text) || missedNoEditRequest(text);
+export function requestTextHoldsEdits(text: string, fileChanged = false): boolean {
+	return requestTextForbidsEdits(text, fileChanged) || missedNoEditRequest(text, fileChanged);
 }
 
 const NEGATED_OBJECT_EDIT =
@@ -275,7 +281,7 @@ const NEGATED_OBJECT_EDIT =
 
 // Two readings of single quotes. To find the no-edit sentence, a quoted span stays inside one sentence, so stray
 // marks ('Cause, users') cannot hide it. To find an instruction that cancels it, any quoted span is left out.
-function missedNoEditRequest(text: string): boolean {
+function missedNoEditRequest(text: string, fileChanged: boolean): boolean {
 	const unfenced = text
 		.replace(/```[\s\S]*?(?:```|$)|~~~[\s\S]*?(?:~~~|$)/g, " ")
 		.replace(/^\s*>.*$/gm, " ")
@@ -292,6 +298,7 @@ function missedNoEditRequest(text: string): boolean {
 			.replace(/(?<!\w)'(?:\\.|[^'\\]){0,400}'(?!\w)|“[^”]{0,400}”|‘[^’]{0,400}’/g, " ")
 			.replace(/(?<![\w-])[\w-]*(?:[\\/.][\w-]+)+[\\/]?|(?<![\w-])[\w-]+[\\/]/g, " the file ")
 			.replace(NEGATED_OBJECT_EDIT, " no "),
+		fileChanged,
 	);
 }
 

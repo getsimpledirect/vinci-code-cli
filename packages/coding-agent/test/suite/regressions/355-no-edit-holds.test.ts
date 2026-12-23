@@ -380,6 +380,27 @@ describe("Issue #355: plain no-edit words hold", () => {
 			expect(missed.sent, prompt).toEqual([]);
 		}
 
+		// CLI-145: work that starts with a look word is not told "you asked for no changes" once a file has changed.
+		const changedThenFailed = async (prompt: string) => {
+			resetVinciVerificationState();
+			clearVinciAutomationStop();
+			const task = createFixture([verification]);
+			await task.type(prompt);
+			recordVinciMutation();
+			recordVinciVerification(CHECK, false, "1 failed: expected 5, got -1", true, "behavioral");
+			return task.answer("The new test fails.");
+		};
+		for (const prompt of [
+			"Reproduce the bug in a new test. Do not fix it.",
+			"Explain the config in a new docs/config.md. Do not change any code.",
+			"List the env vars in .env.example. Don't edit the code.",
+			"Tell me what you did after you wire up the linter. No code changes.",
+		]) {
+			expect(await changedThenFailed(prompt), prompt).not.toMatch(/You asked for no changes|\/undo/);
+		}
+		// Control: the wordings that were always known still hold after a change.
+		expect(await changedThenFailed(NO_EDIT)).toContain("You asked for no changes in this task");
+
 		// A change made anyway leaves the check stale: the follow-up only reruns it, with the no-changes line.
 		resetVinciVerificationState();
 		const stale = createFixture([verification]);
