@@ -15,7 +15,8 @@
  * automation stop. A refusal-class stop is also RESOLVED by a later successful finalization command
  * (the model retried without the refused option, and the commit landed): the stop was a fact about
  * one attempt, not about the session's end state. The latch is never resolved this way — it freezes
- * every mutation, so nothing can land under it.
+ * every mutation, so nothing can land under it. Nor is a split failure (CLI-144): the lost part stays
+ * lost whatever lands or succeeds afterwards, so one task can hold a stop from each source at once.
  */
 import { isVinciFinalizationCommand } from "./unattended.ts";
 
@@ -37,9 +38,9 @@ export type VinciHardStop = {
 };
 
 const HARD_STOP_STORE_KEY = "__vinciHardStopStore" as const;
-type VinciHardStopGlobal = typeof globalThis & { [HARD_STOP_STORE_KEY]?: { stops: Map<string, VinciHardStop> } };
+type VinciHardStopGlobal = typeof globalThis & { [HARD_STOP_STORE_KEY]?: { stops: Map<string, VinciHardStop[]> } };
 const hardStopGlobal = globalThis as VinciHardStopGlobal;
-const hardStopStore = hardStopGlobal[HARD_STOP_STORE_KEY] ?? { stops: new Map<string, VinciHardStop>() };
+const hardStopStore = hardStopGlobal[HARD_STOP_STORE_KEY] ?? { stops: new Map<string, VinciHardStop[]>() };
 if (!(hardStopStore.stops instanceof Map)) hardStopStore.stops = new Map();
 hardStopGlobal[HARD_STOP_STORE_KEY] = hardStopStore;
 
@@ -47,25 +48,29 @@ function cleanReason(reason: string): string {
   return reason.replace(/[\r\n\t]+/g, " ").replace(/\s+/g, " ").trim();
 }
 
-/** Record a hard stop for a task. The FIRST stop wins: a later, vaguer refusal never overwrites the cause. */
+/** Stops that nothing in the same task can undo; only the next real user instruction clears them. */
+function isLastingStop(stop: VinciHardStop): boolean {
+  return stop.source === "latch" || stop.source === "orchestrate";
+}
+
+/** Record a hard stop for a task. The FIRST stop of each source wins: a later, vaguer refusal never
+ *  overwrites the cause, and a stop from another source never hides this one (CLI-144). */
 export function recordVinciHardStop(taskId: string, source: VinciHardStopSource, reason: string): void {
-  if (hardStopStore.stops.has(taskId)) return;
-  hardStopStore.stops.set(taskId, { taskId, source, reason: cleanReason(reason), recordedAt: new Date().toISOString() });
+  const stops = hardStopStore.stops.get(taskId) ?? [];
+  if (stops.some((stop) => stop.source === source)) return;
+  hardStopStore.stops.set(taskId, [...stops, { taskId, source, reason: cleanReason(reason), recordedAt: new Date().toISOString() }]);
 }
 
+/** The stop to report: the first lasting one, else the first refusal. */
 export function getVinciHardStop(taskId: string): Readonly<VinciHardStop> | undefined {
-  return hardStopStore.stops.get(taskId);
+  const stops = hardStopStore.stops.get(taskId);
+  return stops?.find(isLastingStop) ?? stops?.[0];
 }
 
-/** Clear ONE task's stop. Every caller passes the task it is running under (WARN-2: a session start
+/** Clear ONE task's stops. Every caller passes the task it is running under (WARN-2: a session start
  *  or user instruction in one task must not erase another task's recorded stop). */
 export function clearVinciHardStop(taskId: string): void {
   hardStopStore.stops.delete(taskId);
-}
-
-export function resolveVinciHardStopBySource(taskId: string, source: VinciHardStopSource): boolean {
-  if (hardStopStore.stops.get(taskId)?.source !== source) return false;
-  return hardStopStore.stops.delete(taskId);
 }
 
 /** The task id an extension context is running under; "" when the harness has no session manager. */
@@ -105,15 +110,17 @@ export function refuseFinalization(
 /**
  * A finalization command SUCCEEDED for this task after a refusal-class stop: the refusal was one
  * attempt's fact, not the session's end state (a `git add -A` refused for breadth, then
- * `git add file && git commit` landed). Resolve the stop so the record can close on the real
- * outcome. The latch is never resolved here — nothing can land under it.
+ * `git add file && git commit` landed). Resolve the refusals so the record can close on the real
+ * outcome. The latch and a split failure stay: a landed commit does not bring the lost part back.
  */
 export function resolveVinciHardStopByFinalization(ctx: StopContext, command: string): boolean {
   const taskId = vinciTaskIdOf(ctx);
-  const stop = hardStopStore.stops.get(taskId);
-  if (!stop || stop.source === "latch" || stop.source === "orchestrate") return false;
+  const stops = hardStopStore.stops.get(taskId) ?? [];
+  const lasting = stops.filter(isLastingStop);
+  if (lasting.length === stops.length) return false;
   // Only a landed stage/commit resolves it — a successful `git status` proves nothing landed.
   if (!isVinciFinalizationCommand(command) || !/\bgit(?:\s+--no-pager)?\s+(?:add|commit)\b/.test(command)) return false;
-  hardStopStore.stops.delete(taskId);
+  if (lasting.length) hardStopStore.stops.set(taskId, lasting);
+  else hardStopStore.stops.delete(taskId);
   return true;
 }
