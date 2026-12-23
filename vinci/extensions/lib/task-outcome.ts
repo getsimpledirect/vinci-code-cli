@@ -1,3 +1,4 @@
+import { vinciMaskSecrets } from "@earendil-works/pi-coding-agent/vinci-mask";
 import { vinciBlockedStatusLine } from "./blocked-status.ts";
 import { getVinciQuestionAnswered } from "./control.ts";
 import { formatDuration } from "./format-duration.ts";
@@ -37,6 +38,7 @@ import {
   type RemoteIssuedAcceptanceVerdict,
   type VinciVerificationState,
 } from "./verification-state.ts";
+import { renderSecretPlaceholder } from "./secret-placeholders.ts";
 import { vinciVerificationDisabled } from "./verification-control.ts";
 import {
   isAcceptancePassStatus,
@@ -561,7 +563,10 @@ export function classifyVinciLocalTaskState(
     const timeout = isVinciGatewayTimeout(last);
     const error = timeout
       ? vinciGatewayTimeoutText()
-      : typeof last.errorMessage === "string" ? last.errorMessage.trim() : "";
+      : typeof last.errorMessage === "string"
+        // CLI-147: the reason is saved and shown, and a provider can repeat the key. Mask before any shortening.
+        ? vinciMaskSecrets(last.errorMessage, { render: renderSecretPlaceholder }).trim()
+        : "";
     // "passed" is only set while verifiedRevision === mutationRevision (any later edit flips it
     // to stale), so verified changed work interrupted at the very end is complete — telling the
     // user BLOCKED here reads as a failed task when only the wrap-up died (observed live: a

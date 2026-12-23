@@ -14,6 +14,8 @@
 
 import { createHash } from "node:crypto";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { vinciMaskSecrets } from "@earendil-works/pi-coding-agent/vinci-mask";
+import { renderSecretPlaceholder } from "./lib/secret-placeholders.ts";
 import { canonicalVinciClass } from "./lib/vinci-class.ts";
 
 // vinci-model-classes 0.2.0, src/provenance.ts:22-27
@@ -138,7 +140,8 @@ function errorStatus(error: unknown): number | undefined {
 }
 
 export function describeVinciModelError(error: unknown): string {
-  const message = error instanceof Error ? error.message : String(error);
+  // CLI-147: shown, logged and returned to the model; a provider can repeat the key in its error.
+  const message = vinciMaskSecrets(error instanceof Error ? error.message : String(error), { render: renderSecretPlaceholder });
   return (
     message.replaceAll("\r", " ").replaceAll("\n", " ").replace(/\s+/g, " ").trim().slice(0, 500) || "unknown error"
   );

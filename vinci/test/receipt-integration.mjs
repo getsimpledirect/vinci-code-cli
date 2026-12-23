@@ -775,6 +775,38 @@ const blocked = taskOutcome.classifyVinciTaskState(
   verification.getVinciVerificationState(),
 );
 assert.deepEqual(blocked, { state: "BLOCKED", reason: "BLOCKED: budget" });
+// CLI-147: a provider error that repeats the request's key is masked, before the 240-character cut can split
+// the key, in each reason built from it: plain, after exhausted retries, cancelled retry, interrupted wrap-up.
+{
+  const key = `sk-proj-${"Ab3dEf6hJk9mNp2qRs5t".repeat(2)}`;
+  for (const lead of ["400 bad header", "x".repeat(170)]) {
+    const failed = [{ role: "assistant", stopReason: "error", errorMessage: `${lead} Authorization: Bearer ${key}`, content: [] }];
+    const none = { ...verification.getVinciVerificationState(), status: "none" };
+    const passed = { ...none, status: "passed", summary: "18 tests passed" };
+    for (const [label, args] of [
+      ["plain", [failed, [], none]],
+      ["exhausted retries", [failed, [], none, [], 5]],
+      ["cancelled retry", [failed, [], none, [], undefined, "new-input"]],
+      ["interrupted wrap-up", [failed, ["auth.ts"], passed, []]],
+    ]) {
+      const { reason } = taskOutcome.classifyVinciTaskState(...args);
+      assert.ok(!reason.includes(key.slice(0, 14)), `${label}: ${reason}`);
+      assert.ok(reason.includes(lead.slice(0, 14)), `${label}: the rest of the error stays`);
+    }
+  }
+  // A reason saved by an older version is masked when the receipt shows it.
+  const handler = handlers.agent_end[0];
+  await handler({ type: "agent_end", messages: [messages.at(-1)] }, context);
+  const saved = { ...taskOutcome.getVinciTaskOutcome(), state: "BLOCKED", reason: `400 Authorization: Bearer ${key}` };
+  branch.push({ type: "custom", customType: "vinci-task-outcome", data: saved });
+  taskOutcome.setVinciTaskOutcome(undefined);
+  widget = undefined;
+  for (const start of handlers.session_start ?? []) await start({ type: "session_start", reason: "resume" }, context);
+  const shown = widget({}, theme).render(400).join("\n");
+  assert.match(shown, /400 Authorization: Bearer <vinci-secret>/);
+  assert.ok(!shown.includes(key.slice(0, 14)));
+  branch.pop();
+}
 const providerIdle = taskOutcome.classifyVinciTaskState(
   [{ role: "assistant", stopReason: "error", errorMessage: "Provider stream timed out after 120000ms without an event", content: [] }],
   [],

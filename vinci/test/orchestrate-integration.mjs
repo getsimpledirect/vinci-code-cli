@@ -282,6 +282,37 @@ try {
 	toolFaux.unregister();
 }
 
+// CLI-147: the warnings about a failed planner or part mask a key the provider repeats. The coded timeout is
+// only there because it is never resent, so the row needs no retry waits.
+{
+	const key = `sk-proj-${"Ab3dEf6hJk9mNp2qRs5t".repeat(2)}`;
+	const keyFaux = registerFauxProvider({ api: "faux:orchestrate-key", provider: "vinci", models: [{ id: "forte" }] });
+	const failure = { ...fauxAssistantMessage(""), stopReason: "error", errorCode: "timeout", errorMessage: `upstream said Authorization: Bearer ${key}` };
+	const warnings = [];
+	const originalWarn = console.warn;
+	console.warn = (...values) => warnings.push(values.join(" "));
+	try {
+		keyFaux.setResponses(Array.from({ length: 40 }, () => failure));
+		await orchestrate.runOrchestrator(
+			keyFaux.getModel("forte"),
+			{ apiKey: "faux-key" },
+			"Test the masked warnings",
+			resolve(here, "../.."),
+			{ getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "faux-key" }), find: () => undefined },
+			"orchestrate-key-test",
+		).catch(() => {});
+	} finally {
+		console.warn = originalWarn;
+		keyFaux.unregister();
+	}
+	for (const start of ["Orchestrator planner returned no usable output: ", "Orchestrator worker failed for subtask "]) {
+		const line = warnings.find((warning) => warning.startsWith(start));
+		assert.ok(line, `${start}: the warning was written`);
+		assert.match(line, /upstream said Authorization: Bearer <vinci-secret>/);
+	}
+	assert.ok(!warnings.join("\n").includes(key.slice(0, 14)), "no part of the key in any warning");
+}
+
 // CLI-124: a request that cannot succeed on a resend (no credit, refused) is sent once; outages keep retrying.
 const BALANCE_402 = '402: {"error":{"code":"balance_exhausted","message":"Your Vinci balance is exhausted."}}';
 const IN_FLIGHT_402 = '402: {"error":{"code":"in_flight_budget_exhausted","message":"Other requests hold your remaining credit."}}';

@@ -9,6 +9,7 @@ import { existsSync, statSync } from "node:fs";
 import { basename, isAbsolute, resolve, sep } from "node:path";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { AgentEndEvent, ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
+import { vinciMaskSecrets } from "@earendil-works/pi-coding-agent/vinci-mask";
 import type { Component } from "@earendil-works/pi-tui";
 import { truncateToWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import {
@@ -18,6 +19,7 @@ import {
 } from "./lib/verification-state.ts";
 import { vinciVerificationDisabled } from "./lib/verification-control.ts";
 import { WRAP_UP_TIMEOUT_SENTENCE } from "./lib/vinci-gateway-timeout.ts";
+import { renderSecretPlaceholder } from "./lib/secret-placeholders.ts";
 import { getVinciCrewStatus } from "./lib/crew-status.ts";
 import { VINCI_BILLING_URL } from "./vinci-links.ts";
 import { closeCompletedQaAllowance } from "./lib/qa-allowance.ts";
@@ -117,7 +119,9 @@ export function remoteVerdictDisplay(
 function receiptWidget(outcome: Readonly<VinciTaskOutcome>, remoteVerdict?: Parameters<typeof remoteVerdictDisplay>[1]): (_tui: unknown, theme: Theme) => Component {
   return (_tui, theme) => ({
     render(width: number): string[] {
-      const { state: displayState, reason: displayReason } = remoteVerdictDisplay(outcome, remoteVerdict);
+      const { state: displayState, reason } = remoteVerdictDisplay(outcome, remoteVerdict);
+      // CLI-147: a reason saved by an older version, or sent by the remote check, may still hold a key.
+      const displayReason = vinciMaskSecrets(reason, { render: renderSecretPlaceholder });
 
       const files = outcome.changedFiles;
       const fileLabel = files.length === 1 ? "1 file" : `${files.length} files`;

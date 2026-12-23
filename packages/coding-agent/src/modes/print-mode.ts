@@ -331,6 +331,11 @@ export function latestRunOutcome(
 	return undefined;
 }
 
+/** [vinci] CLI-147: a provider can repeat the request's key in its error, so stderr gets masked text only. */
+function printError(text: string): void {
+	console.error(vinciMaskEnabled() ? vinciMaskSecrets(text) : text);
+}
+
 export async function runPrintMode(runtimeHost: AgentSessionRuntime, options: PrintModeOptions): Promise<number> {
 	const { mode, messages = [], initialMessage, initialImages } = options;
 	let exitCode = 0;
@@ -495,7 +500,7 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntime, options: Pr
 				},
 			},
 			onError: (err) => {
-				console.error(`Extension error (${err.extensionPath}): ${err.error}`);
+				printError(`Extension error (${err.extensionPath}): ${err.error}`);
 			},
 		});
 
@@ -635,7 +640,7 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntime, options: Pr
 				(lastMessage.stopReason === "stop" ||
 					(deferredCapAbort && lastMessage.stopReason === "aborted" && headlessExitHint === 3));
 			finalAssistantTimestamp = lastMessage?.role === "assistant" ? lastMessage.timestamp : undefined;
-			if (decision.message) console.error(decision.message);
+			if (decision.message) printError(decision.message);
 			exitCode = decision.exitCode;
 			if (decision.emitText && lastMessage?.role === "assistant") {
 				for (const content of (lastMessage as AssistantMessage).content) {
@@ -648,7 +653,7 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntime, options: Pr
 			}
 		}
 	} catch (error: unknown) {
-		console.error(error instanceof Error ? error.message : String(error));
+		printError(error instanceof Error ? error.message : String(error));
 		headlessHintApplied = false;
 		deferredCapAbort = false;
 		exitCode = 1;
