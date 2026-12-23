@@ -87,7 +87,7 @@ export function getLatestRemoteVerdict(): RemoteIssuedAcceptanceVerdict | undefi
 /** Pure display decision for D10 (wave5.md decision 4): a non-staled remote
  *  verdict overrides the local outcome; a staled one adds context only. */
 export function remoteVerdictDisplay(
-  outcome: Readonly<Pick<VinciTaskOutcome, "state" | "reason" | "hardStop" | "requiredOperations">>,
+  outcome: Readonly<Pick<VinciTaskOutcome, "state" | "reason" | "hardStop" | "requiredOperations" | "cutOff">>,
   remoteVerdict?: Readonly<{ status?: string; staled?: boolean; summary?: string }>,
 ): { state: string; reason: string } {
   let displayState: string = outcome.state;
@@ -95,7 +95,8 @@ export function remoteVerdictDisplay(
   // [#5/#6, review BLOCK-5] A BLOCKED that a hard stop forced is a fact about THIS session's
   // ability to finish; a remote VERIFIED_PASS speaks to the snapshot it verified, not to the
   // commit the harness refused. The verdict may sit alongside, the state stays BLOCKED.
-  if ((outcome.hardStop || outcome.requiredOperations?.length) && outcome.state === "BLOCKED") {
+  // CLI-146: the same holds for a task the 120-second limit cut off before its end.
+  if ((outcome.hardStop || outcome.requiredOperations?.length || outcome.cutOff) && outcome.state === "BLOCKED") {
     if (remoteVerdict && !remoteVerdict.staled && remoteVerdict.summary) {
       displayReason = `${outcome.reason}\nRemote verification reported: ${remoteVerdict.summary}`;
     }

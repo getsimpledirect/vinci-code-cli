@@ -137,6 +137,9 @@ export type VinciTaskOutcome = {
   state: VinciTaskState;
   reason: string;
   wrapUpInterrupted?: "timeout";
+  /** CLI-146: the 120-second limit cut the task before its end was proven. Carried on the record so a
+   *  remote pass, which speaks to a snapshot and not to the request, never displays it as done. */
+  cutOff?: "timeout";
   changedFiles: string[];
   verificationStatus: VinciVerificationState["status"];
   verificationCommand: string;
@@ -488,7 +491,44 @@ function latestRequestText(messages: readonly unknown[]): string | undefined {
   return undefined;
 }
 
-type TaskClassification = Pick<VinciTaskOutcome, "state" | "reason" | "wrapUpInterrupted">;
+type TaskClassification = Pick<VinciTaskOutcome, "state" | "reason" | "wrapUpInterrupted" | "cutOff">;
+
+// Words that announce more work; a closing summary that merely uses one costs a "type continue", not a false "done".
+const ANNOUNCES_WORK =
+  /\b(?:let me|i['’]ll|i will|i['’]m going to|i am going to|next(?:,| step| i\b)|now(?:,| (?:for |on )?(?:step|the|let|i\b))|moving on|on to|remaining|still (?:need|have) to)\b/i;
+
+/**
+ * CLI-146: is the cut message provably the summary after the last step? Only when it is text alone that
+ * announces no more work, and the plan for this same request was confirmed complete before it, with no
+ * file edited and nothing asked since. The todo tool's own "n/n done" is the proof: it reopens a step
+ * whose check or review failed, so the model's arguments alone do not count.
+ */
+function cutMessageIsSummary(messages: readonly unknown[], cut: MessageLike): boolean {
+  const text = assistantText(cut).trim();
+  if (!text || ANNOUNCES_WORK.test(text) || toolCalls(cut).length > 0) return false;
+  const planCalls = new Set<unknown>();
+  let planComplete = false;
+  for (const value of messages) {
+    const message = record(value);
+    if (message === cut) break;
+    if (message?.role === "user") planComplete = false;
+    else if (message?.role === "assistant") {
+      for (const call of toolCalls(message)) {
+        if (call.name === "todo") planCalls.add(call.id);
+        else if (call.name === "edit" || call.name === "write") planComplete = false;
+      }
+    } else if (message?.role === "toolResult" && planCalls.has(message.toolCallId)) {
+      const count = assistantText(message).match(/^Plan(?: unchanged)? · (\d+)\/(\d+) done/);
+      planComplete = message.isError !== true && count !== null && count[1] === count[2];
+    }
+  }
+  return planComplete;
+}
+
+function toolCalls(message: MessageLike): Record<string, unknown>[] {
+  if (!Array.isArray(message.content)) return [];
+  return message.content.map(record).filter((part): part is Record<string, unknown> => part?.type === "toolCall");
+}
 
 export function classifyVinciLocalTaskState(
   messages: readonly unknown[],
@@ -526,7 +566,8 @@ export function classifyVinciLocalTaskState(
     // to stale), so verified changed work interrupted at the very end is complete — telling the
     // user BLOCKED here reads as a failed task when only the wrap-up died (observed live: a
     // provider stall after 21/21 tests passed produced a bare BLOCKED receipt).
-    if (verificationPassed && changedFiles.length > 0) {
+    // CLI-146: a passed check covers the steps so far, not the ones the 120-second limit cut off.
+    if (verificationPassed && changedFiles.length > 0 && (!timeout || cutMessageIsSummary(messages, last))) {
       const summary = verification.summary || "The direct check passed.";
       if (timeout) {
         const room = 240 - WRAP_UP_TIMEOUT_SENTENCE.length - 1;
@@ -569,7 +610,7 @@ export function classifyVinciLocalTaskState(
         reason: `${lead.length > room ? `${lead.slice(0, room - 1)}…` : lead} ${cancellationNote}`,
       };
     }
-    return { state: "BLOCKED", reason: failure };
+    return { state: "BLOCKED", reason: failure, ...(timeout ? { cutOff: "timeout" as const } : {}) };
   }
   if (zeroCollection && !verification.requiredCommand) {
     return {
@@ -695,8 +736,8 @@ export function classifyVinciTaskState(
   const remoteVerdict = requiredOperations.length ? undefined : currentRemoteVerdict(verification);
   if (remoteVerdict && !isAcceptancePassStatus(remoteVerdict.status)) return remoteVerdictOutcome(remoteVerdict);
   const local = classifyVinciLocalTaskState(messages, changedFiles, verification, requiredOperations, exhaustedRetryTries, retryCancelled);
-  // A remote pass agrees with verified work but cannot report the interrupted summary.
-  return remoteVerdict && !local.wrapUpInterrupted ? remoteVerdictOutcome(remoteVerdict) : local;
+  // A remote pass agrees with verified work but cannot report the interrupted summary, nor finish a cut task.
+  return remoteVerdict && !local.wrapUpInterrupted && !local.cutOff ? remoteVerdictOutcome(remoteVerdict) : local;
 }
 
 export function buildVinciTaskOutcome(input: BuildOutcomeInput): VinciTaskOutcome {
@@ -779,6 +820,7 @@ export function isVinciTaskOutcome(value: unknown): value is VinciTaskOutcome {
       candidate.state === "BLOCKED") &&
     typeof candidate.reason === "string" &&
     (candidate.wrapUpInterrupted === undefined || candidate.wrapUpInterrupted === "timeout") &&
+    (candidate.cutOff === undefined || candidate.cutOff === "timeout") &&
     (candidate.gitCheckpointDecline === undefined ||
       (decline?.note === GIT_CHECKPOINT_DECLINE_NOTE &&
         typeof decline.count === "number" && Number.isSafeInteger(decline.count) && decline.count > 0)) &&
