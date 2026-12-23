@@ -967,6 +967,7 @@ assert.equal(interruptedUnverified.state, "BLOCKED", "unverified interrupted wor
     ["dropped connection", { errorMessage: "Connection error." }, "Connection error. Changes so far are kept. Type continue to go on."],
     ["stream ended", { errorMessage: "terminated" }, "terminated. Changes so far are kept. Type continue to go on."],
     ["stall", { errorMessage: "Provider stream timed out after 120000ms without an event" }, "Vinci's provider stopped responding after repeated attempts. Continue to retry from where it paused. Changes so far are kept. Type continue to go on."],
+    ["output limit", { stopReason: "length", errorMessage: undefined }, "The reply was cut off at the output limit. Changes so far are kept. Type continue to go on."],
     ["user stop", { stopReason: "aborted", errorMessage: "Request was aborted." }, "Request was aborted. Changes so far are kept. Type continue to go on."],
   ]) {
     const ended = { ...cut(midTask), errorCode: undefined, ...end };
@@ -976,6 +977,12 @@ assert.equal(interruptedUnverified.state, "BLOCKED", "unverified interrupted wor
     assert.equal(receipt.remoteVerdictDisplay(row, { status: "VERIFIED_PASS", summary: "Passed" }).state, "BLOCKED", `${label}: remote pass`);
     assert.equal(taskOutcome.classifyVinciTaskState([ask, ...planDone, { ...ended, content: timeout.content }], ["auth.ts"], verified, []).state, "DONE", `${label}: control, the summary after the last step`);
   }
+  assert.equal(taskOutcome.classifyVinciTaskState([ask, ...planDone, cut("Everything is fixed. The tests")], ["auth.ts"], verified, []).state, "DONE", "control: Everything is not work in progress");
+  assert.deepEqual(
+    taskOutcome.classifyVinciTaskState([ask, { ...done, stopReason: "length" }], [], emptyVerification, []),
+    { state: "BLOCKED", reason: "The reply was cut off at the output limit. Type continue to go on.", cutOff: "error" },
+    "an answer cut at the output limit, nothing changed",
+  );
   assert.ok(taskOutcome.classifyVinciTaskState([ask, { ...cut(midTask), errorCode: undefined, errorMessage: "x".repeat(400) }], ["auth.ts"], verified, []).reason.endsWith("… Changes so far are kept. Type continue to go on."));
   assert.match(vinciGatewayTimeoutText(), /Type continue to go on in smaller steps\./);
   assert.equal(taskOutcome.classifyVinciTaskState([ask, ...planDone, timeout], ["auth.ts"], verified, []).state, "DONE", "control: the summary after the last step");

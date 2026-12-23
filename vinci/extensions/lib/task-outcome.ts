@@ -498,7 +498,7 @@ type TaskClassification = Pick<VinciTaskOutcome, "state" | "reason" | "wrapUpInt
 
 // Words that announce or admit more work; a closing summary that merely uses one costs a "type continue", not a false "done".
 const MAY_LEAVE_WORK =
-  /\b(?:let me|let['’]s|i['’]ll|will|going to|next|now(?:,| (?:for |on )?(?:step|the|let|i\b))|then|moving on|on to|remain(?:s|ing)?|still|left|later|not|no longer|cannot|never|unfinished|incomplete|pending|missing|skipped|fail(?:s|ed|ing|ure|ures)?|broken|errors?|step \d+)\b|n['’]t\b|(?:^|[.!?:]\s+|\n)\W*\w+ing\b/i;
+  /\b(?:let me|let['’]s|i['’]ll|will|going to|next|now(?:,| (?:for |on )?(?:step|the|let|i\b))|then|moving on|on to|remain(?:s|ing)?|still|left|later|not|no longer|cannot|never|unfinished|incomplete|pending|missing|skipped|fail(?:s|ed|ing|ure|ures)?|broken|errors?|step \d+)\b|n['’]t\b|(?:^|[.!?:]\s+|\n)\W*(?!\w*thing\b)\w+ing\b/i;
 // What may follow the completed plan: looking, and the check that passed. Anything else may be more work.
 const LOOKS_ONLY = new Set(["todo", "read", "grep", "find", "ls", "rerun_check"]);
 
@@ -565,10 +565,14 @@ export function classifyVinciLocalTaskState(
   const incompleteBehavioralAttempt = hasIncompleteVinciBehavioralAttempt(verification);
   const zeroCollection = hasVinciZeroCollectionAttempt(verification);
   const verificationPassed = verification.status === "passed" && !incompleteBehavioralAttempt;
-  if (last?.stopReason === "error" || last?.stopReason === "aborted") {
+  // A reply cut at the output limit (after Vinci's own continues) is cut like one that ended in an error.
+  const outputLimit = last?.stopReason === "length";
+  if (last?.stopReason === "error" || last?.stopReason === "aborted" || outputLimit) {
     const timeout = isVinciGatewayTimeout(last);
     const error = timeout
       ? vinciGatewayTimeoutText()
+      : outputLimit
+      ? "The reply was cut off at the output limit."
       : typeof last.errorMessage === "string"
         // CLI-147: the reason is saved and shown, and a provider can repeat the key. Mask before any shortening.
         ? vinciMaskSecrets(last.errorMessage, { render: renderSecretPlaceholder }).trim()
@@ -626,8 +630,8 @@ export function classifyVinciLocalTaskState(
         cutOff,
       };
     }
-    if (verifiedChange && !timeout) {
-      const next = "Changes so far are kept. Type continue to go on.";
+    if ((verifiedChange || outputLimit) && !timeout) {
+      const next = `${changedFiles.length > 0 ? "Changes so far are kept. " : ""}Type continue to go on.`;
       const lead = `${failure}${/[.!?]$/.test(failure) ? "" : "."}`;
       const room = 240 - next.length - 1;
       return { state: "BLOCKED", reason: `${lead.length > room ? `${lead.slice(0, room - 1)}…` : lead} ${next}`, cutOff };
