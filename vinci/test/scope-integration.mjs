@@ -278,6 +278,16 @@ const CHANGES = [
   // These lose work.
   "git branch -D old",
   "git branch --delete --force old",
+  "git branch -d old",
+  "git -C . branch -D old",
+  "git branch -f main HEAD~1",
+  "git branch -M old main",
+  "git branch -C old main",
+  "git tag -d v1",
+  "git update-ref -d refs/heads/old",
+  "git reflog expire --expire=now --all",
+  "git gc --prune=now",
+  "git worktree remove --force ../old",
   "git reset --hard",
   "git clean -fd",
   "git stash drop",
@@ -302,7 +312,13 @@ const LOOKS = [
   "node --test cart.test.mjs",
   "git status && git log -3 && git diff",
   "git stash list",
+  "git branch",
   "git branch -a",
+  "git branch --show-current",
+  "git branch --contains HEAD",
+  "git tag -l",
+  "git reflog",
+  "git worktree list",
   "git clean -n",
   "git apply --check fix.patch",
   `grep -n "mv a b" cart.js`,
@@ -319,6 +335,9 @@ for (const command of CHANGES) {
 for (const command of LOOKS) {
   check(`after a question, allowed: ${command}`, await callTool("bash", { command }) === undefined);
 }
+await ask("Delete the old branch.");
+check("control: a request to delete the branch is not refused as a question",
+  !/Keep this turn read-only/.test((await callTool("bash", { command: "git branch -D old" }))?.reason ?? ""));
 await ask("Fix the cart test.");
 for (const command of CHANGES) {
   const result = await callTool("bash", { command });

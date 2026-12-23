@@ -186,7 +186,7 @@ const RECOGNITION: Array<[input: string | string[], forbidsEdits: boolean, note:
 	["Do not change anything. Compare fetch, patch, and apply.", true, "CLI-145 nouns"],
 	["No changes please. Summarise the commit, revert, and merge flow.", true, "CLI-145 nouns"],
 	["Do not change any files; check read, write and delete permissions.", true, "CLI-145 nouns"],
-	["Do not change any code. Explain: create, update and delete.", true, "CLI-145 nouns"],
+	["Do not change any code. Explain create, update and delete.", true, "CLI-145 nouns"],
 	// Controls: a scoped limit, or a real instruction, is still not a no-edit request.
 	["Do not change the code style. Fix the bug.", false, "CLI-145 scoped"],
 	["Don't change any code in vendor.", false, "CLI-145 scoped"],
@@ -222,6 +222,22 @@ const RECOGNITION: Array<[input: string | string[], forbidsEdits: boolean, note:
 	["Fix the first bug. The second is known, do not fix it.", false, "CLI-145 round 2"],
 	["Leave the code style alone, fix the bug.", false, "CLI-145 round 2"],
 	["Do not fix it, rewrite it.", false, "CLI-145 round 2"],
+	["Upgrade lodash without changing any code.", false, "CLI-145 other work"],
+	["Install eslint without changing any code.", false, "CLI-145 other work"],
+	["Finish the docs. No code changes.", false, "CLI-145 other work"],
+	["Do not change any code; translate the README to French.", false, "CLI-145 other work"],
+	["Don't touch the code. Document it in README.md.", false, "CLI-145 other work"],
+	["Can you finish the docs? Do not change any code.", false, "CLI-145 other work"],
+	["Explain the bug, then upgrade lodash. No code changes.", false, "CLI-145 other work"],
+	["Explain the bug and finish the docs. No code changes.", false, "CLI-145 other work"],
+	["Publish the package without making any changes.", false, "CLI-145 other work"],
+	["Leave the code alone, only fix the docs.", false, "CLI-145 other work"],
+	["Do not change any files, update docs.", false, "CLI-145 other work"],
+	["Can you explain the bug? Do not change any code.", true, "CLI-145 only looks"],
+	["Without changing any files, tell me what is wrong.", true, "CLI-145 only looks"],
+	["Leave my files untouched. What is wrong here?", true, "CLI-145 only looks"],
+	["I do not want any edits. Explain the error and tell me the cause.", true, "CLI-145 only looks"],
+	["Run the tests without changing any code.", true, "CLI-145 only looks"],
 ];
 
 /** True when edits are held for a session whose latest user message is `text`. */

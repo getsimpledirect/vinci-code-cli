@@ -1862,7 +1862,14 @@ export function shellCommandChangesFiles(command: string): boolean {
     while (words[index]?.startsWith("-")) index += /^-[Cc]$/.test(words[index]) ? 2 : 1;
     const action = words[index] ?? "";
     if (action === "stash") return !/^(?:list|show)$/.test(words[index + 1] ?? "");
-    if (action === "branch") return words.slice(index + 1).some((word) => /^(?:-[dDmMcCf]|--(?:delete|move|copy|force))$/.test(word));
+    // One rule for git actions that can lose work; the forms that only look (branch -a, tag -l, reflog) still run.
+    const options = words.slice(index + 1);
+    if (action === "branch") return options.some((word) => /^(?:-[a-zA-Z]*[dDmMcCf][a-zA-Z]*|--(?:delete|move|copy|force))$/.test(word));
+    if (action === "tag") return options.some((word) => /^(?:-[a-zA-Z]*[df][a-zA-Z]*|--(?:delete|force))$/.test(word));
+    if (action === "reflog") return /^(?:expire|delete)$/.test(options[0] ?? "");
+    if (action === "gc") return options.some((word) => /^--prune(?:=|$)/.test(word));
+    if (action === "worktree") return options[0] === "remove";
+    if (action === "update-ref") return true;
     return GIT_CHANGES.test(action) && !words.includes("--dry-run") && !(action === "clean" && words.some((word) => /^-[a-zA-Z]*n/.test(word))) && !(action === "apply" && words.includes("--check"));
   };
   visitShellCommands(
