@@ -3,34 +3,44 @@ import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Agent } from "@earendil-works/pi-agent-core";
 import { getModel, type Model } from "@earendil-works/pi-ai/compat";
 import { afterEach, expect, test, vi } from "vitest";
 import receipt from "../../../vinci/extensions/vinci-receipt.ts";
-import { AgentSession } from "../src/core/agent-session.ts";
 import type { AgentSessionRuntime } from "../src/core/agent-session-runtime.ts";
 import { AuthStorage } from "../src/core/auth-storage.ts";
 import { ModelRegistry } from "../src/core/model-registry.ts";
+import { createAgentSession } from "../src/core/sdk.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
+import { vinciMaskSecrets, vinciRememberKey } from "../src/core/vinci-mask-secrets.ts";
 import { runPrintMode } from "../src/modes/print-mode.ts";
 import { createTestExtensionsResult, createTestResourceLoader } from "./utilities.ts";
 
 // [vinci] CLI-147. Made up: no provider accepts it.
 const KEY = `sk-proj-${"Ab3dEf6hJk9mNp2qRs5t".repeat(2)}`;
 
+const BODY = "Ab3dEf6hJk9mNp2qRs5t".repeat(2);
+const HELD_KEYS = Symbol.for("vinci.mask.heldKeys");
+
 afterEach(() => {
+	delete (globalThis as { [HELD_KEYS]?: unknown })[HELD_KEYS];
 	vi.restoreAllMocks();
 	vi.unstubAllEnvs();
 });
 
-/** A real request to a local server that answers 400 and repeats the Authorization header. */
-async function runAgainstEchoServer(mode: "text" | "json") {
+/** A real request, through the SDK, to a local server that answers 400 and repeats the key it was sent. */
+async function runAgainstEchoServer(
+	mode: "text" | "json",
+	key = KEY,
+	say = (sent: string) => `bad header Authorization: Bearer ${sent}`,
+) {
 	let received = "";
 	const server = createServer((request, response) => {
 		received = String(request.headers.authorization);
 		response.writeHead(400, { "content-type": "application/json" });
-		response.end(JSON.stringify({ error: { message: `bad header Authorization: ${received}`, code: "bad_header" } }));
+		response.end(
+			JSON.stringify({ error: { message: say(received.replace(/^Bearer /, "")), code: "bad_header" } }),
+		);
 	});
 	await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
 	const directory = mkdtempSync(join(tmpdir(), "provider-error-mask-"));
@@ -41,10 +51,12 @@ async function runAgainstEchoServer(mode: "text" | "json") {
 		baseUrl: `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`,
 	} as Model<"openai-completions">;
 	const authStorage = AuthStorage.inMemory();
-	authStorage.setRuntimeApiKey(model.provider, KEY);
+	authStorage.setRuntimeApiKey(model.provider, key);
 	const sessionManager = SessionManager.create(directory, join(directory, "sessions"));
-	const session = new AgentSession({
-		agent: new Agent({ initialState: { model, systemPrompt: "Offline", tools: [] }, getApiKey: () => KEY }),
+	const { session } = await createAgentSession({
+		model,
+		authStorage,
+		noTools: "all",
 		sessionManager,
 		settingsManager: SettingsManager.inMemory({ retry: { enabled: false }, compaction: { enabled: false } }),
 		cwd: directory,
@@ -97,6 +109,55 @@ for (const mode of ["text", "json"] as const) {
 		expect(run.events.join("\n")).not.toContain(part);
 	});
 }
+
+// Each wording a provider might use, with a key format the masker knows and with one that has no format at all.
+const WORDINGS: Array<(sent: string) => string> = [
+	(sent) => `bad header Authorization: Bearer ${sent}`,
+	(sent) => `Incorrect API key provided: ${sent}.`,
+	(sent) => `Invalid API key: ${sent}`,
+	(sent) => `{"error":{"message":"key ${sent} is not allowed"}}`,
+	(sent) => `request to https://api.example.com/v1?key=${sent} failed`,
+];
+for (const prefix of ["sk-svcacct-", "sk-admin-", "xai-", ""]) {
+	test.each(WORDINGS.map((say) => [say("…"), say] as const))(`${prefix || "no prefix"}: %s`, async (_label, say) => {
+		vi.stubEnv("VINCI_CODE", "1");
+		const run = await runAgainstEchoServer("text", prefix + BODY, say);
+		expect(run.received).toBe(`Bearer ${prefix}${BODY}`);
+		expect(run.outcome.state).toBe("BLOCKED");
+		expect(run.outcome.reason).toMatch(/redacted|vinci-secret/);
+		for (const written of [run.stderr, run.stdout, run.file, run.events.join("\n")]) {
+			expect(written).not.toContain(BODY.slice(0, 14));
+		}
+	});
+}
+
+test("the new key formats are masked without being the session's own key", () => {
+	for (const prefix of ["sk-svcacct-", "sk-admin-", "xai-"]) {
+		expect(vinciMaskSecrets(`see ${prefix}${BODY} here`)).toBe(`see ${prefix.slice(0, 4)}…‹redacted› here`);
+	}
+	expect(vinciMaskSecrets(`see ${BODY} here`)).toBe(`see ${BODY} here`); // control: only the exact held key
+});
+
+test("both key lookups, and a key sent in a custom header, are remembered", async () => {
+	vi.stubEnv("VINCI_CODE", "1");
+	const headerKey = `h${BODY}`;
+	const authStorage = AuthStorage.inMemory();
+	authStorage.setRuntimeApiKey("custom", BODY);
+	const registry = ModelRegistry.inMemory(authStorage);
+	expect(await registry.getApiKeyForProvider("custom")).toBe(BODY);
+	expect(vinciMaskSecrets(`see ${BODY} here`)).toBe("see Ab3d…‹redacted› here");
+	const model = { ...getModel("openai", "gpt-4o-mini")!, provider: "custom", headers: { "x-api-key": headerKey } };
+	expect(await registry.getApiKeyAndHeaders(model)).toMatchObject({ ok: true, headers: { "x-api-key": headerKey } });
+	expect(vinciMaskSecrets(`see ${headerKey} here`)).toBe("see hAb3…‹redacted› here");
+});
+
+test("a stand-in key for a local server stays an ordinary word", () => {
+	for (const word of ["ollama", "not-needed", "local-model-server-key", ""]) vinciRememberKey(word);
+	const text = "ollama is not-needed by local-model-server-key";
+	expect(vinciMaskSecrets(text)).toBe(text);
+	vinciRememberKey(`Bearer ${BODY}`);
+	expect(vinciMaskSecrets(`see ${BODY} here`)).toBe("see Ab3d…‹redacted› here");
+});
 
 test("print masks a thrown error too", async () => {
 	vi.stubEnv("VINCI_CODE", "1");

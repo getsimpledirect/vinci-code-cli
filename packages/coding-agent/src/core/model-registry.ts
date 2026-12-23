@@ -38,6 +38,7 @@ import {
 	resolveConfigValueUncached,
 	resolveHeadersOrThrow,
 } from "./resolve-config-value.ts";
+import { vinciRememberRequestKeys } from "./vinci-mask-secrets.ts";
 
 // Schema for OpenRouter routing preferences
 const PercentileCutoffsSchema = Type.Object({
@@ -736,6 +737,7 @@ export class ModelRegistry {
 				headers = { ...headers, Authorization: `Bearer ${apiKey}` };
 			}
 
+			vinciRememberRequestKeys(apiKey, headers); // [vinci] CLI-147
 			return {
 				ok: true,
 				apiKey,
@@ -799,15 +801,14 @@ export class ModelRegistry {
 	 * Get API key for a provider.
 	 */
 	async getApiKeyForProvider(provider: string): Promise<string | undefined> {
-		const apiKey = await this.authStorage.getApiKey(provider);
-		if (apiKey !== undefined) {
-			return apiKey;
-		}
-
 		const providerApiKey = this.providerRequestConfigs.get(provider)?.apiKey;
-		return providerApiKey
-			? resolveConfigValueUncached(providerApiKey, this.authStorage.getProviderEnv(provider))
-			: undefined;
+		const apiKey =
+			(await this.authStorage.getApiKey(provider)) ??
+			(providerApiKey
+				? resolveConfigValueUncached(providerApiKey, this.authStorage.getProviderEnv(provider))
+				: undefined);
+		vinciRememberRequestKeys(apiKey); // [vinci] CLI-147
+		return apiKey;
 	}
 
 	/**
