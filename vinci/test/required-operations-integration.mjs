@@ -498,7 +498,10 @@ test("cancellation", () => {
   verification.recordVinciMutation();
   verification.recordVinciVerification("npm test", true, "The direct check passed.");
   const interrupted = assistant("", [], { stopReason: "aborted", errorMessage: "The provider stopped." });
-  assert.equal(build([interrupted], { changedFiles: ["verified.ts"] }).state, "DONE", "A verified completed mutation keeps the interrupted wrap-up exception.");
+  // CLI-146: a passed check covers the steps so far, so a cut with no proof that it was the end stays blocked.
+  const cut = build([interrupted], { changedFiles: ["verified.ts"] });
+  assert.equal(cut.state, "BLOCKED", "A verified change cut off before its end is not done.");
+  assert.equal(cut.reason, "The provider stopped. Changes so far are kept. Type continue to go on.");
   assertRequiredFailure(build([...failedWrite().slice(0, -1), interrupted], { changedFiles: ["verified.ts"] }));
 });
 test("persistence-readers", async () => {

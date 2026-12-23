@@ -97,7 +97,7 @@ export function remoteVerdictDisplay(
   // [#5/#6, review BLOCK-5] A BLOCKED that a hard stop forced is a fact about THIS session's
   // ability to finish; a remote VERIFIED_PASS speaks to the snapshot it verified, not to the
   // commit the harness refused. The verdict may sit alongside, the state stays BLOCKED.
-  // CLI-146: the same holds for a task the 120-second limit cut off before its end.
+  // CLI-146: the same holds for a task that a time limit or an error cut off before its end.
   if ((outcome.hardStop || outcome.requiredOperations?.length || outcome.cutOff) && outcome.state === "BLOCKED") {
     if (remoteVerdict && !remoteVerdict.staled && remoteVerdict.summary) {
       displayReason = `${outcome.reason}\nRemote verification reported: ${remoteVerdict.summary}`;

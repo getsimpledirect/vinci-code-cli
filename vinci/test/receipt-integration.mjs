@@ -774,7 +774,7 @@ const blocked = taskOutcome.classifyVinciTaskState(
   [],
   verification.getVinciVerificationState(),
 );
-assert.deepEqual(blocked, { state: "BLOCKED", reason: "BLOCKED: budget" });
+assert.deepEqual(blocked, { state: "BLOCKED", reason: "BLOCKED: budget", cutOff: "error" });
 // CLI-147: a provider error that repeats the request's key is masked, before the 240-character cut can split
 // the key, in each reason built from it: plain, after exhausted retries, cancelled retry, interrupted wrap-up.
 {
@@ -787,7 +787,12 @@ assert.deepEqual(blocked, { state: "BLOCKED", reason: "BLOCKED: budget" });
       ["plain", [failed, [], none]],
       ["exhausted retries", [failed, [], none, [], 5]],
       ["cancelled retry", [failed, [], none, [], undefined, "new-input"]],
-      ["interrupted wrap-up", [failed, ["auth.ts"], passed, []]],
+      ["cut after a passed check", [failed, ["auth.ts"], passed, []]],
+      ["interrupted wrap-up", [[
+        { role: "assistant", stopReason: "toolUse", content: [{ type: "toolCall", id: "p", name: "todo", arguments: {} }] },
+        { role: "toolResult", toolCallId: "p", toolName: "todo", content: [{ type: "text", text: "Plan · 1/1 done" }] },
+        { ...failed[0], content: [{ type: "text", text: "The login check is fixed." }] },
+      ], ["auth.ts"], passed, []]],
     ]) {
       const { reason } = taskOutcome.classifyVinciTaskState(...args);
       assert.ok(!reason.includes(key.slice(0, 14)), `${label}: ${reason}`);
@@ -815,6 +820,7 @@ const providerIdle = taskOutcome.classifyVinciTaskState(
 assert.deepEqual(providerIdle, {
   state: "BLOCKED",
   reason: "Vinci's provider stopped responding after repeated attempts. Continue to retry from where it paused.",
+  cutOff: "error",
 });
 const waiting = taskOutcome.classifyVinciTaskState(
   [{ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "WAITING: choose the deployment region." }] }],
@@ -823,18 +829,19 @@ const waiting = taskOutcome.classifyVinciTaskState(
 );
 assert.equal(waiting.state, "WAITING");
 
-// A provider failure AFTER current verification passed on changed work is an interrupted wrap-up,
-// not a blocked task (observed live: 21/21 tests green, then a stream stall produced bare BLOCKED).
+// CLI-146: a provider failure after the check passed is only an interrupted wrap-up when the plan was
+// complete and the summary had begun. With neither, the check covers the steps so far: stopped, and the
+// reason says that the changes are kept.
 const interruptedWrapUp = taskOutcome.classifyVinciTaskState(
   [{ role: "assistant", stopReason: "error", errorMessage: "Provider stream timed out after 120000ms without an event", content: [] }],
   ["csv2md.js", "test.js"],
   { ...verification.getVinciVerificationState(), status: "passed", summary: "node test.js: 21 passed." },
 );
-assert.equal(interruptedWrapUp.state, "DONE", "verified changed work interrupted at wrap-up stays DONE");
-assert.ok(
-  interruptedWrapUp.reason.includes("wrap-up was interrupted"),
-  "the receipt says the wrap-up, not the work, was interrupted",
-);
+assert.deepEqual(interruptedWrapUp, {
+  state: "BLOCKED",
+  reason: "Vinci's provider stopped responding after repeated attempts. Continue to retry from where it paused. Changes so far are kept. Type continue to go on.",
+  cutOff: "error",
+});
 // Stale or missing verification keeps the honest BLOCKED on the same failure.
 const interruptedUnverified = taskOutcome.classifyVinciTaskState(
   [{ role: "assistant", stopReason: "error", errorMessage: "Provider stream timed out after 120000ms without an event", content: [] }],
@@ -889,7 +896,7 @@ assert.equal(interruptedUnverified.state, "BLOCKED", "unverified interrupted wor
   assert.equal(wrapped.wrapUpInterrupted, "timeout");
   assert.equal(taskOutcome.isVinciTaskOutcome(wrapped), true);
   assert.equal(taskOutcome.isVinciTaskOutcome({ ...wrapped, wrapUpInterrupted: "error" }), false);
-  const uncoded = taskOutcome.buildVinciTaskOutcome({ ...input, messages: [{ ...timeout, errorCode: undefined }] });
+  const uncoded = taskOutcome.buildVinciTaskOutcome({ ...input, messages: [...planDone, { ...timeout, errorCode: undefined }] });
   assert.equal(uncoded.state, "DONE");
   assert.equal(uncoded.reason, "18 tests passed The final wrap-up was interrupted (Interrupted), but the verified work is complete.");
   assert.equal("wrapUpInterrupted" in uncoded, false);
@@ -933,6 +940,43 @@ assert.equal(interruptedUnverified.state, "BLOCKED", "unverified interrupted wor
     const row = taskOutcome.classifyVinciTaskState(rowMessages, ["auth.ts"], verified, []);
     assert.deepEqual(row, { state: "BLOCKED", reason: vinciGatewayTimeoutText(), cutOff: "timeout" }, label);
   }
+  const call = (name, args, text = "ok") => [
+    { role: "assistant", stopReason: "toolUse", content: [{ type: "toolCall", id: `after-${name}`, name, arguments: args }] },
+    { role: "toolResult", toolCallId: `after-${name}`, toolName: name, isError: false, content: [{ type: "text", text }] },
+  ];
+  const checked = { ...verified, command: "npm test" };
+  for (const [label, later] of [
+    ["a command that writes", call("bash", { command: "python3 gen.py > api.ts" })],
+    ["a command that moves a file", call("bash", { command: "mv a.ts b.ts" })],
+    ["a split task", call("orchestrate", { task: "more" }, "NOT FINISHED")],
+  ]) {
+    assert.equal(taskOutcome.classifyVinciTaskState([ask, ...planDone, ...later, timeout], ["auth.ts"], checked, []).state, "BLOCKED", `after the plan: ${label}`);
+  }
+  for (const later of [call("bash", { command: "npm test" }), call("rerun_check", {}), call("read", { path: "auth.ts" })]) {
+    assert.equal(taskOutcome.classifyVinciTaskState([ask, ...planDone, ...later, timeout], ["auth.ts"], checked, []).state, "DONE", "control: the check or a look after the plan");
+  }
+  for (const text of [
+    "Step 2 is not done yet, because the docs", "I fixed a.ts. The docs and the API are not written", "Two steps are left: the docs and",
+    "One test still fails in", "Then I add the API route to", "Let's add the API route", "Writing the docs for step 2:", "I could not finish the API",
+    "The docs weren't written",
+  ]) {
+    assert.equal(taskOutcome.classifyVinciTaskState([ask, ...planDone, cut(text)], ["auth.ts"], verified, []).state, "BLOCKED", `work left: ${text}`);
+  }
+  // The same rule for every other provider error, and for a stop by the user.
+  for (const [label, end, shown] of [
+    ["dropped connection", { errorMessage: "Connection error." }, "Connection error. Changes so far are kept. Type continue to go on."],
+    ["stream ended", { errorMessage: "terminated" }, "terminated. Changes so far are kept. Type continue to go on."],
+    ["stall", { errorMessage: "Provider stream timed out after 120000ms without an event" }, "Vinci's provider stopped responding after repeated attempts. Continue to retry from where it paused. Changes so far are kept. Type continue to go on."],
+    ["user stop", { stopReason: "aborted", errorMessage: "Request was aborted." }, "Request was aborted. Changes so far are kept. Type continue to go on."],
+  ]) {
+    const ended = { ...cut(midTask), errorCode: undefined, ...end };
+    const row = taskOutcome.buildVinciTaskOutcome({ ...input, messages: [ask, ended] });
+    assert.deepEqual([row.state, row.reason, row.cutOff], ["BLOCKED", shown, "error"], label);
+    assert.equal(taskOutcome.isVinciTaskOutcome(row), true, label);
+    assert.equal(receipt.remoteVerdictDisplay(row, { status: "VERIFIED_PASS", summary: "Passed" }).state, "BLOCKED", `${label}: remote pass`);
+    assert.equal(taskOutcome.classifyVinciTaskState([ask, ...planDone, { ...ended, content: timeout.content }], ["auth.ts"], verified, []).state, "DONE", `${label}: control, the summary after the last step`);
+  }
+  assert.ok(taskOutcome.classifyVinciTaskState([ask, { ...cut(midTask), errorCode: undefined, errorMessage: "x".repeat(400) }], ["auth.ts"], verified, []).reason.endsWith("… Changes so far are kept. Type continue to go on."));
   assert.match(vinciGatewayTimeoutText(), /Type continue to go on in smaller steps\./);
   assert.equal(taskOutcome.classifyVinciTaskState([ask, ...planDone, timeout], ["auth.ts"], verified, []).state, "DONE", "control: the summary after the last step");
   const midTaskOutcome = taskOutcome.buildVinciTaskOutcome({ ...input, messages: [ask, cut(midTask)] });
@@ -970,8 +1014,7 @@ assert.equal(interruptedUnverified.state, "BLOCKED", "unverified interrupted wor
     for (const [label, messagesForRow, state, localState] of [
       ["unverified changed work", [done], remoteState, "DONE_UNVERIFIED"],
       ["failed local check", [done], { ...remoteState, status: "failed", summary: "2 tests failed" }, "BLOCKED"],
-      ["uncoded provider error, unverified", [uncodedError], remoteState, "BLOCKED"],
-      ["uncoded error, verified", [uncodedError], { ...remoteState, status: "passed", summary: "18 tests passed" }, "DONE"],
+      ["uncoded error in the summary, verified", [...planDone, uncodedError], { ...remoteState, status: "passed", summary: "18 tests passed" }, "DONE"],
     ]) {
       assert.equal(
         taskOutcome.classifyVinciLocalTaskState(messagesForRow, ["auth.ts"], state).state,
@@ -995,6 +1038,8 @@ assert.equal(interruptedUnverified.state, "BLOCKED", "unverified interrupted wor
         { state: "BLOCKED", reason: vinciGatewayTimeoutText(), cutOff: "timeout" },
         `coded timeout, ${label}: a remote pass does not finish a cut task`,
       );
+      const dropped = taskOutcome.classifyVinciTaskState([uncodedError], ["auth.ts"], state);
+      assert.deepEqual([dropped.state, dropped.cutOff], ["BLOCKED", "error"], `other error, ${label}: a remote pass does not finish a cut task`);
     }
     const kept = taskOutcome.classifyVinciTaskState([...planDone, timeout], ["auth.ts"], { ...remoteState, status: "passed", summary: "18 tests passed" });
     assert.deepEqual(kept, { state: "DONE", reason: `18 tests passed ${WRAP_UP_TIMEOUT_SENTENCE}`, wrapUpInterrupted: "timeout" });
