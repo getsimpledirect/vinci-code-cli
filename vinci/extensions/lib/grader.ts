@@ -150,11 +150,27 @@ export function requestTextForbidsEdits(text: string): boolean {
 export const NO_EDIT_STEER_LINE = "The user asked for no changes in this task; do not edit files.";
 
 // A short list of plain no-edit wordings. A limit scoped to one thing ("do not change the API",
-// "no changes to the README") does not match: the object must be files/anything/the project as a
+// "no changes to the README") does not match: the object must be files/code/anything/the project as a
 // whole, and a following "else/to/in/outside/except …" scope or "any other …" cancels it.
+const NOT_TO = String.raw`(?:(?:do|must|should|may|can) not|cannot|(?:don|mustn|shouldn|can)['’]?t|never)(?: please)?`;
+// CLI-145: "edit or change", "create, update or delete": a list counts when one of its verbs means any change.
+const ANY_CHANGE = "(?:change|edit|modify|touch|write|update|alter)";
+const LISTED_CHANGE = "(?:change|edit|modify|touch|write|update|alter|create|add|delete|remove|rename|move|fix|refactor|rewrite)";
+const CHANGE_LIST = String.raw`(?:${LISTED_CHANGE}(?:\s*,\s*(?:or\s+|and\s+)?|\s+(?:or|and)\s+))*${ANY_CHANGE}(?:(?:\s*,\s*(?:or\s+|and\s+)?|\s+(?:or|and)\s+)${LISTED_CHANGE})*`;
+const NOT_SCOPED = String.raw`(?!['’]s\b|\s+(?:else|in|under|outside|except|other than|besides|apart from)\b)`;
+// "code" also names smaller things ("the code style"), so only words that end or join a clause may follow it.
+const WHOLE_CODE = String.raw`(?:any(?: of)?\s+|all\s+)?(?:(?:the|my|our|your|this|existing|source|project)\s+){0,2}code(?:base)?(?=\s*(?:$|[.,;:!?)\n–—-]|(?:and|but|or|so|just|only|yet|please|at all|for now|here|now|itself|anywhere)\b))`;
+const WHOLE_PROJECT = String.raw`(?!any\s+other\b)(?:anything|any(?: of)?(?: the| my| your)?(?: other| project)? files?|(?:the|my|project) files|files|the project|the repo(?:sitory)?|${WHOLE_CODE})\b${NOT_SCOPED}`;
+const NOT_SCOPED_CHANGES = String.raw`(?!\s+(?:to|in|under|outside|except|other than|besides|apart from)\b)`;
 const PLAIN_NO_EDIT = [
-	/\b(?:do not|don['’]?t|never)\s+(?:change|edit|modify|touch)\s+(?!any\s+other\b)(?:anything|any(?: of)?(?: the| my| your)?(?: other| project)? files?|(?:the|my|project) files|files|the project|the repo(?:sitory)?)\b(?!['’]s\b|\s+(?:else|in|under|outside|except|other than|besides|apart from)\b)/i,
-	/\b(?:do not|don['’]?t|never)\s+make\s+(?:any\s+)?(?:changes|edits)\b(?!\s+(?:to|in|under|outside|except|other than|besides|apart from)\b)/i,
+	new RegExp(String.raw`\b${NOT_TO}\s+${CHANGE_LIST}\s+${WHOLE_PROJECT}`, "i"),
+	new RegExp(String.raw`\b${NOT_TO}\s+make\s+(?:any\s+)?(?:changes|edits)\b${NOT_SCOPED_CHANGES}`, "i"),
+	// "Make no changes": an instruction only at a clause start ("why do my edits make no changes?" is not one).
+	new RegExp(String.raw`(?:^|[.!?;:,\n]|\b(?:please|and|but|then|just|(?:must|should)))\s*make\s+no\s+(?:changes|edits)\b${NOT_SCOPED_CHANGES}`, "i"),
+	new RegExp(String.raw`\bwithout\s+(?:changing|editing|modifying|touching|updating|altering)\s+${WHOLE_PROJECT}`, "i"),
+	new RegExp(String.raw`\bwithout\s+making\s+(?:any\s+)?(?:changes|edits)\b${NOT_SCOPED_CHANGES}`, "i"),
+	/\b(?:only|just|review|explain|audit)\b[^.!?\n]*,\s*no (?:changes|edits)(?: please)?\s*(?:[.!;,]|$)/i,
+	/(?:^\s*|[.!?;:]\s+)this is read-only\s*(?:[.!;:,]|$)/i,
 	/(?:^\s*|[.!?;:]\s+)no (?:changes|edits)(?: please)?\s*(?:[.!;,]|$)/i,
 	/\b(?:this is a|keep (?:it|this)|stay|be)\s+read-only\b|\bread-only (?:request|task|question|review|look)\b/i,
 	/\bjust (?:look|looking|take a look)\b/i,
@@ -166,18 +182,26 @@ const PLAIN_NO_EDIT = [
 // "I'll fix it myself"); when unsure, the no-edit holds and only our steers stay quiet.
 const POSITIVE_EDIT =
 	/(?:^|[.;:!?,\n]|\b(?:just|but|and|then|please|now))\s*(?:(?:just|but|then|please|now)\s+)*(?:fix|repair|implement|update|refactor|rewrite|patch|add|create|edit|change|modify|apply|commit|write|delete|remove|replace|insert|append|revert)\b/i;
+// CLI-145: after a comma or "and", an edit verb is an instruction only when it takes an object ("and fix it");
+// otherwise it is a noun in a list ("the create, update and delete handlers", "between add and remove").
+const EDIT_WORD =
+	"(?:fix|repair|implement|update|refactor|rewrite|patch|add|create|edit|change|modify|apply|commit|write|delete|remove|replace|insert|append|revert)";
+const EDIT_INSTRUCTION = new RegExp(
+	String.raw`(?:^|[.;:!?\n]|\b(?:just|but|then|please|now))\s*(?:(?:just|but|then|please|now)\s+)*${EDIT_WORD}\b(?!\s*,\s*(?:(?:and|or)\s+)?${EDIT_WORD}\b(?!\s+(?:it|them|the|this|that|these|those|my|our|a|an|any|all|every|each)\b))|(?:,|\band)\s*${EDIT_WORD}\s+(?:it|them|this|that|these|those|the|a|an|any|all|every|each|my|our|your|its|their|both|what(?:ever)?)\b`,
+	"i",
+);
 const QUESTION_CLAUSE =
 	/\?\s*$|^\W*(?:how|what|why|which|where|when|should|would|could|can|tell me|explain|describe|suggest|show me)\b/i;
 
 function plainNoEditRequest(prose: string): boolean {
 	if (!PLAIN_NO_EDIT.some((pattern) => pattern.test(prose))) return false;
 	const affirmative = prose
-		.replace(/[\w-]*(?:[\\/.][\w-]+)+[\\/]?|[\w-]+[\\/]/g, " ")
+		.replace(/[\w-]*(?:[\\/.][\w-]+)+[\\/]?|[\w-]+[\\/]/g, " the file ")
 		.replace(/\b(?:do not|don['’]?t|never|not|no|without)\b.*?(?=\b(?:but|and|then|instead|just)\b|[.;:!?,\n]|$)/gim, " ")
 		.split(/(?<=[.;:!?\n])/)
 		.filter((clause) => !QUESTION_CLAUSE.test(clause))
 		.join(" ");
-	return !POSITIVE_EDIT.test(affirmative);
+	return !EDIT_INSTRUCTION.test(affirmative);
 }
 
 /**
@@ -205,7 +229,9 @@ function missedNoEditRequest(text: string): boolean {
 	const unfenced = text
 		.replace(/```[\s\S]*?(?:```|$)|~~~[\s\S]*?(?:~~~|$)/g, " ")
 		.replace(/^\s*>.*$/gm, " ")
-		.replace(/`[^`\n]*(?:`|$)|"(?:\\.|[^"\\])*"/g, " ");
+		.replace(/`[^`\n]*(?:`|$)|"(?:\\.|[^"\\])*"/g, " ")
+		// A quotation after a colon that ends the message ("Explain this: '…'") is a quote, however long.
+		.replace(/:\s*'(?:[^']|(?<=\w)'(?=\w))*'\s*$/, ": ");
 	const prose = unfenced.replace(
 		/(?<!\w)'(?:\\.|(?![.!?;]\s)[^'’\\]){0,400}'(?!\w)|“[^”]{0,400}”|‘(?:(?![.!?;]\s)[^’]){0,400}’(?!\w)/g,
 		" ",
@@ -213,13 +239,13 @@ function missedNoEditRequest(text: string): boolean {
 	if (!PLAIN_NO_EDIT.some((pattern) => pattern.test(prose))) return false;
 	const affirmative = unfenced
 		.replace(/(?<!\w)'(?:\\.|[^'\\]){0,400}'(?!\w)|“[^”]{0,400}”|‘[^’]{0,400}’/g, " ")
-		.replace(/(?<![\w-])[\w-]*(?:[\\/.][\w-]+)+[\\/]?|(?<![\w-])[\w-]+[\\/]/g, " ")
+		.replace(/(?<![\w-])[\w-]*(?:[\\/.][\w-]+)+[\\/]?|(?<![\w-])[\w-]+[\\/]/g, " the file ")
 		.replace(NEGATED_OBJECT_EDIT, " no ")
 		.replace(/\b(?:do not|don['’]?t|never|not|no|without)\b.*?(?=\b(?:but|and|then|instead|just)\b|[.;:!?,\n]|$)/gim, " ")
 		.split(/(?<=[.;:!?\n])/)
 		.filter((clause) => !QUESTION_CLAUSE.test(clause))
 		.join(" ");
-	return !POSITIVE_EDIT.test(affirmative);
+	return !EDIT_INSTRUCTION.test(affirmative);
 }
 
 // CLI-112 (#360): a question alone never starts a repair. "Can/could/would/will you … <edit verb>" or

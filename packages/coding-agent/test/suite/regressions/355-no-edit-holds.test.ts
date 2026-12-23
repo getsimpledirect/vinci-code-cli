@@ -166,6 +166,40 @@ const RECOGNITION: Array<[input: string | string[], forbidsEdits: boolean, note:
 	["Please update the README and don't change any other files.", false, "F1 other"],
 	["Don't change anything. What else could be wrong?", true, "F1 control"],
 	["Don't change any other files.", false, "F1 other, no instruction"],
+	// CLI-145: the wordings that were missed, or were cancelled by a plain list of nouns.
+	["Do not change any code. Explain the bug.", true, "CLI-145"],
+	["Don't touch the code, just explain why it fails.", true, "CLI-145"],
+	["Don't modify my code.", true, "CLI-145"],
+	["Make no changes. Explain why the test fails.", true, "CLI-145"],
+	["Make no changes", true, "CLI-145"],
+	["Explain why the test fails without changing anything.", true, "CLI-145"],
+	["Please make no edits, only tell me what is wrong.", true, "CLI-145"],
+	["You must not edit any files.", true, "CLI-145"],
+	["Do not edit or change any files.", true, "CLI-145"],
+	["Do not write any files. Explain.", true, "CLI-145"],
+	["Review only, no changes.", true, "CLI-145"],
+	["This is read-only. Look at the build.", true, "CLI-145"],
+	["Do not create, update or delete any files.", true, "CLI-145 verb list"],
+	["Look into it without making any changes.", true, "CLI-145"],
+	["Do not change any files. Review the create, update and delete handlers.", true, "CLI-145 nouns"],
+	["Don't change any files. Explain the difference between add and remove.", true, "CLI-145 nouns"],
+	["Do not change anything. Compare fetch, patch, and apply.", true, "CLI-145 nouns"],
+	["No changes please. Summarise the commit, revert, and merge flow.", true, "CLI-145 nouns"],
+	["Do not change any files; check read, write and delete permissions.", true, "CLI-145 nouns"],
+	["Do not change any code. Explain: create, update and delete.", true, "CLI-145 nouns"],
+	// Controls: a scoped limit, or a real instruction, is still not a no-edit request.
+	["Do not change the code style. Fix the bug.", false, "CLI-145 scoped"],
+	["Don't change any code in vendor.", false, "CLI-145 scoped"],
+	["Do not change the code style.", false, "CLI-145 scoped"],
+	["Make no changes to the API.", false, "CLI-145 scoped"],
+	["Do not create any new files.", false, "CLI-145 scoped"],
+	["Fix the bug without changing any files in vendor.", false, "CLI-145 scoped"],
+	["Fix the test without changing any code.", false, "CLI-145 instruction"],
+	["Do not change any code yet, look at the bug and fix it.", false, "CLI-145 instruction"],
+	["Don't change any files, fix and commit the bug", false, "CLI-145 instruction"],
+	["Do not write any files, update src/app.ts in place.", false, "CLI-145 instruction"],
+	["Do not change any files, but add, update and delete the rows.", false, "CLI-145 instruction"],
+	["Why does the script make no changes?", false, "CLI-145 question"],
 ];
 
 /** True when edits are held for a session whose latest user message is `text`. */
@@ -291,6 +325,22 @@ describe("Issue #355: plain no-edit words hold", () => {
 		expect(report).toContain("I haven’t edited any files to repair it");
 		expect(report).not.toMatch(pushesEdit);
 		expect(f.sent).toEqual([]);
+
+		// CLI-145: the same with wordings that used to be missed, or cancelled by a list of nouns.
+		for (const prompt of [
+			"Do not change any code. Find out which test is broken.",
+			"You must not edit any files. Find out which test is broken.",
+			"Do not change any files. Test the create, update and delete handlers.",
+			"Find out which test is broken without changing anything.",
+		]) {
+			resetVinciVerificationState();
+			clearVinciAutomationStop();
+			const missed = createFixture([verification]);
+			await missed.type(prompt);
+			recordVinciVerification(CHECK, false, "1 failed: expected 5, got -1", true, "behavioral");
+			expect(await missed.answer("The check fails because add subtracts."), prompt).not.toMatch(pushesEdit);
+			expect(missed.sent, prompt).toEqual([]);
+		}
 
 		// A change made anyway leaves the check stale: the follow-up only reruns it, with the no-changes line.
 		resetVinciVerificationState();
@@ -520,6 +570,12 @@ describe("Issue #355: plain no-edit words hold", () => {
 		expect(holdsEdits("Do not change files. The log says ‘It’s broken. Update failed.’")).toBe(false);
 		expect(holdsEdits("the log says 'Error. Do not change any files.'")).toBe(true);
 		expect(holdsEdits(`the log says '${"a ".repeat(201)}do not change files'`)).toBe(true);
+	});
+
+	it("CLI-145: a quotation after a colon that ends the message is a quote", () => {
+		expect(holdsEdits("Explain this: 'Do not change any files. Then look at the code.'")).toBe(false);
+		expect(holdsEdits("Explain this: 'Error'. Do not change any files in this 'mode'.")).toBe(false);
+		expect(holdsEdits("Look at this: 'Error'. Do not change any files. It is 'odd'")).toBe(true);
 	});
 
 	it("CLI-117: a blank latest message keeps the earlier no-edit request", () => {

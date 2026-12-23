@@ -68,6 +68,7 @@ import {
   classifyVinciModelError,
   describeVinciModelError,
 } from "./vinci-model-provenance.ts";
+import { shellCommandChangesFiles } from "./vinci-guard.ts";
 
 type Category = "delete" | "deps" | "config";
 
@@ -653,7 +654,11 @@ export default function (pi: ExtensionAPI) {
       }
     }
 
-    if ((event.toolName === "write" || event.toolName === "edit") && taskIsAdvisory) {
+    // CLI-145: a shell command that changes files is the same step by another way.
+    const changesFiles = event.toolName === "write" || event.toolName === "edit" ||
+      (event.toolName === "bash" && taskIsAdvisory &&
+        shellCommandChangesFiles(String((event.input as { command?: unknown }).command ?? "")));
+    if (changesFiles && taskIsAdvisory) {
       return {
         block: true,
         reason: VINCI_ADVISORY_REFUSAL,

@@ -264,6 +264,55 @@ check("an advisory request cannot silently become a file edit", advisoryWrite?.b
 check("the advisory guard tells the model to keep the turn read-only", /read-only/i.test(advisoryWrite?.reason ?? ""));
 check("read-only inspection remains available for an advisory request", await callTool("read", { path: "README.md" }) === undefined);
 
+// CLI-145 (F10): after a plain question, a shell command that changes files is refused, like write and edit.
+const ask = async (text) => {
+  for (const handler of handlers.input ?? []) await handler({ type: "input", text, source: "interactive" }, context);
+};
+const CHANGES = [
+  "mv cart.js old.js",
+  "touch new.js",
+  "cp cart.js copy.js",
+  "git checkout -- cart.js",
+  "git -C . restore cart.js",
+  "git stash",
+  `python3 -c "open('cart.js','w').write('x')"`,
+  `python3 -c "import os; os.rename('a','b')"`,
+  `node -e "require('fs').writeFileSync('cart.js','x')"`,
+  `node -e "require('fs').renameSync('a','b')"`,
+  "npm test; mv a b",
+  "if true; then touch a; fi",
+  "(cd sub && mv a b)",
+  "bash -c 'mv a b'",
+  "timeout 5 mv a b",
+  "find . -name x -exec mv {} y ;",
+  "echo $(touch a)",
+];
+const LOOKS = [
+  "npm test",
+  "node --test cart.test.mjs",
+  "git status && git log -3 && git diff",
+  "git stash list",
+  "git apply --check fix.patch",
+  `grep -n "mv a b" cart.js`,
+  `node -e "console.log([1,2].map((x) => x + 1))"`,
+  `python3 -c "print(open('cart.js').read())"`,
+  "find . -name cart.js",
+  "command -v touch",
+];
+await ask("Why does the cart test fail?");
+for (const command of CHANGES) {
+  const refused = await callTool("bash", { command });
+  check(`after a question, refused: ${command}`, refused?.block === true && /Keep this turn read-only/.test(refused.reason));
+}
+for (const command of LOOKS) {
+  check(`after a question, allowed: ${command}`, await callTool("bash", { command }) === undefined);
+}
+await ask("Fix the cart test.");
+for (const command of CHANGES) {
+  const result = await callTool("bash", { command });
+  check(`after an edit request, not refused as a question: ${command}`, !/Keep this turn read-only/.test(result?.reason ?? ""));
+}
+
 for (const handler of handlers.input ?? []) {
   await handler({ type: "input", text: "Please add auth to this repo", source: "interactive" }, context);
 }

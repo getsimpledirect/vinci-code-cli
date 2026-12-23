@@ -1827,6 +1827,58 @@ export function interpreterWriteTargets(command: string, depth = 0): string[] {
   return targets.map((target) => changesCwd && !isAbsolute(target) ? "" : target);
 }
 
+const CHANGES_FILES = /^(?:mv|cp|touch|mkdir|ln|tee|dd|install|truncate|rename|shred|unlink|rmdir|chmod|chown|patch|rsync)$/;
+const GIT_CHANGES = /^(?:add|am|apply|checkout|cherry-pick|clean|commit|merge|mv|pull|rebase|reset|restore|revert|rm|switch)$/;
+// Inline code that changes files other than through open/writeFile, which interpreterWriteTargets reads.
+const INLINE_CHANGES: Record<InterpreterKind, RegExp> = {
+  python: /\b(?:os\.(?:rename|renames|replace|remove|unlink|mkdir|makedirs|rmdir|removedirs|truncate|link|symlink|chmod|system)|shutil\.(?:copy\w*|move|rmtree)|\w*\.?(?:write_text|write_bytes|unlink|touch|mkdir|rmdir))\s*\(/,
+  node: /\b(?:rename|unlink|rm|rmdir|mkdir|copyFile|cp|truncate|symlink|link|chmod|writeFile|appendFile)(?:Sync)?\s*\(/,
+  ruby: /\bFile(?:Utils)?\.(?:rename|delete|unlink|mv|cp|rm\w*|touch|mkdir\w*|write|symlink|truncate)\b/,
+  perl: /\b(?:rename|unlink|mkdir|rmdir|symlink)\b/,
+};
+
+/**
+ * CLI-145: does this command plainly change files? Used to refuse it when the user only asked a question,
+ * as write and edit already are. A plain `rm` is left out: it already asks the user first. A script file, a
+ * package script or a formatter can still change files; this reads the command, not what it runs.
+ */
+export function shellCommandChangesFiles(command: string): boolean {
+  let changes = isShellFileWrite(command) || interpreterWriteTargets(command).length > 0;
+  const wordsChange = (input: string[]): boolean => {
+    let words = tokenWriterWords(input);
+    if (/^(?:timeout|nice)$/.test(words[0] ?? "")) {
+      let index = 1;
+      while (index < words.length && /^(?:-|\d)/.test(words[index])) index++;
+      words = tokenWriterWords(words.slice(index));
+    }
+    const name = (words[0]?.split("/").pop() ?? "").replace(/^\\/, "").toLowerCase();
+    if (CHANGES_FILES.test(name)) return !words.slice(1).some((word) => /^--(?:help|version|dry-run)$/.test(word));
+    if (name === "find") {
+      const at = words.findIndex((word) => /^-(?:exec|execdir|ok|okdir)$/.test(word));
+      return at !== -1 && wordsChange(words.slice(at + 1));
+    }
+    if (name !== "git") return false;
+    let index = 1;
+    while (words[index]?.startsWith("-")) index += /^-[Cc]$/.test(words[index]) ? 2 : 1;
+    const action = words[index] ?? "";
+    if (action === "stash") return !/^(?:list|show)$/.test(words[index + 1] ?? "");
+    return GIT_CHANGES.test(action) && !words.includes("--dry-run") && !(action === "apply" && words.includes("--check"));
+  };
+  visitShellCommands(
+    command,
+    (part) => {
+      if (changes) return;
+      const heredoc = part.redirects.find((redirect) => /^<<-?$/.test(redirect.op))?.heredocBody;
+      const inline = interpreterInlinePayloadFromWords(part.words, heredoc);
+      changes = wordsChange(part.words) || (inline !== null && INLINE_CHANGES[inline.kind].test(inline.payload));
+    },
+    (fallback) => {
+      changes ||= shellSegments(fallback).some((segment) => wordsChange(shellWords(commandBody(segment))));
+    },
+  );
+  return changes;
+}
+
 /** Compatibility seam for existing extensions; safety decisions consume ALL targets below. */
 export function interpreterWriteTarget(command: string): string | null {
   return interpreterWriteTargets(command)[0] ?? null;
