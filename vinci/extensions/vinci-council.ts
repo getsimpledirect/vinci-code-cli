@@ -21,7 +21,7 @@ import { BorderedLoader, DynamicBorder, getMarkdownTheme } from "@earendil-works
 import { Container, Markdown, matchesKey, Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { sanitizePlainText, vinciPlainPresentation } from "./lib/cli-presentation.ts";
-import { canonicalVinciClass } from "./lib/vinci-class.ts";
+import { canonicalVinciClass, vinciClassForCurrentKey } from "./lib/vinci-class.ts";
 import {
   installVinciUsageAccumulator,
   recordVinciTaskCall,
@@ -114,7 +114,7 @@ export async function runCouncil(
   const strongerClass = nextTierId(model);
   let fallbackNotice: string | undefined;
   if (strongerClass) {
-    const advisor = registry.find("vinci", strongerClass) as CtxModel | undefined;
+    const advisor = vinciClassForCurrentKey(registry, model, strongerClass) as CtxModel | undefined;
     if (!advisor) {
       fallbackNotice = `Vinci ${strongerClass} is unavailable. Council synthesis will be served by ${model.name ?? model.id}; Vinci is not silently selecting a cheaper class.`;
     } else {

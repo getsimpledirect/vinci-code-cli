@@ -32,7 +32,7 @@ import { execFileSync } from "node:child_process";
 import { relative, resolve } from "node:path";
 import { classifyCompletionResult, complete, type UserMessage } from "@earendil-works/pi-ai/compat";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { canonicalVinciClass } from "./lib/vinci-class.ts";
+import { canonicalVinciClass, vinciClassForCurrentKey } from "./lib/vinci-class.ts";
 import { clearVinciAutomationStop, requestVinciAutomationStop, sendVinciControl } from "./lib/control.ts";
 import {
   clearVinciHardStop,
@@ -756,7 +756,7 @@ export async function getUnstuck(ctx: ExtensionContext, stuckKey: string, recent
   if (idx >= 0) {
     for (let i = TIER_ORDER.length - 1; i > idx; i--) {
       const classId = TIER_ORDER[i];
-      const m = ctx.modelRegistry.find("vinci", classId) as typeof ctx.model | undefined;
+      const m = vinciClassForCurrentKey(ctx.modelRegistry, ctx.model, classId) as typeof ctx.model | undefined;
       if (!m) {
         unavailableClasses.push(classId);
         continue;

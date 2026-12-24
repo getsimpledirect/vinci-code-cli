@@ -14,7 +14,7 @@
 import { classifyCompletionResult, complete, type UserMessage } from "@earendil-works/pi-ai/compat";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { canonicalVinciClass } from "./lib/vinci-class.ts";
+import { canonicalVinciClass, vinciClassForCurrentKey, vinciClassNeedsOtherKey } from "./lib/vinci-class.ts";
 import {
   installVinciUsageAccumulator,
   recordVinciTaskCall,
@@ -76,11 +76,15 @@ export async function askStronger(
   // class". Auto's effective class is unknown, so the reply names the serving class without
   // claiming it is stronger. Start below the first tier so a one-tier list still yields an opinion.
   const idx = model.id === AUTO_CLASS ? -1 : TIER_ORDER.indexOf(canonicalVinciClass(model.id));
+  // CLI-155: another provider's "auto" (OpenRouter has one) is not Vinci Auto, and its key must not go to Vinci.
+  if (model.id === AUTO_CLASS && TIER_ORDER.some((classId) => vinciClassNeedsOtherKey(registry, model, classId))) {
+    return { unavailableClasses, unknownClass: true };
+  }
   // An id we cannot place at all must fail HONEST, not silently (#182).
   if (idx < 0 && model.id !== AUTO_CLASS) return { unavailableClasses, unknownClass: true };
   for (let i = TIER_ORDER.length - 1; i > idx; i--) {
     const classId = TIER_ORDER[i];
-    const m = registry.find("vinci", classId) as CtxModel | undefined;
+    const m = vinciClassForCurrentKey(registry, model, classId) as CtxModel | undefined;
     if (!m) {
       unavailableClasses.push(classId);
       continue;
