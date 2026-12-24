@@ -69,10 +69,10 @@ const MAX_INTERPOLATION_LENGTH = 256;
 const MAX_INTERPOLATION_DEPTH = 16;
 
 const ASSIGNMENT_SECRET_KEY =
-	"(?:api[_-]?key|secret|token|password|passwd|pwd|authorization|access[_-]?key|private[_-]?key|client[_-]?secret|auth[_-]?token|credential|session[_-]?secret|encryption[_-]?key|webhook[_-]?secret)";
+	"(?:api[_-]?key|secret|token|password|passwd|passphrase|pwd|authorization|access[_-]?key|private[_-]?key|client[_-]?secret|auth[_-]?token|credential|session[_-]?secret|encryption[_-]?key|webhook[_-]?secret)";
 const BARE_SECRET_KEY = "(?:access|refresh|key)";
 const PROPERTY_SECRET_KEY =
-	"(?:api[_-]?key|secret|token|password|passwd|pwd|authorization|access[_-]?key|private[_-]?key|client[_-]?secret|auth[_-]?token|credential|session[_-]?secret|encryption[_-]?key|webhook[_-]?secret)";
+	"(?:api[_-]?key|secret|token|password|passwd|passphrase|pwd|authorization|access[_-]?key|private[_-]?key|client[_-]?secret|auth[_-]?token|credential|session[_-]?secret|encryption[_-]?key|webhook[_-]?secret)";
 const SECRET_PROPERTY = new RegExp(`(?:^|[_.-])${PROPERTY_SECRET_KEY}(?:$|[_.-])`, "i");
 
 function isSecretProperty(name: string): boolean {
@@ -91,8 +91,14 @@ function isKnownSentinel(value: string): boolean {
 
 const PLACEHOLDER_WORD = String.raw`(?:[A-Z][A-Z0-9_-]{0,19}|user(?:name)?|region|bucket[-_]name|project[-_]id|password|passphrase|token|secret|key|id|host|api[-_]?key|client[-_]?secret|default|fallback|changeme|placeholder|example|sample|dummy|todo|fixme|(?:your|my)[-_][a-z0-9]+(?:[-_][a-z0-9]+)*|v?\d+(?:\.\d+){1,3}|path/to/(?:file|directory)|email@example\.com)`;
 const PLACEHOLDER_CONTENT = new RegExp(`^(?:${PLACEHOLDER_WORD}|<${PLACEHOLDER_WORD}>)$`);
-const PLACEHOLDER_VALUE =
-	/^(?:\{\{.*\}\}|%.*%|x{3,}|\.{2,}|[-_]+|0+|n\/?a)$|(?:^|[_-])(?:your|my)(?:[_-]|$)|example|placeholder|change[_-]?me|replace[_-]?(?:me|this|with|here)|dummy|sample|todo|fixme|goes[_-]?here|_here$|-here$|paste[_-]?(?:here|your)|enter[_-]?your/i;
+const PLACEHOLDER_SHAPE = /^(?:\{\{.*\}\}|%.*%|x{3,}|\.{2,}|[-_]+|0+|n\/?a)$/i;
+// Whole words only: "Todo" at the start of a password does not make it a placeholder (CLI-148).
+const PLACEHOLDER_PHRASE =
+	/(?:^|[_-])(?:your|my)(?:[_-]|$)|(?:^|[^a-z0-9])(?:example|dummy|sample|todo|fixme)(?:[^a-z0-9]|$)|placeholder|change[_-]?me|replace[_-]?(?:me|this|with|here)|goes[_-]?here|_here$|-here$|paste[_-]?(?:here|your)|enter[_-]?your/i;
+// The keys in the AWS documentation end this way.
+const DOCUMENTATION_KEY = /EXAMPLE(?:KEY)?$/;
+// Password punctuation, or a part that mixes letters and digits ("my-Rex2019"), is not placeholder prose.
+const NOT_PLACEHOLDER_PROSE = /[!@#$%^&*+=?~]|[a-z]\d|\d[a-z]/i;
 
 function isPlaceholderContent(value: string): boolean {
 	return (
@@ -162,7 +168,9 @@ function isPlaceholderValue(value: string): boolean {
 	if (isKnownSentinel(value)) return true;
 	if (value.startsWith("${")) return isInterpolationPlaceholder(value);
 	if (value.startsWith("<") && value.endsWith(">")) return isPlaceholderContent(value.slice(1, -1));
-	return value.length <= MAX_PLACEHOLDER_LENGTH && PLACEHOLDER_VALUE.test(value);
+	if (value.length > MAX_PLACEHOLDER_LENGTH) return false;
+	if (PLACEHOLDER_SHAPE.test(value) || DOCUMENTATION_KEY.test(value)) return true;
+	return PLACEHOLDER_PHRASE.test(value) && !NOT_PLACEHOLDER_PROSE.test(value);
 }
 
 // Cloud Run `--set-secrets` / env-mapping lists point at secret names, not secret values. Validate the
@@ -490,7 +498,38 @@ const TOKEN_PATTERNS = [
 	/(?:AKIA|ASIA)[0-9A-Z]{16}/g,
 	/A[CK][0-9a-f]{32}(?![0-9a-f])/g,
 	/AIza[0-9A-Za-z_-]{35}/g,
+	/shp(?:at|ss|ca|pa)_[A-Fa-f0-9]{32}(?![A-Fa-f0-9])/g,
+	/do[opr]_v1_[a-f0-9]{64}(?![a-f0-9])/g,
+	/xapp-\d-[A-Z0-9]{8,}-\d{8,}-[a-f0-9]{32,}/g,
+	/https:\/\/hooks\.slack\.com\/(?:services|workflows)\/[A-Za-z0-9/_-]{20,}/g,
+	/lin_api_[A-Za-z0-9]{32,}/g,
+	/AGE-SECRET-KEY-1[A-Z0-9]{50,}/g,
 ];
+
+// CLI-148: secrets known by where they stand on a command line or in a header. Group 1 stays, group 2 is
+// the value. Every gap is bounded, so scanning stays linear.
+const POSITION_PATTERNS = [
+	/(\bcurl\b[^\n|;&]{0,400}?\s(?:-u|--user)[ \t=]?["']?[^\s:"']{1,128}:)([^\s"']{3,})/g,
+	/(\b(?:mysql|mysqldump|mysqladmin|mariadb)\b[^\n|;&]{0,400}?\s-p["']?)([^\s"']{3,})/g,
+	/(\baws_secret_access_key[ \t]+)([A-Za-z0-9/+]{40})(?![A-Za-z0-9/+])/gi,
+	/(\b(?:Set-)?Cookie[ \t]*:[ \t]*)([^\s=;"'`]{1,128}=[^\r\n"'`]{8,})/gi,
+	/((?<![\w-])--(?:password|passphrase|token|secret|api-key|client-secret|access-token|auth-token)[ \t]+["']?)([^\s"'`-][^\s"'`]{3,})/g,
+];
+
+function maskByPosition(text: string, render: SecretRenderer): string {
+	let output = text;
+	for (const pattern of POSITION_PATTERNS) {
+		output = output.replace(pattern, (whole, before: string, value: string) => {
+			// "the --token flag": a plain lower-case word after an option is prose, or cannot be told from it.
+			if (before.trimStart().startsWith("--") && /^[a-z]+[.,;:)]?$/.test(value)) return whole;
+			// `--secret id=npmrc` names a build secret, and `"$(cat pw.txt)"` is a command, not its output.
+			if (value.startsWith("$(") || (/--secret[ \t]/.test(before) && value.startsWith("id="))) return whole;
+			if (value.includes(RED) || isPlaceholderValue(value) || isCodeReference(value)) return whole;
+			return `${before}${render(value, "secret")}`;
+		});
+	}
+	return output;
+}
 
 function maskPrivateKeys(text: string, render: SecretRenderer): string {
 	if (!text.includes("PRIVATE KEY")) return text;
@@ -562,6 +601,15 @@ function patternMaskSecretsBeforeKeys(
 		/(\b[a-z][a-z0-9+.-]{0,63}:\/\/[^\s:@/]*:)([^\s:@/]{3,})(@)/gi,
 		(_match, prefix: string, password: string, at: string) => `${prefix}${render(password, "secret")}${at}`,
 	);
+	// A password that itself holds `@`, `:` or `/`: up to the last `@` of the run. `host:8080/…@…` is a port.
+	output = output.replace(
+		/(\b[a-z][a-z0-9+.-]{0,63}:\/\/[^\s:@/]{0,128}:)(?!\d{1,5}\/)([^\s"'`<>]{3,256})(@)(?=[A-Za-z0-9[])/gi,
+		(whole, prefix: string, password: string, at: string) =>
+			/[:@/]/.test(password) && !password.includes(RED) && !password.includes("<vinci-")
+				? `${prefix}${render(password, "secret")}${at}`
+				: whole,
+	);
+	if (assignments) output = maskByPosition(output, render);
 	for (const tokenPattern of TOKEN_PATTERNS) {
 		output = output.replace(tokenPattern, (value) => render(value, "secret"));
 	}

@@ -1940,10 +1940,10 @@ function staticUnverifiedNote(text: string, isWeb: boolean, ranTheCode = false):
   return clean ? `${clean}\n\n${suffix}` : suffix;
 }
 
-function zeroCollectionUnverifiedNote(text: string, command: string, madeChanges: boolean): string {
+function zeroCollectionUnverifiedNote(text: string, command: string, madeChanges: boolean, changedNothing: boolean): string {
   // CLI-112: "Done" claims work; with nothing changed the note is a report under the answer.
   if (!madeChanges) {
-    return keepModelText(text, `${shortCommand(command)} ran without executing tests, so nothing was verified. I haven’t changed anything.`);
+    return keepModelText(text, `${shortCommand(command)} ran without executing tests, so nothing was verified.${changedNothing ? " I haven’t changed anything." : ""}`, changedNothing);
   }
   const warning = `Done — please check it: ${shortCommand(command)} ran without executing tests, so nothing was verified.`;
   const clean = text
@@ -2057,6 +2057,21 @@ const CHANGE_CLAIM =
 const isSuccessSentence = (sentence: string) =>
   hasVerificationSuccessClaim(sentence) || (SUCCESS_SENTENCE.test(sentence) && !CONDITIONAL.test(sentence));
 const isChangeClaim = (sentence: string) => CHANGE_CLAIM.test(sentence);
+// CLI-148: work named as earlier, or done outside the project's files, can be true with no file changed now.
+const NOT_THIS_TASKS_FILES =
+  /\b(?:earlier|previously|before|last time|yesterday|pull request|PRs?|issue|ticket|comment|label|description|branch|plan|summary|answer|list)\b/i;
+const isFalseChangeClaim = (sentence: string) => isChangeClaim(sentence) && !NOT_THIS_TASKS_FILES.test(sentence);
+const NO_FILE_CHANGED_NOTE = "Vinci found no file changed in this task.";
+
+/** The model says it changed the project, and Vinci recorded no change: say so under the answer. */
+function withNoFileChangedNote(text: string): string {
+  let claimed = false;
+  dropSentences(text, (sentence) => {
+    claimed ||= isFalseChangeClaim(sentence);
+    return false;
+  });
+  return claimed ? `${text.trim()}\n\n${NO_FILE_CHANGED_NOTE}` : text;
+}
 
 /** Drops matching sentences from prose lines; code (fenced or indented) is left alone. */
 function dropSentences(text: string, drop: (sentence: string) => boolean): string {
@@ -2079,12 +2094,16 @@ function dropSentences(text: string, drop: (sentence: string) => boolean): strin
 // CLI-112 (#360): our report is added under the model's answer, never put in its place. Every report it
 // carries says the work is not confirmed, so dropped are: the model's own Blocked/WAITING status lines
 // (the report is the status), and sentences claiming success or a passing check.
-function keepModelText(text: string, report: string): string {
+// With nothing changed, sentences claiming a change go too (CLI-148).
+function keepModelText(text: string, report: string, changedNothing = false): string {
   const statusFree = text
     .split("\n")
     .filter((line) => !vinciBlockedStatusLine(line) && !/^\s*WAITING\s*[:—]/i.test(line))
     .join("\n");
-  const kept = dropSentences(statusFree, isSuccessSentence).trim();
+  const kept = dropSentences(
+    statusFree,
+    (sentence) => isSuccessSentence(sentence) || (changedNothing && isFalseChangeClaim(sentence)),
+  ).trim();
   return kept ? `${kept}\n\n${report}` : report;
 }
 
@@ -2305,6 +2324,11 @@ export default function (pi: ExtensionAPI) {
   let turnMutationBaseline: WorkingTreeMutationBaseline | null = null;
   let deviationCheckedThisTurn = false;
   let mutatingBashThisTurn = false;
+  // Changed and untracked paths when the user's prompt arrived; null outside a git repository.
+  let promptPaths: Set<string> | null = null;
+  // True once any file may have changed in this session, by whatever means. A new prompt resets the
+  // verification state, so "Summarize what you did" would otherwise look like a false claim (CLI-148).
+  let filesTouchedInSession = false;
   // [#190 residual] The model ran the changed code through an ad-hoc interpreter harness
   // (node -e / node script.js / python script.py, exit 0). Feeds ONLY the static-project hedge
   // wording — never the behavioral-evidence gate: counting arbitrary interpreter runs as gate
@@ -2323,6 +2347,7 @@ export default function (pi: ExtensionAPI) {
     clearVerificationWorking();
     continueAfterTurn = false;
     const before = getVinciVerificationState();
+    if (before.variant === "normal" && before.mutationRevision > 0) filesTouchedInSession = true;
     const exhaustedRecovery = before.variant === "normal" && before.recoveryAttempts >= MAX_RECOVERY_ATTEMPTS;
     const resume = RESUME_PROMPT.test(text);
     // CLI-113: an answered question stays answered only across a bare continue of that question.
@@ -2338,6 +2363,10 @@ export default function (pi: ExtensionAPI) {
       persistVerificationState();
     }
     await captureTurnMutationBaseline(cwd);
+    // A "continue" is the same task: its files are compared with those at the first prompt.
+    const paths = turnMutationBaseline?.digest?.broad ?? null;
+    if (promptPaths && paths && digestChanged(promptPaths, paths)) filesTouchedInSession = true;
+    if (!resume) promptPaths = paths;
   };
   const showVerificationWorking = (ctx: ExtensionContext, message = VERIFICATION_WORKING_MESSAGE) => {
     if (!ctx.hasUI) return;
@@ -2521,6 +2550,9 @@ export default function (pi: ExtensionAPI) {
     // lib/control.ts are process-global with a different lifecycle, and the reset on new user
     // input (a new task) stays as-is.
     const persisted = persistedVerificationState(ctx);
+    // A resumed session has earlier work that is not known here.
+    filesTouchedInSession = Boolean(persisted);
+    promptPaths = null;
     resetVinciVerificationState();
     if (persisted) hydrateVinciVerificationState(persisted);
     persistVerificationState();
@@ -2716,6 +2748,7 @@ export default function (pi: ExtensionAPI) {
     if (event.toolName !== "bash") return;
     const command = String((event.input as { command?: unknown }).command ?? "").trim();
     const mutatingBashBefore = mutatingBashThisTurn;
+    const filesTouchedBefore = filesTouchedInSession;
     const stateBefore = getVinciVerificationState();
     const memoBefore = snapshotVinciRequiredCheckMemo();
     const keepUndo = (recorded: boolean) => {
@@ -2735,6 +2768,7 @@ export default function (pi: ExtensionAPI) {
           // be put back exactly, so the record stays (fail closed).
           if (recorded && !isDeepStrictEqual(parseVinciVerificationState(stateBefore), { ...stateBefore })) return false;
           mutatingBashThisTurn = mutatingBashBefore;
+          filesTouchedInSession = filesTouchedBefore;
           if (!recorded) return true;
           restoreVinciVerificationStateWithMemo(stateBefore, memoBefore);
           persistVerificationState();
@@ -2742,7 +2776,11 @@ export default function (pi: ExtensionAPI) {
         },
       };
     };
-    if (bashLooksMutating(command)) mutatingBashThisTurn = true;
+    if (bashLooksMutating(command)) {
+      mutatingBashThisTurn = true;
+      // A plain test run looks like it could write; where git shows the files, the paths tell instead.
+      if (!isDirectVerificationCommand(command) || !turnMutationBaseline?.digest) filesTouchedInSession = true;
+    }
     const checkClass = classifyVerificationCommand(command);
     if (checkClass !== "behavioral") return keepUndo(false);
     recordVinciVerificationAttempt(command, checkClass);
@@ -2760,6 +2798,7 @@ export default function (pi: ExtensionAPI) {
         return;
       }
       if (!event.isError) {
+        filesTouchedInSession = true; // a document too, which is no recorded mutation
         const path = String(event.input.path ?? event.input.file_path ?? "");
         if (needsVerification(path)) {
           // This path passed the doc-exclusion gate, so the warranted-fact is known-true (#187).
@@ -3036,6 +3075,16 @@ export default function (pi: ExtensionAPI) {
     await reconcileTurnMutationDigest(ctx.cwd);
 
     const state = getVinciVerificationState();
+    // The project's paths now against those at the prompt: a new file that a script made (untracked, never
+    // a recorded mutation) counts as a change too.
+    const pathsNow = turnMutationBaseline?.digest?.broad;
+    const pathsKnown = Boolean(promptPaths && pathsNow);
+    const pathsChanged = Boolean(promptPaths && pathsNow && digestChanged(promptPaths, pathsNow));
+    const changedNothing =
+      state.variant === "normal" &&
+      state.mutationRevision === 0 &&
+      !filesTouchedInSession &&
+      !pathsChanged;
     if (state.variant === "normal" && hasVinciZeroCollectionAttempt(state)) {
       continueAfterTurn = false;
       requestVinciAutomationStop(state.summary, "verification");
@@ -3046,6 +3095,7 @@ export default function (pi: ExtensionAPI) {
           text,
           state.behavioralAttemptCommand || state.command,
           state.mutationRevision > 0,
+          changedNothing,
         ),
       );
       const annotated = await maybeAnnotateDeviation(
@@ -3074,6 +3124,11 @@ export default function (pi: ExtensionAPI) {
       return { message: annotated ?? blocked };
     }
     const text = textContent(event.message.content);
+    // Under a finished answer the note needs proof, so the paths must be known.
+    const noFileChanged = (answer: string) =>
+      changedNothing && pathsKnown && !currentRequestIsQuestion(ctx)
+        ? withNoFileChangedNote(answer)
+        : answer;
     if (
       state.variant === "normal" &&
       (state.status === "stale" || state.status === "failed" || hasIncompleteVinciBehavioralAttempt(state)) &&
@@ -3086,7 +3141,7 @@ export default function (pi: ExtensionAPI) {
     }
     if (state.variant === "normal" && state.status === "passed") {
       const text = textContent(event.message.content);
-      const receipt = groundedCompletionReceipt(text);
+      const receipt = noFileChanged(groundedCompletionReceipt(text));
       const rewritten = receipt === text
         ? event.message
         : replaceAssistantText(event.message, receipt);
@@ -3100,13 +3155,16 @@ export default function (pi: ExtensionAPI) {
       return receipt === text ? undefined : { message: rewritten };
     }
     if (state.variant === "normal" && state.status !== "failed" && state.status !== "stale") {
+      const answer = noFileChanged(text);
+      const rewritten = answer === text ? event.message : replaceAssistantText(event.message, answer);
       const annotated = await maybeAnnotateDeviation(
-        event.message,
+        rewritten,
         ctx,
         deviationMutationRevision,
         false,
       );
-      return annotated ? { message: annotated } : undefined;
+      if (annotated) return { message: annotated };
+      return answer === text ? undefined : { message: rewritten };
     }
     const recoveryStatus: "stale" | "failed" =
       state.status === "failed" ? "failed" : "stale";
@@ -3119,7 +3177,9 @@ export default function (pi: ExtensionAPI) {
     // An edit that never applied (failed, no check command): the model's text describes a change that is
     // not there, so that closure still stands alone (CLI-112 rule 1). Every other closure keeps the answer.
     const withAnswer = (report: string) =>
-      recoveryStatus === "failed" && !recoveryCommand ? report : keepModelText(text, report);
+      recoveryStatus === "failed" && !recoveryCommand
+        ? report
+        : keepModelText(text, report, changedNothing);
     if (state.variant === "normal" && state.status === "failed" && currentRequestForbidsEdits(ctx)) {
       continueAfterTurn = false;
       setVinciContinuationPending(false);

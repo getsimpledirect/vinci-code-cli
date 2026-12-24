@@ -152,11 +152,36 @@ const declinedGlobal = globalThis as VinciDeclinedGlobal;
 if (!declinedGlobal[DECLINED_STORE_KEY]) declinedGlobal[DECLINED_STORE_KEY] = [];
 const declinedActions: DeclinedAction[] = declinedGlobal[DECLINED_STORE_KEY];
 
+// One command of a chain: everything up to an unquoted `&&`, `||`, `;` or newline.
+const CHAIN_STEP = /(?:'[^']*'|"(?:\\[\s\S]|[^"\\])*"|\\[\s\S]|(?<!&)&(?!&)|(?<!\|)\|(?!\|)|[^;&|\n\\])/;
+const CHAIN_STEPS = new RegExp(`${CHAIN_STEP.source}+`, "g");
+// Steps that only prepare the next one; never what the user was asked about.
+const SETUP_STEP = /^(?:(?:cd|pushd|popd|export|unset|set|source|\.|true|:)(?:\s|$)|[A-Za-z_]\w*=\S*$)/;
+const DELETE_STEP = /(?:^|[\s/\\])(?:rm|rmdir|unlink|shred|trash|rimraf)(?:\s|$)|\s-delete\b|\bgit\s+(?:\S+\s+)*?(?:clean|rm)\b/i;
+
+/**
+ * CLI-148: which part of a chain the user declined. `cd sub && rm .git/index` is about the `rm`, not the
+ * `cd`: `match` is that step, and `shown` keeps the preparation it needs so the command works as printed.
+ * When the step cannot be told apart, both are the whole command.
+ */
+function declinedPart(action: string, command: string): { shown: string; match: string } {
+  const flat = (text: string) => text.replace(/\s+/g, " ").trim();
+  const whole = flat(command);
+  const grouped = /^[({]/.test(whole);
+  const steps = (command.match(CHAIN_STEPS) ?? [])
+    .map((step) => flat(grouped ? step.replace(/^[\s({]+|[\s)}]+$/g, "") : step))
+    .filter(Boolean);
+  const effects = steps.filter((step) => !SETUP_STEP.test(step));
+  const step = effects.length === 1 ? effects[0] : /\b(?:delete|remove)/i.test(action) ? effects.find((s) => DELETE_STEP.test(s.replace(/'[^']*'|"[^"]*"/g, "_"))) : undefined;
+  if (!step) return { shown: whole, match: whole };
+  const setup = steps.slice(0, steps.indexOf(step)).filter((s) => SETUP_STEP.test(s));
+  return { shown: [...setup, step].join(" && "), match: step };
+}
+
 /** The user declined an action in an approval prompt ("Skip it", "No, don't"). Kept for this task. */
 export function recordVinciDeclinedAction(action: string, detail = ""): void {
-  // The first command of a chain is what the model proposes ("rm .git/index && git reset" -> "rm .git/index").
-  const first = detail.split(/&&|\|\||;|\n/)[0]?.replace(/\s+/g, " ").trim() ?? "";
-  const entry = { action: action.trim(), detail: first.length > 60 ? `${first.slice(0, 59)}…` : first, match: first.toLowerCase() };
+  const { shown, match } = declinedPart(action, detail);
+  const entry = { action: action.trim(), detail: shown.length > 60 ? `${shown.slice(0, 59)}…` : shown, match: match.toLowerCase() };
   if (!entry.action || declinedActions.some((d) => d.action === entry.action && d.match === entry.match)) return;
   declinedActions.push(entry);
   if (declinedActions.length > 5) declinedActions.shift();

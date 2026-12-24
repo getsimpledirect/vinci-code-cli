@@ -50,7 +50,7 @@ function createRepo(): string {
 	return dir;
 }
 
-function createFixture() {
+function createFixture(snapshots = false) {
 	const handlers: Record<string, Array<(event: unknown, ctx: unknown) => Promise<unknown>>> = {};
 	const branch: Array<{ type: string; message?: unknown; customType?: string; data?: unknown }> = [];
 	const sent: string[] = [];
@@ -71,6 +71,17 @@ function createFixture() {
 		sendMessage(message: { content: string }) {
 			sent.push(String(message.content));
 		},
+		// Without this the extension has no snapshot of the project, as outside a git repository.
+		...(snapshots && {
+			async exec(command: string, args: string[], options: { cwd: string }) {
+				return {
+					code: 0,
+					killed: false,
+					stderr: "",
+					stdout: execFileSync(command, args, { ...options, encoding: "utf8" }),
+				};
+			},
+		}),
 		registerCommand() {},
 		registerTool() {},
 		appendEntry(customType: string, data: unknown) {
@@ -88,10 +99,21 @@ function createFixture() {
 	};
 	return {
 		sent,
+		cwd: ctx.cwd,
 		async type(text: string) {
 			branch.push({ type: "message", message: { role: "user", content: [{ type: "text", text }] } });
 			await emit("input", { text, source: "interactive" });
 			await emit("agent_start", {});
+		},
+		async edit(path: string, content: string) {
+			writeFileSync(join(ctx.cwd, path), content, "utf8");
+			await emit("tool_result", {
+				toolName: "edit",
+				toolCallId: "e1",
+				input: { path },
+				isError: false,
+				content: [{ type: "text", text: "Edited." }],
+			});
 		},
 		async bash(command: string, output: string, isError = false) {
 			const input = { command };
@@ -317,6 +339,92 @@ describe("Issue #360: no false change claim; the answer is kept", () => {
 			);
 			expect(final, claim).not.toContain(claim);
 		}
+	});
+
+	it("CLI-148: a change claim with no file changed is dropped from a failed check's report", async () => {
+		vi.stubEnv("VINCI_CODE", "1");
+		const f = createFixture();
+		await f.type(EDIT);
+		recordVinciVerification(CHECK, false, "1 failed", true, "behavioral");
+		const final = await f.answer("The bug is in add. I've fixed the rounding bug in cart.js.");
+		expect(final).toMatch(/^The bug is in add\.\n\n/);
+		expect(final).not.toContain("I've fixed");
+	});
+
+	it.each([
+		["no file changed", "I've fixed the rounding bug in cart.js.", EDIT, "none", true],
+		["a file changed", "I've fixed the rounding bug in cart.js.", EDIT, "edit", false],
+		["a script made a new file", "I've updated the generated file.", EDIT, "new file", false],
+		["no snapshot of the project", "I've fixed the rounding bug in cart.js.", EDIT, "no snapshot", false],
+		["a question", "I've fixed the rounding bug in cart.js.", "Why was the cart total wrong?", "none", false],
+		["earlier work", "I fixed that earlier in cart.js.", EDIT, "none", false],
+		["work outside the files", "I've updated the pull request description.", EDIT, "none", false],
+		["no claim", "The bug is in add.", EDIT, "none", false],
+	])("CLI-148: the no-change note under a finished answer: %s", async (_name, answer, request, change, note) => {
+		vi.stubEnv("VINCI_CODE", "1");
+		const f = createFixture(change !== "no snapshot");
+		await f.type(request);
+		if (change === "new file") writeFileSync(join(f.cwd, "generated.js"), "1\n", "utf8");
+		if (change === "edit") {
+			recordVinciMutation("", true);
+			recordVinciVerification(CHECK, true, "1 passed", false, "behavioral");
+		}
+		const final = await f.answer(answer);
+		expect(final.includes("Vinci found no file changed in this task.")).toBe(note);
+		expect(final.startsWith(answer)).toBe(true);
+	});
+
+	it.each(["Summarize what you did.", "Thanks!", "Run the tests.", "Write a commit message for this."])(
+		"CLI-148: work from an earlier message gets no no-change note: %s",
+		async (next) => {
+			vi.stubEnv("VINCI_CODE", "1");
+			const f = createFixture(true);
+			await f.type(EDIT);
+			await f.edit("cart.js", "export const total = 2;\n");
+			recordVinciVerification(CHECK, true, "1 passed", false, "behavioral");
+			await f.answer("I've fixed the rounding bug in cart.js.");
+			await f.type(next);
+			expect(getVinciVerificationState().mutationRevision).toBe(0);
+			const claim = "I've updated cart.js so the total rounds.";
+			expect(await f.answer(claim)).toBe(claim);
+			recordVinciVerification(CHECK, false, "1 failed", true, "behavioral");
+			expect(await f.answer(claim)).toContain(claim);
+		},
+	);
+
+	it("CLI-148: a test run that finds no tests keeps a true sentence from an earlier message", async () => {
+		vi.stubEnv("VINCI_CODE", "1");
+		const f = createFixture(true);
+		await f.type(EDIT);
+		await f.edit("cart.js", "export const total = 2;\n");
+		await f.answer("I've fixed the rounding bug in cart.js.");
+		await f.type("Run the tests.");
+		recordVinciVerification("npm test", false, "no tests ran", false, "behavioral", undefined, true, undefined, true);
+		const final = await f.answer("I've fixed the rounding bug in cart.js. There are no tests yet.");
+		expect(final).toBe(
+			"I've fixed the rounding bug in cart.js. There are no tests yet.\n\nnpm test ran without executing tests, so nothing was verified.",
+		);
+	});
+
+	it("CLI-148: a failing test run through the shell does not hide a false change claim", async () => {
+		vi.stubEnv("VINCI_CODE", "1");
+		const f = createFixture(true);
+		await f.type(EDIT);
+		await f.bash("npm test", "✖ add (1.2ms)\n  AssertionError: -1 !== 5\nℹ fail 1", true);
+		expect(getVinciVerificationState().status).toBe("failed");
+		const final = await f.answer("The bug is in add. I've fixed the rounding bug in cart.js.");
+		expect(final).toMatch(/^The bug is in add\.\n\n/);
+		expect(final).not.toContain("I've fixed");
+	});
+
+	it("CLI-148: a document edited with the edit tool counts as a change", async () => {
+		vi.stubEnv("VINCI_CODE", "1");
+		const f = createFixture(true);
+		writeFileSync(join(f.cwd, "README.md"), "old\n", "utf8");
+		await f.type("Update the README.");
+		await f.edit("README.md", "new\n");
+		expect(getVinciVerificationState().mutationRevision).toBe(0);
+		expect(await f.answer("I've updated README.md.")).toBe("I've updated README.md.");
 	});
 
 	it("with nothing changed, the model's change claim leaves the held-step handoff and the zero-test note claims no work", async () => {
