@@ -111,7 +111,7 @@ const REFUSED_REQUEST = /(?<![=\w.-])(?:400|401|403|404|413|422)(?![\w.-])|inval
 // CLI-150: refusals of ONE request (its size, shape or content). The other parts can still succeed. Any sign of
 // a key, access or model refusal in the same text makes it a refusal of the whole task.
 const ONE_REQUEST_REFUSED = /(?<![=\w.-])(?:400|413|422)(?![\w.-])|\brefusal\b/i;
-const EVERY_REQUEST_REFUSED = /(?<![=\w.-])(?:401|403|404)(?![\w.-])|invalid_api_key|api.?key|unauthori[sz]ed|permission|\bmodel\b[^.]*\b(?:not|unknown|invalid|unsupported)\b|\b(?:unknown|invalid|unsupported) model\b/i;
+const EVERY_REQUEST_REFUSED = /(?<![=\w.-])(?:401|403|404)(?![\w.-])|invalid_api_key|api.?key|unauthori[sz]ed|permission|\bmodel\b.{0,80}?\b(?:does not exist|not found|not (?:available|supported|allowed))\b|\b(?:unknown|invalid|unsupported) model\b(?! (?:input|output|request|response))/i;
 // Vinci's own per-request cost ceiling arrives as a 402, but it is about one request, not about the credit.
 const COST_CEILING = "This request exceeds the per-request cost ceiling.";
 const OTHER_PROVIDER_NO_CREDIT = /(?<![=\w.-])402(?![\w.-])|insufficient_quota|quota exceeded|out of budget|billing/i;
@@ -778,7 +778,7 @@ export default function (pi: ExtensionAPI) {
       }
 
       let run: Promise<Orchestration> | undefined;
-      const result = await ctx.ui.custom<Orchestration | null>((tui, theme, _kb, done) => {
+      let result = await ctx.ui.custom<Orchestration | null>((tui, theme, _kb, done) => {
         const loader = new BorderedLoader(tui, theme, "Taking charge · planning…");
         loader.onAbort = () => done(null);
         run = runOrchestrator(model, { ...opts, signal: loader.signal }, task, cwd, registry, taskId, (msg) => setPhase(loader, `Taking charge · ${msg}`));
@@ -788,27 +788,30 @@ export default function (pi: ExtensionAPI) {
         return loader;
       });
 
+      const cancelled = !result;
       if (!result) {
         ctx.ui.notify("Orchestration cancelled", "info");
-        // CLI-150: the panel closes at once; the parts that were already finished follow when the run has ended.
-        const ended = await run?.catch(() => undefined);
-        const finished = finishedPartsText(ended?.parts ?? []);
-        if (finished) ctx.ui.notify(`Finished parts, not combined:\n\n${finished}`, "info");
-        return;
+        // CLI-150: the first panel closes at once. When the run has ended, the parts that were already finished get
+        // a panel of their own (a notice would be replaced by the next one).
+        const ended = await run?.catch((error) => error instanceof OrchestrationStoppedError ? error : undefined);
+        if (!ended || !finishedPartsText(ended.parts)) return;
+        const reason = ended instanceof OrchestrationStoppedError ? ended.reason : "";
+        result = { synthesis: withFinishedParts(reason, ended.parts).trim(), parts: [], failures: [] };
       }
+      const shown = result;
 
       await ctx.ui.custom((_tui, theme, _kb, done) => {
         const container = new Container();
         const border = new DynamicBorder((s: string) => theme.fg("accent", s));
         const mark = (v: Verdict) => (v === "pass" ? "✓" : v === "needs-work" ? "⚠" : "·");
         container.addChild(border);
-        const title = theme.fg("accent", theme.bold("  Vinci orchestrated this"));
+        const title = theme.fg("accent", theme.bold(cancelled ? "  Orchestration cancelled" : "  Vinci orchestrated this"));
         container.addChild(new Text(title, 1, 0));
-        if (result.failures.length) container.addChild(new Text(theme.fg("warning", `  ${failureNotice(result.failures).reason}`), 1, 0));
-        container.addChild(new Markdown(result.synthesis, 1, 1, getMarkdownTheme()));
-        if (result.parts.length) {
+        if (shown.failures.length) container.addChild(new Text(theme.fg("warning", `  ${failureNotice(shown.failures).reason}`), 1, 0));
+        container.addChild(new Markdown(shown.synthesis, 1, 1, getMarkdownTheme()));
+        if (shown.parts.length) {
           container.addChild(new Text(theme.fg("dim", "  How I broke it down:"), 1, 0));
-          for (const p of result.parts) {
+          for (const p of shown.parts) {
             const badge = p.tier ? theme.fg("accent", `  ↑ ${p.tier}`) : "";
             container.addChild(new Text(theme.fg("dim", `  ${mark(p.verdict)} ${p.task}`) + badge, 1, 0));
           }

@@ -94,7 +94,7 @@ const KEY = `sk-${"A1b2C3d4E5f6G7h8".repeat(3)}`; // made up
 		assert.deepEqual(workerNoCredit.counts, { worker: 2, review: 0, summary: 0 });
 		assert.match(workerNoCredit.text, NO_CREDIT);
 
-		for (const [status, message, shown = message] of [[400, "400 Bad Request: messages is malformed"], [413, "413 request too large"], [402, COST_CEILING_402, "This request exceeds the per-request cost ceiling. Try a smaller request."]]) {
+		for (const [status, message, shown = message] of [[400, "400 Bad Request: messages is malformed"], [413, "413 request too large"], [400, "400 refusal: the model will not complete this request"], [402, COST_CEILING_402, "This request exceeds the per-request cost ceiling. Try a smaller request."]]) {
 			const partRefused = await run({ Beta: refused(message) });
 			assert.deepEqual(partRefused.counts, { worker: 3, review: 2, summary: 1 }, `${status}: the other parts are still worked, reviewed and combined`);
 			assert.ok(partRefused.text.startsWith(`NOT FINISHED: part 2 ("Beta part") failed and produced no result; the request for part 2 was refused: ${shown}${shown.endsWith(".") ? "" : "."} Do not report the task as done.\n\n`), partRefused.text);
@@ -106,7 +106,7 @@ const KEY = `sk-${"A1b2C3d4E5f6G7h8".repeat(3)}`; // made up
 			assert.deepEqual(kept(both.text), ["Alpha", "Gamma"], `${status}, then the summary without credit: the finished parts are kept`);
 		}
 		// A key, access or model refusal is not about one part: it still ends the task at once.
-		for (const message of ["403 Forbidden", "400 API key not valid", "400 The model forte does not exist"]) {
+		for (const message of ["403 Forbidden", "400 API key not valid", "400 The model gpt-4.1 does not exist"]) {
 			const forbidden = await run({ Alpha: refused(message) });
 			assert.equal(forbidden.counts.worker, 2, message);
 			assert.ok(forbidden.details.stopped.includes(message), forbidden.details.stopped);
@@ -161,27 +161,43 @@ const KEY = `sk-${"A1b2C3d4E5f6G7h8".repeat(3)}`; // made up
 			if (plain === undefined) delete process.env.VINCI_PLAIN;
 			else process.env.VINCI_PLAIN = plain;
 		}
-		// Esc in the /orchestrate panel: it closes at once, and the finished parts follow.
-		notices.length = 0;
-		let onEscape;
-		prepare({}, (key) => { if (key === "summary") onEscape(); });
+		// Esc in the /orchestrate panel: it closes at once, then the finished parts get a panel of their own.
 		const { initTheme } = await loader.import("@earendil-works/pi-coding-agent", { default: false });
 		initTheme("dark", false);
 		const theme = { fg: (_color, text) => text, bold: (text) => text };
-		ctx.ui.custom = (factory) => new Promise((done) => {
-			const panel = factory({ requestRender() {} }, theme, {}, (value) => { panel.dispose(); done(value); });
-			onEscape = () => panel.handleInput("\x1b");
-		});
 		const savedTerm = process.env.TERM;
 		process.env.TERM = "xterm-256color";
 		try {
-			await command.handler("Do Alpha, Beta and Gamma", ctx);
+			for (const [name, replies, escapeAt, reason] of [
+				["during the summary", {}, "summary", undefined],
+				["while a refused review waits for the other one", { "review Alpha": refused(BALANCE_402) }, "review Beta", NO_CREDIT],
+			]) {
+				notices.length = 0;
+				let onEscape;
+				const panels = [];
+				ctx.ui.custom = (factory) => new Promise((done) => {
+					const panel = factory({ requestRender() {} }, theme, {}, (value) => { panel.dispose?.(); done(value); });
+					if (!onEscape) onEscape = () => panel.handleInput("\x1b");
+					else {
+						panels.push(panel.render(120).join("\n"));
+						done(undefined);
+					}
+				});
+				prepare(replies, async (key) => {
+					if (key !== escapeAt) return;
+					await new Promise((settle) => setTimeout(settle, 30));
+					onEscape();
+				});
+				await command.handler("Do Alpha, Beta and Gamma", ctx);
+				assert.deepEqual(notices, ["Orchestration cancelled"], name);
+				assert.equal(panels.length, 1, `Esc ${name}: the finished parts are shown`);
+				assert.deepEqual(kept(panels[0]), NAMES, `Esc ${name}: ${panels[0]}`);
+				if (reason) assert.match(panels[0], reason);
+			}
 		} finally {
 			if (savedTerm === undefined) delete process.env.TERM;
 			else process.env.TERM = savedTerm;
 		}
-		assert.equal(notices[0], "Orchestration cancelled");
-		assert.deepEqual(kept(notices.at(-1)), NAMES, `Esc in the panel: ${notices.at(-1)}`);
 	} finally {
 		stops.clearVinciHardStop(keepTaskId);
 		faux.unregister();
