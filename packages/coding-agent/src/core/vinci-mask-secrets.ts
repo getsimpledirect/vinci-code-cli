@@ -94,7 +94,7 @@ const PLACEHOLDER_CONTENT = new RegExp(`^(?:${PLACEHOLDER_WORD}|<${PLACEHOLDER_W
 const PLACEHOLDER_SHAPE = /^(?:\{\{.*\}\}|%.*%|x{3,}|\.{2,}|[-_]+|0+|n\/?a)$/i;
 // Whole words only: "Todo" at the start of a password does not make it a placeholder (CLI-148).
 const PLACEHOLDER_PHRASE =
-	/(?:^|[^a-z0-9])(?:your|my|example|dummy|sample|todo|fixme)(?:[^a-z0-9]|$)|placeholder|change[_-]?me|replace[_-]?(?:me|this|with|here)|goes[_-]?here|_here$|-here$|paste[_-]?(?:here|your)|enter[_-]?your/i;
+	/(?:^|[_-])(?:your|my)(?:[_-]|$)|(?:^|[^a-z0-9])(?:example|dummy|sample|todo|fixme)(?:[^a-z0-9]|$)|placeholder|change[_-]?me|replace[_-]?(?:me|this|with|here)|goes[_-]?here|_here$|-here$|paste[_-]?(?:here|your)|enter[_-]?your/i;
 // The keys in the AWS documentation end this way.
 const DOCUMENTATION_KEY = /EXAMPLE(?:KEY)?$/;
 // Password punctuation, or a part that mixes letters and digits ("my-Rex2019"), is not placeholder prose.

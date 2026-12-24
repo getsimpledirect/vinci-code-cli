@@ -26,6 +26,20 @@ describe("CLI-148 F5: masker formats", () => {
 		expect(masked).not.toContain(secret);
 	});
 
+	// Hidden before CLI-148 and it must stay so: "my" and "your" mark a placeholder only next to `_` or `-`.
+	it.each([
+		"my.dog.rex",
+		"my.secret.value",
+		"your/horse/battery",
+		"my:secret:value",
+		"horse,my,staple",
+		"horse|your|staple",
+		"correct my horse battery",
+	])("hides a password with my or your beside a sign: %s", (value) => {
+		expect(vinciMaskSecrets(`password = "${value}"`)).not.toContain(value);
+		expect(vinciMaskSecrets(`{"apiKey": "${value}"}`)).not.toContain(value);
+	});
+
 	it.each(["TodoMilkBread", "Todo2024!", "my-Rex2019-dog", "Sample!pass"])(
 		"hides a password with a placeholder word in it: %s",
 		(value) => {
