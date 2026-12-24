@@ -172,7 +172,7 @@ function declinedPart(action: string, command: string): { shown: string; match: 
     .map((step) => flat(grouped ? step.replace(/^[\s({]+|[\s)}]+$/g, "") : step))
     .filter(Boolean);
   const effects = steps.filter((step) => !SETUP_STEP.test(step));
-  const step = effects.length === 1 ? effects[0] : /\b(?:delete|remove)/i.test(action) ? effects.find((s) => DELETE_STEP.test(s)) : undefined;
+  const step = effects.length === 1 ? effects[0] : /\b(?:delete|remove)/i.test(action) ? effects.find((s) => DELETE_STEP.test(s.replace(/'[^']*'|"[^"]*"/g, "_"))) : undefined;
   if (!step) return { shown: whole, match: whole };
   const setup = steps.slice(0, steps.indexOf(step)).filter((s) => SETUP_STEP.test(s));
   return { shown: [...setup, step].join(" && "), match: step };

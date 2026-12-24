@@ -226,7 +226,7 @@ function check(command: string, nested: boolean): string | null {
     if (assigned.length > 0 && assigned.every((word) => ASSIGNMENT.test(word))) {
       for (const word of assigned) {
         const [, key, value] = ASSIGNMENT.exec(word) as RegExpExecArray;
-        variables.set(key, value);
+        variables.set(key, value.slice(0, 4096)); // `D=$D$D`, many times, must not grow without end
       }
       continue;
     }
@@ -238,7 +238,10 @@ function check(command: string, nested: boolean): string | null {
     if (!w.length) continue;
     const name = (w[0].split("/").pop() ?? "").toLowerCase();
     const args = w.slice(1);
-    const operands = args.filter((arg) => !arg.startsWith("-"));
+    // `rsync --exclude .git`: that word names what to leave out, not where to write.
+    const operands = args.filter(
+      (arg, i) => !arg.startsWith("-") && !(name === "rsync" && /^(?:--(?:exclude|include|filter|exclude-from|include-from|files-from|rsh)|-[ef])$/.test(args[i - 1] ?? "")),
+    );
     if ((SHELLS.has(name) || name === "eval") && nested) {
       // `bash -c 'rm .git/index'`, `eval '…'`: the string is a command line of its own; one level only.
       const flag = args.findIndex((arg) => /^-[a-z]*c[a-z]*$/.test(arg));

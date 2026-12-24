@@ -105,6 +105,16 @@ function createFixture(snapshots = false) {
 			await emit("input", { text, source: "interactive" });
 			await emit("agent_start", {});
 		},
+		async edit(path: string, content: string) {
+			writeFileSync(join(ctx.cwd, path), content, "utf8");
+			await emit("tool_result", {
+				toolName: "edit",
+				toolCallId: "e1",
+				input: { path },
+				isError: false,
+				content: [{ type: "text", text: "Edited." }],
+			});
+		},
 		async bash(command: string, output: string, isError = false) {
 			const input = { command };
 			await emit("tool_call", { toolName: "bash", toolCallId: "b1", input });
@@ -362,6 +372,34 @@ describe("Issue #360: no false change claim; the answer is kept", () => {
 		const final = await f.answer(answer);
 		expect(final.includes("Vinci found no file changed in this task.")).toBe(note);
 		expect(final.startsWith(answer)).toBe(true);
+	});
+
+	it.each(["Summarize what you did.", "Thanks!", "Run the tests.", "Write a commit message for this."])(
+		"CLI-148: work from an earlier message gets no no-change note: %s",
+		async (next) => {
+			vi.stubEnv("VINCI_CODE", "1");
+			const f = createFixture(true);
+			await f.type(EDIT);
+			await f.edit("cart.js", "export const total = 2;\n");
+			recordVinciVerification(CHECK, true, "1 passed", false, "behavioral");
+			await f.answer("I've fixed the rounding bug in cart.js.");
+			await f.type(next);
+			expect(getVinciVerificationState().mutationRevision).toBe(0);
+			const claim = "I've updated cart.js so the total rounds.";
+			expect(await f.answer(claim)).toBe(claim);
+			recordVinciVerification(CHECK, false, "1 failed", true, "behavioral");
+			expect(await f.answer(claim)).toContain(claim);
+		},
+	);
+
+	it("CLI-148: a document edited with the edit tool counts as a change", async () => {
+		vi.stubEnv("VINCI_CODE", "1");
+		const f = createFixture(true);
+		writeFileSync(join(f.cwd, "README.md"), "old\n", "utf8");
+		await f.type("Update the README.");
+		await f.edit("README.md", "new\n");
+		expect(getVinciVerificationState().mutationRevision).toBe(0);
+		expect(await f.answer("I've updated README.md.")).toBe("I've updated README.md.");
 	});
 
 	it("with nothing changed, the model's change claim leaves the held-step handoff and the zero-test note claims no work", async () => {

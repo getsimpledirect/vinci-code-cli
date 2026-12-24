@@ -2326,6 +2326,9 @@ export default function (pi: ExtensionAPI) {
   let mutatingBashThisTurn = false;
   // Changed and untracked paths when the user's prompt arrived; null outside a git repository.
   let promptPaths: Set<string> | null = null;
+  // True once any file may have changed in this session, by whatever means. A new prompt resets the
+  // verification state, so "Summarize what you did" would otherwise look like a false claim (CLI-148).
+  let filesTouchedInSession = false;
   // [#190 residual] The model ran the changed code through an ad-hoc interpreter harness
   // (node -e / node script.js / python script.py, exit 0). Feeds ONLY the static-project hedge
   // wording — never the behavioral-evidence gate: counting arbitrary interpreter runs as gate
@@ -2344,6 +2347,7 @@ export default function (pi: ExtensionAPI) {
     clearVerificationWorking();
     continueAfterTurn = false;
     const before = getVinciVerificationState();
+    if ((before.variant === "normal" && before.mutationRevision > 0) || mutatingBashThisTurn) filesTouchedInSession = true;
     const exhaustedRecovery = before.variant === "normal" && before.recoveryAttempts >= MAX_RECOVERY_ATTEMPTS;
     const resume = RESUME_PROMPT.test(text);
     // CLI-113: an answered question stays answered only across a bare continue of that question.
@@ -2360,7 +2364,9 @@ export default function (pi: ExtensionAPI) {
     }
     await captureTurnMutationBaseline(cwd);
     // A "continue" is the same task: its files are compared with those at the first prompt.
-    if (!resume) promptPaths = turnMutationBaseline?.digest?.broad ?? null;
+    const paths = turnMutationBaseline?.digest?.broad ?? null;
+    if (promptPaths && paths && digestChanged(promptPaths, paths)) filesTouchedInSession = true;
+    if (!resume) promptPaths = paths;
   };
   const showVerificationWorking = (ctx: ExtensionContext, message = VERIFICATION_WORKING_MESSAGE) => {
     if (!ctx.hasUI) return;
@@ -2544,6 +2550,9 @@ export default function (pi: ExtensionAPI) {
     // lib/control.ts are process-global with a different lifecycle, and the reset on new user
     // input (a new task) stays as-is.
     const persisted = persistedVerificationState(ctx);
+    // A resumed session has earlier work that is not known here.
+    filesTouchedInSession = Boolean(persisted);
+    promptPaths = null;
     resetVinciVerificationState();
     if (persisted) hydrateVinciVerificationState(persisted);
     persistVerificationState();
@@ -2783,6 +2792,7 @@ export default function (pi: ExtensionAPI) {
         return;
       }
       if (!event.isError) {
+        filesTouchedInSession = true; // a document too, which is no recorded mutation
         const path = String(event.input.path ?? event.input.file_path ?? "");
         if (needsVerification(path)) {
           // This path passed the doc-exclusion gate, so the warranted-fact is known-true (#187).
@@ -3103,7 +3113,11 @@ export default function (pi: ExtensionAPI) {
     const pathsKnown = Boolean(promptPaths && pathsNow);
     const pathsChanged = Boolean(promptPaths && pathsNow && digestChanged(promptPaths, pathsNow));
     const changedNothing =
-      state.variant === "normal" && state.mutationRevision === 0 && !mutatingBashThisTurn && !pathsChanged;
+      state.variant === "normal" &&
+      state.mutationRevision === 0 &&
+      !filesTouchedInSession &&
+      !mutatingBashThisTurn &&
+      !pathsChanged;
     const noFileChanged = (answer: string) =>
       changedNothing && pathsKnown && !currentRequestIsQuestion(ctx)
         ? withNoFileChangedNote(answer)

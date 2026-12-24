@@ -39,6 +39,8 @@ describe("CLI-148 F5: masker formats", () => {
 		"DB_PASSWORD=example",
 		"DB_PASSWORD=changeme",
 		"DB_PASSWORD=TODO",
+		"docker build --secret id=npmrc,src=.npmrc .",
+		'tool --password "$(cat pw.txt)"',
 		"Pass the --token flag to log in.",
 		"Use --password $DB_PASSWORD here.",
 		"tool --password --verbose",

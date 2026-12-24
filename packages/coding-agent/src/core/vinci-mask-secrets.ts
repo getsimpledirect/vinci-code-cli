@@ -522,6 +522,8 @@ function maskByPosition(text: string, render: SecretRenderer): string {
 		output = output.replace(pattern, (whole, before: string, value: string) => {
 			// "the --token flag": a plain lower-case word after an option is prose, or cannot be told from it.
 			if (before.trimStart().startsWith("--") && /^[a-z]+[.,;:)]?$/.test(value)) return whole;
+			// `--secret id=npmrc` names a build secret, and `"$(cat pw.txt)"` is a command, not its output.
+			if (value.startsWith("$(") || (/--secret[ \t]/.test(before) && value.startsWith("id="))) return whole;
 			if (value.includes(RED) || isPlaceholderValue(value) || isCodeReference(value)) return whole;
 			return `${before}${render(value, "secret")}`;
 		});

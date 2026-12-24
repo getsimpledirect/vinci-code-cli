@@ -202,6 +202,8 @@ export function parseVerdict(text: string): { verdict: Verdict; critique: string
   const clean = text.trim().replace(/^[^a-zA-Z]+/, ""); // strip leading markdown/punctuation
   const lead = clean.toLowerCase();
   const firstLine = clean.split("\n")[0];
+  // "Correct, no issues." has no reservation in it.
+  const judged = firstLine.replace(/\b(?:no|without(?: any)?)\s+(?:issues?|problems?|errors?)\b|\bnothing (?:is )?missing\b/gi, "");
   let verdict: Verdict = "unclear";
   if (lead.startsWith("needs")) verdict = "needs-work";
   else if (/^pass(?:es|ed)?\b/.test(lead)) verdict = "pass";
@@ -209,7 +211,7 @@ export function parseVerdict(text: string): { verdict: Verdict; critique: string
   // CLI-148: "This is not correct" contains "correct". A negated good word is a rejection; a good word
   // on a line with any other negation or a "but" is not clear enough to count as a pass.
   else if (/(?:\b(?:not|never|cannot|hardly)|n['’]t)\s+(?:\S+\s+){0,3}?(?:pass(?:es|ed)?|correct|solid)\b|\bincorrect\b/i.test(firstLine)) verdict = "needs-work";
-  else if (/\b(?:not|no|none|never|cannot|nothing|but|however|except)\b|n['’]t\b/i.test(firstLine)) verdict = "unclear";
+  else if (/\b(?:not|no|none|never|cannot|nothing|but|however|except)\b|n['’]t\b/i.test(judged)) verdict = "unclear";
   else if (/\bpass(?:es|ed)?\b|\bcorrect\b|\bsolid\b/i.test(firstLine)) verdict = "pass";
   const rest = text.trim().split("\n").slice(1).join(" ").trim() || text.trim();
   return { verdict, critique: rest.slice(0, 200) };

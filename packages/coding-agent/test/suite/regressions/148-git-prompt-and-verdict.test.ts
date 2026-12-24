@@ -52,6 +52,7 @@ describe("CLI-148 F6: spellings of a write into .git", () => {
 		"(cd .git && ls); rm index",
 		"cd .git && cat HEAD; cd .. && rm notes.txt",
 		"rm *.tmp",
+		"rsync -a . ../backup --exclude .git",
 		"rm .gitignore",
 		"rm .git[ab]",
 		"command -v rm",
@@ -75,6 +76,7 @@ describe("CLI-148 F9: the split-task reviewer's first line", () => {
 		["**PASS** the missing helpers are called out", "pass"],
 		["Passes. Nothing is missing.", "pass"],
 		["The result is correct.", "pass"],
+		["Correct, no issues.", "pass"],
 		["NEEDS WORK\nadd a test", "needs-work"],
 		["This is not correct.", "needs-work"],
 		["This isn't correct", "needs-work"],
@@ -102,6 +104,7 @@ describe("CLI-148 F11: the declined step of a chain", () => {
 		expect(vinciDeclinedNotice()).toContain("they can run `cd sub && rm .git/index` themselves");
 		expect(declined(DELETES, "export X=1; rm .git/index")).toEqual(["export X=1 && rm .git/index", "rm .git/index"]);
 		expect(declined(DELETES, "npm test; rm a.js")).toEqual(["rm a.js", "rm a.js"]);
+		expect(declined(DELETES, "git commit -m 'remove a; rm b' && rm c")).toEqual(["rm c", "rm c"]);
 		expect(declined(DELETES, "(cd sub && rm a.js)")).toEqual(["cd sub && rm a.js", "rm a.js"]);
 	});
 
