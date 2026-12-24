@@ -1943,7 +1943,7 @@ function staticUnverifiedNote(text: string, isWeb: boolean, ranTheCode = false):
 function zeroCollectionUnverifiedNote(text: string, command: string, madeChanges: boolean): string {
   // CLI-112: "Done" claims work; with nothing changed the note is a report under the answer.
   if (!madeChanges) {
-    return keepModelText(text, `${shortCommand(command)} ran without executing tests, so nothing was verified. I haven’t changed anything.`);
+    return keepModelText(text, `${shortCommand(command)} ran without executing tests, so nothing was verified. I haven’t changed anything.`, true);
   }
   const warning = `Done — please check it: ${shortCommand(command)} ran without executing tests, so nothing was verified.`;
   const clean = text
@@ -2057,6 +2057,21 @@ const CHANGE_CLAIM =
 const isSuccessSentence = (sentence: string) =>
   hasVerificationSuccessClaim(sentence) || (SUCCESS_SENTENCE.test(sentence) && !CONDITIONAL.test(sentence));
 const isChangeClaim = (sentence: string) => CHANGE_CLAIM.test(sentence);
+// CLI-148: work named as earlier, or done outside the project's files, can be true with no file changed now.
+const NOT_THIS_TASKS_FILES =
+  /\b(?:earlier|previously|before|last time|yesterday|pull request|PRs?|issue|ticket|comment|label|description|branch|plan|summary|answer|list)\b/i;
+const isFalseChangeClaim = (sentence: string) => isChangeClaim(sentence) && !NOT_THIS_TASKS_FILES.test(sentence);
+const NO_FILE_CHANGED_NOTE = "No file was changed in this task.";
+
+/** The model says it changed the project, and Vinci recorded no change: say so under the answer. */
+function withNoFileChangedNote(text: string): string {
+  let claimed = false;
+  dropSentences(text, (sentence) => {
+    claimed ||= isFalseChangeClaim(sentence);
+    return false;
+  });
+  return claimed ? `${text.trim()}\n\n${NO_FILE_CHANGED_NOTE}` : text;
+}
 
 /** Drops matching sentences from prose lines; code (fenced or indented) is left alone. */
 function dropSentences(text: string, drop: (sentence: string) => boolean): string {
@@ -2079,12 +2094,16 @@ function dropSentences(text: string, drop: (sentence: string) => boolean): strin
 // CLI-112 (#360): our report is added under the model's answer, never put in its place. Every report it
 // carries says the work is not confirmed, so dropped are: the model's own Blocked/WAITING status lines
 // (the report is the status), and sentences claiming success or a passing check.
-function keepModelText(text: string, report: string): string {
+// With nothing changed, sentences claiming a change go too (CLI-148).
+function keepModelText(text: string, report: string, changedNothing = false): string {
   const statusFree = text
     .split("\n")
     .filter((line) => !vinciBlockedStatusLine(line) && !/^\s*WAITING\s*[:—]/i.test(line))
     .join("\n");
-  const kept = dropSentences(statusFree, isSuccessSentence).trim();
+  const kept = dropSentences(
+    statusFree,
+    (sentence) => isSuccessSentence(sentence) || (changedNothing && isFalseChangeClaim(sentence)),
+  ).trim();
   return kept ? `${kept}\n\n${report}` : report;
 }
 
@@ -3074,6 +3093,13 @@ export default function (pi: ExtensionAPI) {
       return { message: annotated ?? blocked };
     }
     const text = textContent(event.message.content);
+    const changedNothing =
+      state.variant === "normal" && state.mutationRevision === 0 && !mutatingBashThisTurn;
+    // Under a finished answer the note needs proof: a snapshot of the project from the start of the turn.
+    const noFileChanged = (answer: string) =>
+      changedNothing && turnMutationBaseline?.digest && !currentRequestIsQuestion(ctx)
+        ? withNoFileChangedNote(answer)
+        : answer;
     if (
       state.variant === "normal" &&
       (state.status === "stale" || state.status === "failed" || hasIncompleteVinciBehavioralAttempt(state)) &&
@@ -3086,7 +3112,7 @@ export default function (pi: ExtensionAPI) {
     }
     if (state.variant === "normal" && state.status === "passed") {
       const text = textContent(event.message.content);
-      const receipt = groundedCompletionReceipt(text);
+      const receipt = noFileChanged(groundedCompletionReceipt(text));
       const rewritten = receipt === text
         ? event.message
         : replaceAssistantText(event.message, receipt);
@@ -3100,13 +3126,16 @@ export default function (pi: ExtensionAPI) {
       return receipt === text ? undefined : { message: rewritten };
     }
     if (state.variant === "normal" && state.status !== "failed" && state.status !== "stale") {
+      const answer = noFileChanged(text);
+      const rewritten = answer === text ? event.message : replaceAssistantText(event.message, answer);
       const annotated = await maybeAnnotateDeviation(
-        event.message,
+        rewritten,
         ctx,
         deviationMutationRevision,
         false,
       );
-      return annotated ? { message: annotated } : undefined;
+      if (annotated) return { message: annotated };
+      return answer === text ? undefined : { message: rewritten };
     }
     const recoveryStatus: "stale" | "failed" =
       state.status === "failed" ? "failed" : "stale";
@@ -3119,7 +3148,9 @@ export default function (pi: ExtensionAPI) {
     // An edit that never applied (failed, no check command): the model's text describes a change that is
     // not there, so that closure still stands alone (CLI-112 rule 1). Every other closure keeps the answer.
     const withAnswer = (report: string) =>
-      recoveryStatus === "failed" && !recoveryCommand ? report : keepModelText(text, report);
+      recoveryStatus === "failed" && !recoveryCommand
+        ? report
+        : keepModelText(text, report, changedNothing);
     if (state.variant === "normal" && state.status === "failed" && currentRequestForbidsEdits(ctx)) {
       continueAfterTurn = false;
       setVinciContinuationPending(false);

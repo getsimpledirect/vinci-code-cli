@@ -8,7 +8,7 @@ import {
 } from "../../../../../../vinci/extensions/lib/vinci-gateway-timeout.ts";
 import { formatVinciRecoveryMessage, getVinciRecoveryGuidance } from "../../../core/auth-guidance.ts";
 import { vinciMaskSecrets } from "../../../core/vinci-mask-secrets.ts";
-import { VinciIncrementalMasker } from "../../../core/vinci-stream-mask.ts";
+import { VinciIncrementalMasker, vinciHideStartedKey } from "../../../core/vinci-stream-mask.ts";
 import { vinciStripControlText } from "../../../utils/ansi.ts";
 import { getMarkdownTheme, isNoColorTheme, theme } from "../theme/theme.ts";
 
@@ -132,17 +132,19 @@ export class AssistantMessageComponent extends Container {
 	private hiddenThinkingLabel: string;
 	private outputPad: number;
 	private lastMessage?: AssistantMessage;
+	private streaming = false;
 	private hasToolCalls = false;
 	private readonly blockMaskers = new Map<string, VinciIncrementalMasker>();
 
-	private maskBlock(key: string, text: string): string {
+	private maskBlock(key: string, text: string, growing: boolean): string {
 		if (!VINCI) return text;
 		let masker = this.blockMaskers.get(key);
 		if (!masker) {
 			masker = new VinciIncrementalMasker();
 			this.blockMaskers.set(key, masker);
 		}
-		return masker.mask(text);
+		const masked = masker.mask(text);
+		return growing ? vinciHideStartedKey(masked) : masked;
 	}
 
 	constructor(
@@ -171,28 +173,28 @@ export class AssistantMessageComponent extends Container {
 	override invalidate(): void {
 		super.invalidate();
 		if (this.lastMessage) {
-			this.updateContent(this.lastMessage);
+			this.updateContent(this.lastMessage, this.streaming);
 		}
 	}
 
 	setHideThinkingBlock(hide: boolean): void {
 		this.hideThinkingBlock = hide;
 		if (this.lastMessage) {
-			this.updateContent(this.lastMessage);
+			this.updateContent(this.lastMessage, this.streaming);
 		}
 	}
 
 	setHiddenThinkingLabel(label: string): void {
 		this.hiddenThinkingLabel = label;
 		if (this.lastMessage) {
-			this.updateContent(this.lastMessage);
+			this.updateContent(this.lastMessage, this.streaming);
 		}
 	}
 
 	setOutputPad(padding: number): void {
 		this.outputPad = padding;
 		if (this.lastMessage) {
-			this.updateContent(this.lastMessage);
+			this.updateContent(this.lastMessage, this.streaming);
 		}
 	}
 
@@ -215,8 +217,10 @@ export class AssistantMessageComponent extends Container {
 		return lines;
 	}
 
-	updateContent(message: AssistantMessage): void {
+	/** `streaming`: the message is still growing, so its last block may end in the middle of a key. */
+	updateContent(message: AssistantMessage, streaming = false): void {
 		this.lastMessage = message;
+		this.streaming = streaming;
 
 		// Clear content container
 		this.contentContainer.clear();
@@ -233,13 +237,14 @@ export class AssistantMessageComponent extends Container {
 		const activeMaskerKeys = new Set<string>();
 		for (let i = 0; i < message.content.length; i++) {
 			const content = message.content[i];
+			const growing = streaming && i === message.content.length - 1;
 			if (content.type === "text" && content.text.trim()) {
 				// Assistant text messages with no background - trim the text
 				// Set paddingY=0 to avoid extra spacing before tool executions
 				const maskerKey = `${i}:text`;
 				activeMaskerKeys.add(maskerKey);
 				this.contentContainer.addChild(
-					new Markdown(this.maskBlock(maskerKey, content.text.trim()), this.outputPad, 0, this.markdownTheme),
+					new Markdown(this.maskBlock(maskerKey, content.text.trim(), growing), this.outputPad, 0, this.markdownTheme),
 				);
 			} else if (content.type === "thinking" && content.thinking.trim()) {
 				// Add spacing only when another visible assistant content block follows.
@@ -262,7 +267,7 @@ export class AssistantMessageComponent extends Container {
 					activeMaskerKeys.add(maskerKey);
 					this.contentContainer.addChild(
 						new Markdown(
-							this.maskBlock(maskerKey, content.thinking.trim()),
+							this.maskBlock(maskerKey, content.thinking.trim(), growing),
 							this.outputPad,
 							0,
 							this.markdownTheme,

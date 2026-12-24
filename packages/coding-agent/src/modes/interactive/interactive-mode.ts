@@ -3353,7 +3353,7 @@ export class InteractiveMode {
 							this.outputPad,
 						);
 						this.chatContainer.addChild(this.streamingComponent);
-						this.streamingComponent.updateContent(this.streamingMessage);
+						this.streamingComponent.updateContent(this.streamingMessage, true);
 						this.ui.requestRender();
 					}
 				}
@@ -3368,7 +3368,7 @@ export class InteractiveMode {
 					if (this.streamingComponent) {
 						const hadVisible = this.streamingComponent.hasVisibleContent();
 						this.streamingMessage = event.message;
-						this.streamingComponent.updateContent(this.streamingMessage);
+						this.streamingComponent.updateContent(this.streamingMessage, true);
 						if (!hadVisible && this.streamingComponent.hasVisibleContent()) {
 							repositionLateNarrationTools(
 								this.chatContainer,
@@ -4386,7 +4386,7 @@ export class InteractiveMode {
 			// If streaming, re-add the streaming component with updated visibility and re-render
 			if (this.streamingComponent && this.streamingMessage) {
 				this.streamingComponent.setHideThinkingBlock(this.hideThinkingBlock);
-				this.streamingComponent.updateContent(this.streamingMessage);
+				this.streamingComponent.updateContent(this.streamingMessage, true);
 				this.chatContainer.addChild(this.streamingComponent);
 			}
 		}

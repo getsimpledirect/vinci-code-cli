@@ -1379,6 +1379,21 @@ export class VinciIncrementalMasker {
 	}
 }
 
+const STARTED_KEY =
+	/^(?:sk-|xai-|gsk_|vinci_live_|(?:sk|pk|rk)_(?:live|test)_|whsec_|github_pat_|gh[posru]_|npm_|glpat-|xox[baprs]-|xapp-|hf_|r8_|tgp_v1_|pypi-|ya29\.|eyJ|AKIA|ASIA|AIza|SG\.|shp(?:at|ss|ca|pa)_|do[opr]_v1_|lin_api_|AGE-SECRET-KEY-)/;
+const MAX_STARTED_KEY = 4096;
+
+/**
+ * Text still streaming can end in a key too short to match its pattern yet (CLI-148). Hide that last word.
+ * For the screen only, and never for finished text: `vinciMaskSecrets` decides there.
+ */
+export function vinciHideStartedKey(masked: string): string {
+	let start = masked.length;
+	const limit = Math.max(0, masked.length - MAX_STARTED_KEY);
+	while (start > limit && /[A-Za-z0-9_.-]/.test(masked[start - 1])) start--;
+	return STARTED_KEY.test(masked.slice(start)) ? `${masked.slice(0, start)}${UNPARSED_ARGUMENTS}` : masked;
+}
+
 /** The released part of a cut block (vinciCutHeadEnd), masked as one body with `mask` (the natural end's mask). */
 function cutHead(raw: string, mask: (text: string) => string): string {
 	const text = vinciNormaliseForMask(raw);

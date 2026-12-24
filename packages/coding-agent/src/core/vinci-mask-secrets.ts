@@ -91,8 +91,14 @@ function isKnownSentinel(value: string): boolean {
 
 const PLACEHOLDER_WORD = String.raw`(?:[A-Z][A-Z0-9_-]{0,19}|user(?:name)?|region|bucket[-_]name|project[-_]id|password|passphrase|token|secret|key|id|host|api[-_]?key|client[-_]?secret|default|fallback|changeme|placeholder|example|sample|dummy|todo|fixme|(?:your|my)[-_][a-z0-9]+(?:[-_][a-z0-9]+)*|v?\d+(?:\.\d+){1,3}|path/to/(?:file|directory)|email@example\.com)`;
 const PLACEHOLDER_CONTENT = new RegExp(`^(?:${PLACEHOLDER_WORD}|<${PLACEHOLDER_WORD}>)$`);
-const PLACEHOLDER_VALUE =
-	/^(?:\{\{.*\}\}|%.*%|x{3,}|\.{2,}|[-_]+|0+|n\/?a)$|(?:^|[_-])(?:your|my)(?:[_-]|$)|example|placeholder|change[_-]?me|replace[_-]?(?:me|this|with|here)|dummy|sample|todo|fixme|goes[_-]?here|_here$|-here$|paste[_-]?(?:here|your)|enter[_-]?your/i;
+const PLACEHOLDER_SHAPE = /^(?:\{\{.*\}\}|%.*%|x{3,}|\.{2,}|[-_]+|0+|n\/?a)$/i;
+// Whole words only: "Todo" at the start of a password does not make it a placeholder (CLI-148).
+const PLACEHOLDER_PHRASE =
+	/(?:^|[^a-z0-9])(?:your|my|example|dummy|sample|todo|fixme)(?:[^a-z0-9]|$)|placeholder|change[_-]?me|replace[_-]?(?:me|this|with|here)|goes[_-]?here|_here$|-here$|paste[_-]?(?:here|your)|enter[_-]?your/i;
+// The keys in the AWS documentation end this way.
+const DOCUMENTATION_KEY = /EXAMPLE(?:KEY)?$/;
+// Password punctuation, or a part that mixes letters and digits ("my-Rex2019"), is not placeholder prose.
+const NOT_PLACEHOLDER_PROSE = /[!@#$%^&*+=?~]|[a-z]\d|\d[a-z]/i;
 
 function isPlaceholderContent(value: string): boolean {
 	return (
@@ -162,7 +168,9 @@ function isPlaceholderValue(value: string): boolean {
 	if (isKnownSentinel(value)) return true;
 	if (value.startsWith("${")) return isInterpolationPlaceholder(value);
 	if (value.startsWith("<") && value.endsWith(">")) return isPlaceholderContent(value.slice(1, -1));
-	return value.length <= MAX_PLACEHOLDER_LENGTH && PLACEHOLDER_VALUE.test(value);
+	if (value.length > MAX_PLACEHOLDER_LENGTH) return false;
+	if (PLACEHOLDER_SHAPE.test(value) || DOCUMENTATION_KEY.test(value)) return true;
+	return PLACEHOLDER_PHRASE.test(value) && !NOT_PLACEHOLDER_PROSE.test(value);
 }
 
 // Cloud Run `--set-secrets` / env-mapping lists point at secret names, not secret values. Validate the

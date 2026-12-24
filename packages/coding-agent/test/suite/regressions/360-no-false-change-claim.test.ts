@@ -319,6 +319,36 @@ describe("Issue #360: no false change claim; the answer is kept", () => {
 		}
 	});
 
+	it("CLI-148: a change claim with no file changed is dropped from a failed check's report", async () => {
+		vi.stubEnv("VINCI_CODE", "1");
+		const f = createFixture();
+		await f.type(EDIT);
+		recordVinciVerification(CHECK, false, "1 failed", true, "behavioral");
+		const final = await f.answer("The bug is in add. I've fixed the rounding bug in cart.js.");
+		expect(final).toMatch(/^The bug is in add\.\n\n/);
+		expect(final).not.toContain("I've fixed");
+	});
+
+	it.each([
+		["no file changed", "I've fixed the rounding bug in cart.js.", EDIT, false, true],
+		["a file changed", "I've fixed the rounding bug in cart.js.", EDIT, true, false],
+		["a question", "I've fixed the rounding bug in cart.js.", "Why was the cart total wrong?", false, false],
+		["earlier work", "I fixed that earlier in cart.js.", EDIT, false, false],
+		["work outside the files", "I've updated the pull request description.", EDIT, false, false],
+		["no claim", "The bug is in add.", EDIT, false, false],
+	])("CLI-148: the no-change note under a finished answer: %s", async (_name, answer, request, changed, note) => {
+		vi.stubEnv("VINCI_CODE", "1");
+		const f = createFixture();
+		await f.type(request);
+		if (changed) {
+			recordVinciMutation("", true);
+			recordVinciVerification(CHECK, true, "1 passed", false, "behavioral");
+		}
+		const final = await f.answer(answer);
+		expect(final.includes("No file was changed in this task.")).toBe(note);
+		expect(final.startsWith(answer)).toBe(true);
+	});
+
 	it("with nothing changed, the model's change claim leaves the held-step handoff and the zero-test note claims no work", async () => {
 		vi.stubEnv("VINCI_CODE", "1");
 		const waiting = "I've made the change. Waiting for your go-ahead to run the migration.";
