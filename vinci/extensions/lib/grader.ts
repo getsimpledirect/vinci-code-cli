@@ -363,6 +363,38 @@ export function requestIsClearlyQuestionOnly(text: string): boolean {
 	);
 }
 
+// CLI-145: "check out main" and "check in the config" are work, though "check" alone only looks.
+const CHECK_OUT = /^check\s+(?:\w+\s+)?(?:out|in)\b/i;
+const ASKS_FOR = /(?:[,\n]|\b(?:and|but|so|then|or))\s*(?:(?:can|could|would|will)\s+(?:you|we)|please)\s+/gi;
+
+/**
+ * CLI-145: true when the whole message asks, looks or explains. vinci-scope refuses a shell command that
+ * changes files only then: "Could you push this branch?" has the form of a question and is a request.
+ * "Can/could/would/will you (we)" and "please" count as a question only before a look or explain word.
+ */
+export function requestOnlyLooks(text: string): boolean {
+	const prose = text
+		.replace(/```[\s\S]*?(?:```|$)|`[^`\n]*(?:`|$)/g, " the file ")
+		.replace(/[\w-]*(?:[\\/.][\w-]+)+[\\/]?/g, " the file ")
+		// "Could this be a race?", "Can I delete it safely?": asked about, not asked for.
+		.replace(/(^|[.;:!?,\n]\s*)(?:can|could|would|will)\s+(?!(?:you|we)\b)/gi, "$1does ")
+		.replace(/\b(can|could|would|will)\s+we\b/gi, "$1 you");
+	const looks = (words: string) => {
+		const rest = words.replace(LEAD_WORDS, "");
+		return startsWithLook(rest) && !CHECK_OUT.test(rest);
+	};
+	return (
+		onlyLooks(prose) &&
+		prose.split(/(?<=[.;:!?\n])/).every((clause) => {
+			if (!clause.replace(LEAD_WORDS, "").trim()) return true;
+			// After a polite opener, what "and" or "then" joins on is asked for too ("… and push?").
+			const joined = POLITE_OPENER.test(clause) ? clause.split(/\b(?:and|then)\b/i).slice(1) : [];
+			const asked = [...clause.matchAll(ASKS_FOR)].map((match) => clause.slice(match.index + match[0].length));
+			return looks(clause) && [...joined, ...asked].every(looks);
+		})
+	);
+}
+
 // vinci-scope's advisory classifier (moved here in CLI-113; vinci-scope re-exports it).
 const ACTION_REQUEST =
 	/^\s*(?:please\s+)?(?:add|build|change|create|fix|implement|integrate|remove|rewrite|set\s*up|update|wire)\b|^\s*(?:can|could|would)\s+you\s+(?:please\s+)?(?:add|build|change|create|fix|implement|integrate|remove|rewrite|set\s*up|update|wire)\b|\b(?:go ahead|proceed|start)\b[^.!?\n]*\b(?:building|changing|creating|fixing|implementing|integrating|rewriting|updating)\b|\blet(?:['’]s| us)\s+(?:add|build|change|create|fix|implement|integrate|remove|rewrite|set\s*up|update|wire)\b|\b(?:implement|execute)\s+(?:it|this|the plan)\b|\bi want you to\s+(?:add|build|change|create|fix|implement|integrate|remove|rewrite|set\s*up|update|wire)\b|\b(?:and|then)\s+(?:fix|repair|implement|apply|correct|patch)\s+(?:it|them|the|any|every|each|what(?:ever)?)\b/i;

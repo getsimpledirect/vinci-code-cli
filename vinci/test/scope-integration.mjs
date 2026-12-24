@@ -335,6 +335,54 @@ for (const command of CHANGES) {
 for (const command of LOOKS) {
   check(`after a question, allowed: ${command}`, await callTool("bash", { command }) === undefined);
 }
+// A request worded as a question is a request: the shell command it asks for is not refused.
+const ASKED_FOR = [
+  ["Could you push this branch?", "git push --force"],
+  ["Could you push this branch?", "git push"],
+  ["Can you stash my changes?", "git stash"],
+  ["Can you switch to main?", "git switch main"],
+  ["Can you check out the release branch?", "git checkout release"],
+  ["Would you merge main into this branch?", "git merge main"],
+  ["Can you pull the latest?", "git pull"],
+  ["Can you copy the config folder to staging?", "cp -r config staging"],
+  ["Can you rename this file to old?", "mv cart.js old.js"],
+  ["Can you undo the last commit?", "git revert HEAD"],
+  ["Could you squash the commits?", "git reset --soft HEAD~3"],
+  ["Can you review the diff and commit it?", "git commit -am x"],
+  ["Can we stash this?", "git stash"],
+  ["Can you please stash this?", "git stash"],
+  ["Why does it fail, and can you stash my changes?", "git stash"],
+  ["Review the diff, then stash it.", "git stash"],
+];
+for (const [request, command] of ASKED_FOR) {
+  await ask(request);
+  const result = await callTool("bash", { command });
+  check(`asked for, not refused: ${request} -> ${command}`, !/Keep this turn read-only/.test(result?.reason ?? ""));
+}
+const ONLY_ASKED = [
+  "Can you explain why it fails?",
+  "Could you tell me how the cart works?",
+  "Can we look at why the test fails?",
+  "Could this be a race condition?",
+  "Can I delete the old branch safely?",
+  "How would you rename this file?",
+  "What would you change here?",
+  "Why can't you push this branch?",
+  "Review the create, update and delete handlers. How do they differ?",
+  "Walk me through the login code.",
+];
+for (const request of ONLY_ASKED) {
+  await ask(request);
+  const refused = await callTool("bash", { command: "git stash" });
+  check(`only asked, still refused: ${request}`, refused?.block === true && /Keep this turn read-only/.test(refused.reason));
+}
+await ask("Why does the cart test fail?");
+await ask("continue");
+check("a bare continue keeps the question's hold", /Keep this turn read-only/.test((await callTool("bash", { command: "git stash" }))?.reason ?? ""));
+await ask("Also, why is it slow?");
+check("a second question keeps the hold", /Keep this turn read-only/.test((await callTool("bash", { command: "git stash" }))?.reason ?? ""));
+await ask("Also stash my changes.");
+check("a follow-up that asks for work ends the hold", !/Keep this turn read-only/.test((await callTool("bash", { command: "git stash" }))?.reason ?? ""));
 await ask("Delete the old branch.");
 check("control: a request to delete the branch is not refused as a question",
   !/Keep this turn read-only/.test((await callTool("bash", { command: "git branch -D old" }))?.reason ?? ""));
