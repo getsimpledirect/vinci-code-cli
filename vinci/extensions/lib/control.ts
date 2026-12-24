@@ -153,7 +153,7 @@ if (!declinedGlobal[DECLINED_STORE_KEY]) declinedGlobal[DECLINED_STORE_KEY] = []
 const declinedActions: DeclinedAction[] = declinedGlobal[DECLINED_STORE_KEY];
 
 // One command of a chain: everything up to an unquoted `&&`, `||`, `;` or newline.
-const CHAIN_STEP = /(?:'[^']*'|"(?:\\[\s\S]|[^"\\])*"|\\[\s\S]|&(?!&)|\|(?!\|)|[^;&|\n\\])/;
+const CHAIN_STEP = /(?:'[^']*'|"(?:\\[\s\S]|[^"\\])*"|\\[\s\S]|(?<!&)&(?!&)|(?<!\|)\|(?!\|)|[^;&|\n\\])/;
 const CHAIN_STEPS = new RegExp(`${CHAIN_STEP.source}+`, "g");
 // Steps that only prepare the next one; never what the user was asked about.
 const SETUP_STEP = /^(?:(?:cd|pushd|popd|export|unset|set|source|\.|true|:)(?:\s|$)|[A-Za-z_]\w*=\S*$)/;

@@ -2061,7 +2061,7 @@ const isChangeClaim = (sentence: string) => CHANGE_CLAIM.test(sentence);
 const NOT_THIS_TASKS_FILES =
   /\b(?:earlier|previously|before|last time|yesterday|pull request|PRs?|issue|ticket|comment|label|description|branch|plan|summary|answer|list)\b/i;
 const isFalseChangeClaim = (sentence: string) => isChangeClaim(sentence) && !NOT_THIS_TASKS_FILES.test(sentence);
-const NO_FILE_CHANGED_NOTE = "No file was changed in this task.";
+const NO_FILE_CHANGED_NOTE = "Vinci found no file changed in this task.";
 
 /** The model says it changed the project, and Vinci recorded no change: say so under the answer. */
 function withNoFileChangedNote(text: string): string {
@@ -2324,6 +2324,8 @@ export default function (pi: ExtensionAPI) {
   let turnMutationBaseline: WorkingTreeMutationBaseline | null = null;
   let deviationCheckedThisTurn = false;
   let mutatingBashThisTurn = false;
+  // Changed and untracked paths when the user's prompt arrived; null outside a git repository.
+  let promptPaths: Set<string> | null = null;
   // [#190 residual] The model ran the changed code through an ad-hoc interpreter harness
   // (node -e / node script.js / python script.py, exit 0). Feeds ONLY the static-project hedge
   // wording — never the behavioral-evidence gate: counting arbitrary interpreter runs as gate
@@ -2357,6 +2359,8 @@ export default function (pi: ExtensionAPI) {
       persistVerificationState();
     }
     await captureTurnMutationBaseline(cwd);
+    // A "continue" is the same task: its files are compared with those at the first prompt.
+    if (!resume) promptPaths = turnMutationBaseline?.digest?.broad ?? null;
   };
   const showVerificationWorking = (ctx: ExtensionContext, message = VERIFICATION_WORKING_MESSAGE) => {
     if (!ctx.hasUI) return;
@@ -3093,11 +3097,15 @@ export default function (pi: ExtensionAPI) {
       return { message: annotated ?? blocked };
     }
     const text = textContent(event.message.content);
+    // Under a finished answer the note needs proof: the project's paths now are those at the prompt, so a
+    // new file that a script made (untracked, never a recorded mutation) counts as a change too.
+    const pathsNow = turnMutationBaseline?.digest?.broad;
+    const pathsKnown = Boolean(promptPaths && pathsNow);
+    const pathsChanged = Boolean(promptPaths && pathsNow && digestChanged(promptPaths, pathsNow));
     const changedNothing =
-      state.variant === "normal" && state.mutationRevision === 0 && !mutatingBashThisTurn;
-    // Under a finished answer the note needs proof: a snapshot of the project from the start of the turn.
+      state.variant === "normal" && state.mutationRevision === 0 && !mutatingBashThisTurn && !pathsChanged;
     const noFileChanged = (answer: string) =>
-      changedNothing && turnMutationBaseline?.digest && !currentRequestIsQuestion(ctx)
+      changedNothing && pathsKnown && !currentRequestIsQuestion(ctx)
         ? withNoFileChangedNote(answer)
         : answer;
     if (

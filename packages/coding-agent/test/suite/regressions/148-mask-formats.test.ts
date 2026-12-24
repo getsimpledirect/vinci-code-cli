@@ -26,9 +26,12 @@ describe("CLI-148 F5: masker formats", () => {
 		expect(masked).not.toContain(secret);
 	});
 
-	it.each(["TodoMilkBread", "Todo2024!", "my-Rex2019-dog", "Sample!pass"])("hides a password with a placeholder word in it: %s", (value) => {
-		expect(vinciMaskSecrets(`DB_PASSWORD=${value}`)).not.toContain(value);
-	});
+	it.each(["TodoMilkBread", "Todo2024!", "my-Rex2019-dog", "Sample!pass"])(
+		"hides a password with a placeholder word in it: %s",
+		(value) => {
+			expect(vinciMaskSecrets(`DB_PASSWORD=${value}`)).not.toContain(value);
+		},
+	);
 
 	it.each([
 		"DB_PASSWORD=your-password-here",

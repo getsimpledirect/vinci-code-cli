@@ -50,7 +50,7 @@ function createRepo(): string {
 	return dir;
 }
 
-function createFixture() {
+function createFixture(snapshots = false) {
 	const handlers: Record<string, Array<(event: unknown, ctx: unknown) => Promise<unknown>>> = {};
 	const branch: Array<{ type: string; message?: unknown; customType?: string; data?: unknown }> = [];
 	const sent: string[] = [];
@@ -71,6 +71,12 @@ function createFixture() {
 		sendMessage(message: { content: string }) {
 			sent.push(String(message.content));
 		},
+		// Without this the extension has no snapshot of the project, as outside a git repository.
+		...(snapshots && {
+			async exec(command: string, args: string[], options: { cwd: string }) {
+				return { code: 0, killed: false, stderr: "", stdout: execFileSync(command, args, { ...options, encoding: "utf8" }) };
+			},
+		}),
 		registerCommand() {},
 		registerTool() {},
 		appendEntry(customType: string, data: unknown) {
@@ -88,6 +94,7 @@ function createFixture() {
 	};
 	return {
 		sent,
+		cwd: ctx.cwd,
 		async type(text: string) {
 			branch.push({ type: "message", message: { role: "user", content: [{ type: "text", text }] } });
 			await emit("input", { text, source: "interactive" });
@@ -330,22 +337,25 @@ describe("Issue #360: no false change claim; the answer is kept", () => {
 	});
 
 	it.each([
-		["no file changed", "I've fixed the rounding bug in cart.js.", EDIT, false, true],
-		["a file changed", "I've fixed the rounding bug in cart.js.", EDIT, true, false],
-		["a question", "I've fixed the rounding bug in cart.js.", "Why was the cart total wrong?", false, false],
-		["earlier work", "I fixed that earlier in cart.js.", EDIT, false, false],
-		["work outside the files", "I've updated the pull request description.", EDIT, false, false],
-		["no claim", "The bug is in add.", EDIT, false, false],
-	])("CLI-148: the no-change note under a finished answer: %s", async (_name, answer, request, changed, note) => {
+		["no file changed", "I've fixed the rounding bug in cart.js.", EDIT, "none", true],
+		["a file changed", "I've fixed the rounding bug in cart.js.", EDIT, "edit", false],
+		["a script made a new file", "I've updated the generated file.", EDIT, "new file", false],
+		["no snapshot of the project", "I've fixed the rounding bug in cart.js.", EDIT, "no snapshot", false],
+		["a question", "I've fixed the rounding bug in cart.js.", "Why was the cart total wrong?", "none", false],
+		["earlier work", "I fixed that earlier in cart.js.", EDIT, "none", false],
+		["work outside the files", "I've updated the pull request description.", EDIT, "none", false],
+		["no claim", "The bug is in add.", EDIT, "none", false],
+	])("CLI-148: the no-change note under a finished answer: %s", async (_name, answer, request, change, note) => {
 		vi.stubEnv("VINCI_CODE", "1");
-		const f = createFixture();
+		const f = createFixture(change !== "no snapshot");
 		await f.type(request);
-		if (changed) {
+		if (change === "new file") writeFileSync(join(f.cwd, "generated.js"), "1\n", "utf8");
+		if (change === "edit") {
 			recordVinciMutation("", true);
 			recordVinciVerification(CHECK, true, "1 passed", false, "behavioral");
 		}
 		const final = await f.answer(answer);
-		expect(final.includes("No file was changed in this task.")).toBe(note);
+		expect(final.includes("Vinci found no file changed in this task.")).toBe(note);
 		expect(final.startsWith(answer)).toBe(true);
 	});
 

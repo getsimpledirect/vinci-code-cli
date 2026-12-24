@@ -244,7 +244,12 @@ export class AssistantMessageComponent extends Container {
 				const maskerKey = `${i}:text`;
 				activeMaskerKeys.add(maskerKey);
 				this.contentContainer.addChild(
-					new Markdown(this.maskBlock(maskerKey, content.text.trim(), growing), this.outputPad, 0, this.markdownTheme),
+					new Markdown(
+						this.maskBlock(maskerKey, content.text.trim(), growing),
+						this.outputPad,
+						0,
+						this.markdownTheme,
+					),
 				);
 			} else if (content.type === "thinking" && content.thinking.trim()) {
 				// Add spacing only when another visible assistant content block follows.
