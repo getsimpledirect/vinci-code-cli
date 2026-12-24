@@ -1361,7 +1361,12 @@ const cases = {
           assert.deepEqual(outcome.changedFiles, ["verified.test.mjs"]);
           reference = classification;
         } else {
-          assert.deepEqual(classification, reference, `${name}: A's receipt matches settlement without a new prompt`);
+          // Only the reason differs: it names the retry that the new prompt cancelled (B33).
+          assert.deepEqual(
+            classification,
+            { ...reference, reason: "Connection error. The retry was cancelled because new input arrived during the retry wait." },
+            `${name}: A's receipt matches settlement without a new prompt`,
+          );
           assert.equal(f.outcomes().length, 2, `${name}: A and B each have one receipt`);
           assert.equal(f.outcomes()[1].verificationStatus, "none", `${name}: B still resets its own verification state`);
         }
