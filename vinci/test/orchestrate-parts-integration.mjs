@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { fauxAssistantMessage, registerFauxProvider } from "@earendil-works/pi-ai/compat";
+import { fauxAssistantMessage, fauxToolCall, registerFauxProvider } from "@earendil-works/pi-ai/compat";
 import { createJiti } from "jiti/static";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -10,6 +10,7 @@ const orchestrate = await loader.import(resolve(here, "../extensions/vinci-orche
 const stops = await loader.import(resolve(here, "../extensions/lib/hard-stop.ts"), { default: false });
 
 const BALANCE_402 = '402: {"error":{"code":"balance_exhausted","message":"Your Vinci balance is exhausted."}}';
+const COST_CEILING_402 = '402: {"error":{"code":"request_too_large","message":"The request is above the ceiling."}}';
 const KEY = `sk-${"A1b2C3d4E5f6G7h8".repeat(3)}`; // made up
 
 // CLI-150: however a split task ends, the text of its finished parts is in the result, and one refused part or
@@ -93,20 +94,30 @@ const KEY = `sk-${"A1b2C3d4E5f6G7h8".repeat(3)}`; // made up
 		assert.deepEqual(workerNoCredit.counts, { worker: 2, review: 0, summary: 0 });
 		assert.match(workerNoCredit.text, NO_CREDIT);
 
-		for (const [status, message] of [[400, "400 Bad Request: messages is malformed"], [413, "413 request too large"]]) {
+		for (const [status, message, shown = message] of [[400, "400 Bad Request: messages is malformed"], [413, "413 request too large"], [402, COST_CEILING_402, "This request exceeds the per-request cost ceiling. Try a smaller request."]]) {
 			const partRefused = await run({ Beta: refused(message) });
 			assert.deepEqual(partRefused.counts, { worker: 3, review: 2, summary: 1 }, `${status}: the other parts are still worked, reviewed and combined`);
-			assert.ok(partRefused.text.startsWith(`NOT FINISHED: part 2 ("Beta part") failed and produced no result; the request for part 2 was refused: ${message}. Do not report the task as done.\n\nSUMMARY ALL`), partRefused.text);
-			assert.equal(partRefused.stop.reason, `Part 2 of the split task failed and produced no result. The request for part 2 was refused: ${message}. Try again, or ask only for what is missing.`);
-			assert.deepEqual(partRefused.details.failures, [{ kind: "part", index: 2, task: "Beta part", timeout: false, refused: message }]);
+			assert.ok(partRefused.text.startsWith(`NOT FINISHED: part 2 ("Beta part") failed and produced no result; the request for part 2 was refused: ${shown}${shown.endsWith(".") ? "" : "."} Do not report the task as done.\n\n`), partRefused.text);
+			assert.match(partRefused.text, /\n\nSUMMARY ALL\n/);
+			assert.equal(partRefused.stop.reason, `Part 2 of the split task failed and produced no result. The request for part 2 was refused: ${shown}${shown.endsWith(".") ? "" : "."} Try again, or ask only for what is missing.`);
+			assert.deepEqual(partRefused.details.failures, [{ kind: "part", index: 2, task: "Beta part", timeout: false, refused: shown }]);
 
 			const both = await run({ Beta: refused(message), summary: refused(BALANCE_402) });
 			assert.deepEqual(kept(both.text), ["Alpha", "Gamma"], `${status}, then the summary without credit: the finished parts are kept`);
 		}
 		// A key, access or model refusal is not about one part: it still ends the task at once.
-		const forbidden = await run({ Alpha: refused("403 Forbidden") });
-		assert.equal(forbidden.counts.worker, 2);
-		assert.match(forbidden.details.stopped, /403 Forbidden/);
+		for (const message of ["403 Forbidden", "400 API key not valid", "400 The model forte does not exist"]) {
+			const forbidden = await run({ Alpha: refused(message) });
+			assert.equal(forbidden.counts.worker, 2, message);
+			assert.ok(forbidden.details.stopped.includes(message), forbidden.details.stopped);
+		}
+
+		// Beta is between two of its own calls when Alpha is refused: it sends no further call.
+		const midway = await run(
+			{ Alpha: refused("403 Forbidden"), Beta: fauxAssistantMessage([fauxToolCall("ls", { path: "." })], { stopReason: "toolUse" }) },
+			(key) => key === "Beta" ? new Promise((settle) => setTimeout(settle, 60)) : undefined,
+		);
+		assert.deepEqual(midway.counts, { worker: 2, review: 0, summary: 0 }, "no call after a refusal that ends the task");
 
 		// Every part refused: nothing to review or combine.
 		const allRefused = await run(Object.fromEntries(NAMES.map((name) => [name, refused("413 request too large")])));
@@ -123,12 +134,18 @@ const KEY = `sk-${"A1b2C3d4E5f6G7h8".repeat(3)}`; // made up
 		const cancelled = await run({}, (key) => { if (key === "summary") controller.abort(); }, controller.signal);
 		assert.deepEqual(kept(cancelled.text), NAMES, "stopped during the summary: every finished part is kept");
 		assert.match(cancelled.text, /^NOT FINISHED: /);
+		const early = new AbortController();
+		const cancelledReview = await run({}, (key) => { if (key === "review Alpha") early.abort(); }, early.signal);
+		assert.deepEqual(kept(cancelledReview.text), NAMES, "stopped during a review: every finished part is kept");
+		assert.match(cancelledReview.text, /^NOT FINISHED: this split task was stopped before its parts were combined\./);
 
 		// The text is bounded, and a key at the limit does not show its start.
 		const long = await run({ Beta: fauxAssistantMessage(`${"b".repeat(5990)} ${KEY} ${"c".repeat(3000)}`), summary: timedOut });
 		assert.match(long.text, /\[\d+ more characters of this part are not shown\]/);
 		assert.ok(long.text.length < 7500, `bounded: ${long.text.length}`);
 		assert.ok(!long.text.includes(KEY.slice(0, 8)));
+		const critique = orchestrate.parseVerdict(`NEEDS WORK\n${"d ".repeat(95)}${KEY}`).critique;
+		assert.ok(critique.startsWith("d d") && !critique.includes(KEY.slice(0, 8)), `a key at the review's own cut: ${critique}`);
 
 		// /orchestrate shows the same parts.
 		const plain = process.env.VINCI_PLAIN;
@@ -144,6 +161,27 @@ const KEY = `sk-${"A1b2C3d4E5f6G7h8".repeat(3)}`; // made up
 			if (plain === undefined) delete process.env.VINCI_PLAIN;
 			else process.env.VINCI_PLAIN = plain;
 		}
+		// Esc in the /orchestrate panel: it closes at once, and the finished parts follow.
+		notices.length = 0;
+		let onEscape;
+		prepare({}, (key) => { if (key === "summary") onEscape(); });
+		const { initTheme } = await loader.import("@earendil-works/pi-coding-agent", { default: false });
+		initTheme("dark", false);
+		const theme = { fg: (_color, text) => text, bold: (text) => text };
+		ctx.ui.custom = (factory) => new Promise((done) => {
+			const panel = factory({ requestRender() {} }, theme, {}, (value) => { panel.dispose(); done(value); });
+			onEscape = () => panel.handleInput("\x1b");
+		});
+		const savedTerm = process.env.TERM;
+		process.env.TERM = "xterm-256color";
+		try {
+			await command.handler("Do Alpha, Beta and Gamma", ctx);
+		} finally {
+			if (savedTerm === undefined) delete process.env.TERM;
+			else process.env.TERM = savedTerm;
+		}
+		assert.equal(notices[0], "Orchestration cancelled");
+		assert.deepEqual(kept(notices.at(-1)), NAMES, `Esc in the panel: ${notices.at(-1)}`);
 	} finally {
 		stops.clearVinciHardStop(keepTaskId);
 		faux.unregister();
