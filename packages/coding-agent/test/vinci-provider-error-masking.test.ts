@@ -38,9 +38,7 @@ async function runAgainstEchoServer(
 	const server = createServer((request, response) => {
 		received = String(request.headers.authorization);
 		response.writeHead(400, { "content-type": "application/json" });
-		response.end(
-			JSON.stringify({ error: { message: say(received.replace(/^Bearer /, "")), code: "bad_header" } }),
-		);
+		response.end(JSON.stringify({ error: { message: say(received.replace(/^Bearer /, "")), code: "bad_header" } }));
 	});
 	await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
 	const directory = mkdtempSync(join(tmpdir(), "provider-error-mask-"));

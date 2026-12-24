@@ -198,14 +198,18 @@ type Verdict = "pass" | "needs-work" | "unclear";
 // The grader is told to lead with 'PASS' or 'NEEDS WORK'. Read the LEADING token — do NOT scan the
 // line for stray keywords: a PASS explanation legitimately contains words like "missing pieces"
 // ("...the missing helpers are clearly called out"), which would falsely flip it to needs-work.
-function parseVerdict(text: string): { verdict: Verdict; critique: string } {
+export function parseVerdict(text: string): { verdict: Verdict; critique: string } {
   const clean = text.trim().replace(/^[^a-zA-Z]+/, ""); // strip leading markdown/punctuation
   const lead = clean.toLowerCase();
   const firstLine = clean.split("\n")[0];
   let verdict: Verdict = "unclear";
   if (lead.startsWith("needs")) verdict = "needs-work";
-  else if (lead.startsWith("pass")) verdict = "pass";
+  else if (/^pass(?:es|ed)?\b/.test(lead)) verdict = "pass";
   else if (/\bneeds?\s*work\b|\bfail(?:s|ed)?\b/i.test(firstLine)) verdict = "needs-work";
+  // CLI-148: "This is not correct" contains "correct". A negated good word is a rejection; a good word
+  // on a line with any other negation or a "but" is not clear enough to count as a pass.
+  else if (/(?:\b(?:not|never|cannot|hardly)|n['’]t)\s+(?:\S+\s+){0,3}?(?:pass(?:es|ed)?|correct|solid)\b|\bincorrect\b/i.test(firstLine)) verdict = "needs-work";
+  else if (/\b(?:not|no|none|never|cannot|nothing|but|however|except)\b|n['’]t\b/i.test(firstLine)) verdict = "unclear";
   else if (/\bpass(?:es|ed)?\b|\bcorrect\b|\bsolid\b/i.test(firstLine)) verdict = "pass";
   const rest = text.trim().split("\n").slice(1).join(" ").trim() || text.trim();
   return { verdict, critique: rest.slice(0, 200) };
