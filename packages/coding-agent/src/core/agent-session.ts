@@ -321,6 +321,11 @@ const promptPreflightContext = new AsyncLocalStorage<ReadonlySet<object>>();
 // AgentSession Class
 // ============================================================================
 
+/** [vinci] CLI-147: error text that may quote a provider's answer. */
+function maskedError(text: string): string {
+	return vinciMaskEnabled() ? vinciMaskSecrets(text) : text;
+}
+
 export class AgentSession {
 	readonly agent: Agent;
 	/** [vinci] The next agent_start begins a separate request (sendCustomMessage newRequest, #170). */
@@ -642,11 +647,13 @@ export class AgentSession {
 	/** Internal handler for agent events - shared by subscribe and reconnect */
 	private _handleAgentEvent = async (event: AgentEvent): Promise<void> => {
 		// [vinci] Mask malformed-argument diagnostics before listeners, persistence, and validation echo them.
+		// CLI-147: the same for the provider's error text, which can repeat the request's own key.
 		if (
 			vinciMaskEnabled() &&
 			(event.type === "message_start" || event.type === "message_update" || event.type === "message_end") &&
 			event.message.role === "assistant"
 		) {
+			if (event.message.errorMessage) event.message.errorMessage = vinciMaskSecrets(event.message.errorMessage);
 			for (const content of event.message.content) {
 				if (content.type === "toolCall" && content.argumentsError) {
 					content.argumentsError = vinciMaskSecrets(content.argumentsError);
@@ -2753,7 +2760,7 @@ export class AgentSession {
 				result: undefined,
 				aborted,
 				willRetry: false,
-				errorMessage: aborted ? undefined : `Compaction failed: ${message}`,
+				errorMessage: aborted ? undefined : `Compaction failed: ${maskedError(message)}`,
 			});
 			throw error;
 		} finally {
@@ -3042,7 +3049,7 @@ export class AgentSession {
 			// Continue once so queued messages are delivered.
 			return this.agent.hasQueuedMessages();
 		} catch (error) {
-			const errorMessage = error instanceof Error ? error.message : "compaction failed";
+			const errorMessage = maskedError(error instanceof Error ? error.message : "compaction failed");
 			if (started) {
 				this._emit({
 					type: "compaction_end",

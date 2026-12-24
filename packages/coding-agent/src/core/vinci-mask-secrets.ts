@@ -20,6 +20,48 @@ export interface VinciMaskSecretsOptions {
 	propertyName?: string;
 }
 
+// CLI-147: the keys this process sends to a provider, so that each is masked whatever its format. Kept on
+// globalThis because extensions can load a second copy of this module.
+const HELD_KEYS = Symbol.for("vinci.mask.heldKeys");
+const MAX_HELD_KEYS = 64;
+
+function heldKeys(): Set<string> {
+	const store = globalThis as { [HELD_KEYS]?: Set<string> };
+	store[HELD_KEYS] ??= new Set();
+	return store[HELD_KEYS];
+}
+
+/**
+ * Remember a key the session holds. A local provider's stand-in ("ollama", "not-needed") is an ordinary
+ * word that must stay readable, so only a value of 16 or more characters with a digit and no space counts.
+ */
+export function vinciRememberKey(value: string | null | undefined): void {
+	const key = value?.replace(/^(?:Bearer|Basic|Token)\s+/i, "").trim();
+	if (!key || key.length < 16 || !/\d/.test(key) || /\s/.test(key)) return;
+	const keys = heldKeys();
+	keys.delete(key);
+	keys.add(key);
+	if (keys.size > MAX_HELD_KEYS) keys.delete(keys.values().next().value as string);
+}
+
+/** Remember the request's key and any header that carries one. */
+export function vinciRememberRequestKeys(apiKey: string | undefined, headers?: Record<string, string | null>): void {
+	if (!vinciMaskEnabled()) return;
+	vinciRememberKey(apiKey);
+	for (const [name, value] of Object.entries(headers ?? {})) {
+		if (isSecretProperty(name)) vinciRememberKey(value);
+	}
+}
+
+function maskHeldKeys(text: string, render: SecretRenderer): string {
+	let output = text;
+	// Longest first: one key can begin with another.
+	for (const key of [...heldKeys()].sort((left, right) => right.length - left.length)) {
+		if (output.includes(key)) output = output.split(key).join(render(key, "secret"));
+	}
+	return output;
+}
+
 const RED = "‹redacted›";
 const MIN_ASSIGNMENT_VALUE_LENGTH = 4;
 const MAX_PLACEHOLDER_LENGTH = 64;
@@ -397,8 +439,16 @@ function replaceAssignments(text: string, render: SecretRenderer): string {
 			scanned.openQuote === "" &&
 			/^(?:Bearer|Basic|Token)$/i.test(scanned.value) &&
 			/^\s+\S/.test(text.slice(scanned.end));
+		// "invalid_api_key" is a provider's error code: "invalid_api_key: Connection error." names no key. Only
+		// one plain capitalised word with more text after it stays, so a key, or the start of one, does not.
+		const isErrorCodeWord =
+			scanned.openQuote === "" &&
+			/(?<![A-Za-z0-9_.-])invalid_api_key:\s*$/i.test(match[1]) &&
+			/^[A-Z][a-z]{0,19}$/.test(scanned.value) &&
+			/^\s+\S/.test(text.slice(scanned.end));
 		const preserved =
 			isUnquotedSchemePrefix ||
+			isErrorCodeWord ||
 			isPlaceholderValue(scanned.value) ||
 			isSecretReferenceList(scanned.value) ||
 			(scanned.openQuote === "" && isCodeReference(scanned.value));
@@ -416,7 +466,8 @@ const TOKEN_PATTERNS = [
 	/vinci_live_[A-Za-z0-9_-]{16,}/g,
 	/gsk_[A-Za-z0-9]{40,}(?![A-Za-z0-9])/g,
 	/sk-ant-[A-Za-z0-9_-]{20,}/g,
-	/sk-proj-[A-Za-z0-9_-]{20,}/g,
+	/sk-(?:proj|svcacct|admin)-[A-Za-z0-9_-]{20,}/g,
+	/(?<![A-Za-z0-9])xai-[A-Za-z0-9]{20,}/g,
 	/sk-or-v1-[A-Fa-f0-9]{40,}(?![A-Za-z0-9])/g,
 	/sk-[A-Za-z0-9]{20,}/g,
 	/hf_[A-Za-z0-9]{28,}(?![A-Za-z0-9])/g,
@@ -630,7 +681,7 @@ function shouldPreserveForcedValue(value: string): boolean {
 }
 
 function maskTextCore(text: string, render: SecretRenderer): string {
-	return maskEncodedSecrets(patternMaskSecrets(text, { render }), render);
+	return maskEncodedSecrets(patternMaskSecrets(maskHeldKeys(text, render), { render }), render);
 }
 
 export function vinciMaskSecrets(text: string, options: VinciMaskSecretsOptions = {}): string {

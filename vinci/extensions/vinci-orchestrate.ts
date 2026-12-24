@@ -32,8 +32,9 @@ import { Type } from "typebox";
 import { sanitizePlainInline, sanitizePlainText, vinciPlainPresentation } from "./lib/cli-presentation.ts";
 import { canonicalVinciClass } from "./lib/vinci-class.ts";
 import { displaySafeText } from "./lib/secrets.ts";
-import { recordVinciHardStop, resolveVinciHardStopBySource, vinciTaskIdOf } from "./lib/hard-stop.ts";
+import { recordVinciHardStop, vinciTaskIdOf } from "./lib/hard-stop.ts";
 import { isVinciGatewayTimeout, TIMEOUT_CHARGE_SENTENCE } from "./lib/vinci-gateway-timeout.ts";
+import { describeVinciModelError } from "./vinci-model-provenance.ts";
 import { vinciBudgetBlockedMessage } from "./vinci-provider.ts";
 import {
   installVinciUsageAccumulator,
@@ -388,7 +389,7 @@ export async function runOrchestrator(
     );
   } catch (error) {
     if (!(error instanceof CompletionClassificationError)) throw error;
-    console.warn(`Orchestrator planner returned no usable output: ${error.message}`);
+    console.warn(`Orchestrator planner returned no usable output: ${describeVinciModelError(error)}`);
   }
   if (aborted()) return { synthesis: "", parts: [], failures: [] };
   let subtasks = parseSubtasks(planText);
@@ -401,7 +402,7 @@ export async function runOrchestrator(
       return { task: st, result };
     } catch (error) {
       if (error instanceof OrchestrationStoppedError) throw error;
-      console.warn(`Orchestrator worker failed for subtask "${st}": ${error instanceof Error ? error.message : String(error)}`);
+      console.warn(`Orchestrator worker failed for subtask "${displaySafeText(st)}": ${describeVinciModelError(error)}`);
       const timeout = error instanceof CompletionClassificationError && error.timeout === true;
       return { task: st, result: "", failure: { kind: "part" as const, index: i + 1, task: st, timeout } };
     }
@@ -602,8 +603,8 @@ export default function (pi: ExtensionAPI) {
       }
       details.failures = o.failures;
       const { prefix, reason } = failureNotice(o.failures);
+      // CLI-144: a later split that succeeds never clears this; its parts are not the ones that were lost.
       if (o.failures.length) recordVinciHardStop(taskId, "orchestrate", reason);
-      else if (o.synthesis) resolveVinciHardStopBySource(taskId, "orchestrate");
       const text = prefix + (o.synthesis ? traceForModel(o) : "Orchestration returned nothing.");
       return { content: [{ type: "text", text }], details };
     },

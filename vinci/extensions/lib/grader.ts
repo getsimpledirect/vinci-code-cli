@@ -26,6 +26,7 @@ import {
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { recordVinciTaskCall } from "./usage-accumulator.ts";
 import { vinciVerificationDisabled } from "./verification-control.ts";
+import { getVinciVerificationState } from "./verification-state.ts";
 
 // Re-export the primitives under the names the tools already import (stable API for this layer).
 export { GRADER_SYSTEM, gatherDiff, parseGraderVerdict, runReview } from "@earendil-works/pi-coding-agent";
@@ -128,13 +129,14 @@ export function currentRequestForbidsEdits(ctx: ExtensionContext): boolean {
 		const text = typeof content === "string" ? content : content.filter((part) => part.type === "text").map((part) => part.text).join("\n");
 		// A blank message (an image alone) gives no new instruction; the checkpoint reads it the same way.
 		if (!text.trim() || CONTINUEISH_PROMPT.test(text)) continue;
-		return requestTextHoldsEdits(text);
+		// CLI-145: a task that has changed a file was not a "change nothing" task by an added wording alone.
+		return requestTextHoldsEdits(text, getVinciVerificationState().mutationRevision > 0);
 	}
 	return false;
 }
 
 /** The same test for one user message's text (e.g. before_agent_start, before it is on the branch). */
-export function requestTextForbidsEdits(text: string): boolean {
+export function requestTextForbidsEdits(text: string, fileChanged = false): boolean {
 	const prose = text
 		.replace(/```[\s\S]*?(?:```|$)|~~~[\s\S]*?(?:~~~|$)/g, " ")
 		.replace(/^\s*>.*$/gm, " ")
@@ -143,7 +145,7 @@ export function requestTextForbidsEdits(text: string): boolean {
 	const declared =
 		/(?:^|[.!?;]\s+)This is a read-only (?:verification|review|assessment) request\s*[:,.]/i.test(prose) &&
 		/\b(?:do|must) not edit(?:, write, stage, commit, restore, or remove)? any project files?\b/i.test(prose);
-	return declared || plainNoEditRequest(prose);
+	return declared || plainNoEditRequest(prose, fileChanged);
 }
 
 /** Line every automatic message adds while the current request forbids edits (CLI-110). */
@@ -160,24 +162,102 @@ const PLAIN_NO_EDIT = [
 	/\bjust (?:look|looking|take a look)\b/i,
 	/\b(?:only (?:explain|an explanation)|(?:I|we) only want an? (?:explanation|answer|review))\b/i,
 ];
+// CLI-145: more ways to say it. Each of these can also be a limit on real work ("upgrade lodash without
+// changing any code"), so they hold only when the rest of the message just asks, looks or explains (onlyLooks).
+const NOT_TO = String.raw`(?:(?:do|must|should|may|can) not|cannot|(?:don|mustn|shouldn|can)['’]?t|never)(?: please)?`;
+// CLI-145: "edit or change", "create, update or delete": a list counts when one of its verbs means any change.
+const ANY_CHANGE = "(?:change|edit|modify|touch|write|update|alter)";
+const LISTED_CHANGE = "(?:change|edit|modify|touch|write|update|alter|create|add|delete|remove|rename|move|fix|refactor|rewrite|commit)";
+const CHANGE_LIST = String.raw`(?:${LISTED_CHANGE}(?:\s*,\s*(?:or\s+|and\s+)?|\s+(?:or|and)\s+))*${ANY_CHANGE}(?:(?:\s*,\s*(?:or\s+|and\s+)?|\s+(?:or|and)\s+)${LISTED_CHANGE})*`;
+const NOT_SCOPED = String.raw`(?!['’]s\b|\s+(?:else|in|under|outside|except|other than|besides|apart from)\b)`;
+// "code" also names smaller things ("the code style"), so only words that end or join a clause may follow it.
+const WHOLE_CODE = String.raw`(?:any(?: of)?\s+|all\s+)?(?:(?:the|my|our|your|this|existing|source|project)\s+){0,2}code(?:base)?(?=\s*(?:$|[.,;:!?)\n–—-]|(?:and|but|or|so|just|only|yet|please|at all|for now|here|now|itself|anywhere)\b))`;
+const WHOLE_PROJECT = String.raw`(?!any\s+other\b)(?:anything|any(?: of)?(?: the| my| your)?(?: other| project)? files?|(?:the|my|project) files|files|the project|the repo(?:sitory)?|${WHOLE_CODE})\b${NOT_SCOPED}`;
+const NOT_SCOPED_CHANGES = String.raw`(?!\s+(?:to|in|under|outside|except|other than|besides|apart from)\b)`;
+const CHANGES = String.raw`(?:any\s+)?(?:(?:code|file)\s+)?(?:changes|edits|modifications)`;
+// "Don't edit." and "do not fix it" are requests only at a clause start ("these patches do not fix it" is not one).
+const CLAUSE_START = String.raw`(?:^|[.!?;:,\n]|\b(?:and|but|please|just|you))\s*`;
+const MORE_NO_EDIT = [
+	new RegExp(String.raw`${CLAUSE_START}${NOT_TO}\s+(?:(?:edit|modify|fix)|(?:fix|repair)\s+(?:it|this|that|them|anything))(?:\s+(?:yet|now|for now))?\s*(?:[.,;:!?]|$)`, "i"),
+	new RegExp(String.raw`\b(?:I|we)\s+(?:do not|don['’]?t)\s+want\s+(?:${CHANGES}\b${NOT_SCOPED_CHANGES}|you\s+to\s+${CHANGE_LIST}\s+${WHOLE_PROJECT})`, "i"),
+	/\bleave\s+(?:everything|(?:all\s+)?(?:the|my|our)\s+(?:code|codebase|files|project|repo))\s+(?:alone|unchanged|untouched|as\s+(?:it\s+)?is|as\s+they\s+are)\b/i,
+	new RegExp(String.raw`\b${NOT_TO}\s+${CHANGE_LIST}\s+${WHOLE_PROJECT}`, "i"),
+	new RegExp(String.raw`\b${NOT_TO}\s+make\s+${CHANGES}\b${NOT_SCOPED_CHANGES}`, "i"),
+	// "Make no changes": an instruction only at a clause start ("why do my edits make no changes?" is not one).
+	new RegExp(String.raw`(?:^|[.!?;:,\n]|\b(?:please|and|but|then|just|(?:must|should)))\s*make\s+no\s+(?:changes|edits)\b${NOT_SCOPED_CHANGES}`, "i"),
+	new RegExp(String.raw`\bwithout\s+(?:changing|editing|modifying|touching|updating|altering)\s+${WHOLE_PROJECT}`, "i"),
+	new RegExp(String.raw`\bwithout\s+making\s+(?:any\s+)?(?:changes|edits)\b${NOT_SCOPED_CHANGES}`, "i"),
+	/\b(?:only|just|review|explain|audit)\b[^.!?\n]*,\s*no (?:changes|edits)(?: please)?\s*(?:[.!;,]|$)/i,
+	/(?:^\s*|[.!?;:]\s+)this is read-only\s*(?:[.!;:,]|$)/i,
+	/(?:^\s*|[.!?;:]\s+)no (?:(?:code|file) )?(?:changes|edits)(?: please)?\s*(?:[.!;,]|$)/i,
+];
 // An explicit no-edit sentence holds unless the same message also gives a clear instruction to edit
 // (PL msg_b697d079): an edit verb at a clause start or right after just/but/then/please/now, or
 // directly after "and" ("just fix the test", "look at it and fix it"). Questions and how-to clauses never cancel it ("how would I fix it?",
 // "I'll fix it myself"); when unsure, the no-edit holds and only our steers stay quiet.
 const POSITIVE_EDIT =
 	/(?:^|[.;:!?,\n]|\b(?:just|but|and|then|please|now))\s*(?:(?:just|but|then|please|now)\s+)*(?:fix|repair|implement|update|refactor|rewrite|patch|add|create|edit|change|modify|apply|commit|write|delete|remove|replace|insert|append|revert)\b/i;
+// CLI-145: after a comma or "and", an edit verb is an instruction only when it takes an object ("and fix it");
+// otherwise it is a noun in a list ("the create, update and delete handlers", "between add and remove").
+const EDIT_WORD =
+	"(?:fix|repair|implement|update|refactor|rewrite|patch|add|create|edit|change|modify|apply|commit|write|delete|remove|replace|insert|append|revert)";
+// At a clause start these can only be instructions, so they count there and not in a list.
+const OPENING_EDIT = `(?:${EDIT_WORD}|clean\\s+up|tidy|rename|move|bump|simplify|extract|convert|migrate)`;
+const EDIT_INSTRUCTION = new RegExp(
+	String.raw`(?:^|[.;:!?\n]|\b(?:just|only|but|then|please|now))\s*(?:(?:just|only|but|then|please|now)\s+)*${OPENING_EDIT}\b(?!\s*,\s*(?:(?:and|or)\s+)?${EDIT_WORD}\b(?!\s+(?:it|them|the|this|that|these|those|my|our|a|an|any|all|every|each)\b))|(?:,|\band)\s*${EDIT_WORD}\s+(?:it|them|this|that|these|those|the|a|an|any|all|every|each|my|our|your|its|their|both|what(?:ever)?)\b`,
+	"i",
+);
 const QUESTION_CLAUSE =
 	/\?\s*$|^\W*(?:how|what|why|which|where|when|should|would|could|can|tell me|explain|describe|suggest|show me)\b/i;
 
-function plainNoEditRequest(prose: string): boolean {
-	if (!PLAIN_NO_EDIT.some((pattern) => pattern.test(prose))) return false;
-	const affirmative = prose
-		.replace(/[\w-]*(?:[\\/.][\w-]+)+[\\/]?|[\w-]+[\\/]/g, " ")
-		.replace(/\b(?:do not|don['’]?t|never|not|no|without)\b.*?(?=\b(?:but|and|then|instead|just)\b|[.;:!?,\n]|$)/gim, " ")
-		.split(/(?<=[.;:!?\n])/)
-		.filter((clause) => !QUESTION_CLAUSE.test(clause))
-		.join(" ");
-	return !POSITIVE_EDIT.test(affirmative);
+const LOOK = String.raw`(?:explain|tell|describe|show|list|find|look|review|read|check|analy[sz]e|investigate|summari[sz]e|compare|answer|audit|inspect|trace|identify|report|give|say|diagnose|understand|know|think|suggest|walk|see|search|count|measure|assess|evaluate|verify|test|reproduce|debug|discuss|explanation|review|summary|opinion|run\s+(?:the\s+|my\s+|our\s+|all\s+)?(?:\w+\s+)?(?:tests?|suite|checks?|build|linter?)\b)`;
+const LOOK_START = new RegExp(String.raw`^(?:an?\s+)?${LOOK}\b`, "i");
+const ASK_WORD = /^(?:why|what|how|which|where|when|who|whose|whether|if|is|are|was|were|does|do|did|has|have|had|should|may|might)\b/i;
+const LEAD_WORDS =
+	/^(?:[\s,.;:!?–—-]+|(?:and|but|so|or|then|just|only|please|now|yet|for now|also|first|instead|ok(?:ay)?|thanks|thank you|hi|hello|at all|here|anywhere|itself|you(?: must| should)?|(?:can|could|would|will) you|(?:I|we)(?:['’]d| would)?(?: just| only)?(?: want| need| like)(?: you)?(?: to)?|help me(?: to)?|let me)(?=[\s,.;:!?]|$))+/i;
+const MORE_WORK = /(?:,|\b(?:and|but|then|so)\b)\s*(?:(?:then|just|only|please|also|now|and)\s+)*([\w-]+)(?=\s+(?:it|them|this|that|these|those|the|an?|any|all|every|each|my|our|your|its|their)\b)/gi;
+const NOT_WORK = /^(?:if|whether|in|on|for|with|about|at|of|to|from|as|by|because|that|or|not|is|are|was|were|both|not|also|all)$/i;
+
+/** One sentence that starts by asking or looking: "Review the create, update and delete handlers". */
+function startsWithLook(clause: string): boolean {
+	const text = clause.replace(LEAD_WORDS, "");
+	return LOOK_START.test(text) || ASK_WORD.test(text);
+}
+
+/** What is left of a message once the no-edit words are taken out: nothing, questions, or asks to look or explain. */
+function onlyLooks(rest: string): boolean {
+	return rest.split(/(?<=[.;:!?\n])/).every((clause) => {
+		const text = clause.replace(LEAD_WORDS, "").trim();
+		if (!text) return true;
+		if (!startsWithLook(clause) || EDIT_INSTRUCTION.test(text)) return false;
+		return [...text.matchAll(MORE_WORK)].every(([, word]) => LOOK_START.test(word) || ASK_WORD.test(word) || NOT_WORK.test(word)) &&
+			![...text.matchAll(/\bthen\s+([\w-]+)/gi)].some(([, word]) => !LOOK_START.test(word) && !ASK_WORD.test(word));
+	});
+}
+
+/**
+ * `prose` is searched for the no-edit words; `source` (quotes removed) for the work that cancels them.
+ * Once a file has changed in the task, the added wordings no longer count: work can start with a look word
+ * ("reproduce the bug in a new test"), and the user must not read that they asked for no changes.
+ */
+function holdsNoEdit(prose: string, source: string, fileChanged: boolean): boolean {
+	const withoutNegated = (text: string) =>
+		text.replace(/\b(?:do not|don['’]?t|never|not|no|without)\b.*?(?=\b(?:but|and|then|instead|just)\b|[.;:!?,\n]|$)/gim, " ");
+	if (PLAIN_NO_EDIT.some((pattern) => pattern.test(prose))) {
+		// A bare edit verb after a comma or "and" cancels, unless the sentence asks to look: then it is a noun in a list.
+		return !withoutNegated(source)
+			.split(/(?<=[.;:!?\n])/)
+			.filter((clause) => !QUESTION_CLAUSE.test(clause))
+			.some((clause) => EDIT_INSTRUCTION.test(clause) || (!startsWithLook(clause) && POSITIVE_EDIT.test(clause)));
+	}
+	if (fileChanged || !MORE_NO_EDIT.some((pattern) => pattern.test(prose))) return false;
+	let rest = source;
+	for (const pattern of MORE_NO_EDIT) rest = rest.replace(new RegExp(pattern.source, "gi"), ". ");
+	return onlyLooks(withoutNegated(rest));
+}
+
+function plainNoEditRequest(prose: string, fileChanged: boolean): boolean {
+	return holdsNoEdit(prose, prose.replace(/[\w-]*(?:[\\/.][\w-]+)+[\\/]?|[\w-]+[\\/]/g, " the file "), fileChanged);
 }
 
 /**
@@ -192,8 +272,8 @@ function plainNoEditRequest(prose: string): boolean {
  * - the log says 'Error. Do not change any files.' (a quote that crosses a sentence end)
  * - a single-quoted span longer than 400 characters that contains a no-edit sentence
  */
-export function requestTextHoldsEdits(text: string): boolean {
-	return requestTextForbidsEdits(text) || missedNoEditRequest(text);
+export function requestTextHoldsEdits(text: string, fileChanged = false): boolean {
+	return requestTextForbidsEdits(text, fileChanged) || missedNoEditRequest(text, fileChanged);
 }
 
 const NEGATED_OBJECT_EDIT =
@@ -201,25 +281,25 @@ const NEGATED_OBJECT_EDIT =
 
 // Two readings of single quotes. To find the no-edit sentence, a quoted span stays inside one sentence, so stray
 // marks ('Cause, users') cannot hide it. To find an instruction that cancels it, any quoted span is left out.
-function missedNoEditRequest(text: string): boolean {
+function missedNoEditRequest(text: string, fileChanged: boolean): boolean {
 	const unfenced = text
 		.replace(/```[\s\S]*?(?:```|$)|~~~[\s\S]*?(?:~~~|$)/g, " ")
 		.replace(/^\s*>.*$/gm, " ")
-		.replace(/`[^`\n]*(?:`|$)|"(?:\\.|[^"\\])*"/g, " ");
+		.replace(/`[^`\n]*(?:`|$)|"(?:\\.|[^"\\])*"/g, " ")
+		// A quotation after a colon that ends the message ("Explain this: '…'") is a quote, however long.
+		.replace(/:\s*'(?:[^']|(?<=\w)'(?=\w))*'\s*$/, ": ");
 	const prose = unfenced.replace(
 		/(?<!\w)'(?:\\.|(?![.!?;]\s)[^'’\\]){0,400}'(?!\w)|“[^”]{0,400}”|‘(?:(?![.!?;]\s)[^’]){0,400}’(?!\w)/g,
 		" ",
 	);
-	if (!PLAIN_NO_EDIT.some((pattern) => pattern.test(prose))) return false;
-	const affirmative = unfenced
-		.replace(/(?<!\w)'(?:\\.|[^'\\]){0,400}'(?!\w)|“[^”]{0,400}”|‘[^’]{0,400}’/g, " ")
-		.replace(/(?<![\w-])[\w-]*(?:[\\/.][\w-]+)+[\\/]?|(?<![\w-])[\w-]+[\\/]/g, " ")
-		.replace(NEGATED_OBJECT_EDIT, " no ")
-		.replace(/\b(?:do not|don['’]?t|never|not|no|without)\b.*?(?=\b(?:but|and|then|instead|just)\b|[.;:!?,\n]|$)/gim, " ")
-		.split(/(?<=[.;:!?\n])/)
-		.filter((clause) => !QUESTION_CLAUSE.test(clause))
-		.join(" ");
-	return !POSITIVE_EDIT.test(affirmative);
+	return holdsNoEdit(
+		prose,
+		unfenced
+			.replace(/(?<!\w)'(?:\\.|[^'\\]){0,400}'(?!\w)|“[^”]{0,400}”|‘[^’]{0,400}’/g, " ")
+			.replace(/(?<![\w-])[\w-]*(?:[\\/.][\w-]+)+[\\/]?|(?<![\w-])[\w-]+[\\/]/g, " the file ")
+			.replace(NEGATED_OBJECT_EDIT, " no "),
+		fileChanged,
+	);
 }
 
 // CLI-112 (#360): a question alone never starts a repair. "Can/could/would/will you … <edit verb>" or
@@ -280,6 +360,38 @@ export function requestIsClearlyQuestionOnly(text: string): boolean {
 		(clause) =>
 			QUESTION_OPENER.test(clause.trim()) &&
 			!((politeMessage || POLITE_OPENER.test(clause)) && /\b(?:and|then)\b/i.test(clause)),
+	);
+}
+
+// CLI-145: "check out main" and "check in the config" are work, though "check" alone only looks.
+const CHECK_OUT = /^check\s+(?:\w+\s+)?(?:out|in)\b/i;
+const ASKS_FOR = /(?:[,\n]|\b(?:and|but|so|then|or))\s*(?:(?:can|could|would|will)\s+(?:you|we)|please)\s+/gi;
+
+/**
+ * CLI-145: true when the whole message asks, looks or explains. vinci-scope refuses a shell command that
+ * changes files only then: "Could you push this branch?" has the form of a question and is a request.
+ * "Can/could/would/will you (we)" and "please" count as a question only before a look or explain word.
+ */
+export function requestOnlyLooks(text: string): boolean {
+	const prose = text
+		.replace(/```[\s\S]*?(?:```|$)|`[^`\n]*(?:`|$)/g, " the file ")
+		.replace(/[\w-]*(?:[\\/.][\w-]+)+[\\/]?/g, " the file ")
+		// "Could this be a race?", "Can I delete it safely?": asked about, not asked for.
+		.replace(/(^|[.;:!?,\n]\s*)(?:can|could|would|will)\s+(?!(?:you|we)\b)/gi, "$1does ")
+		.replace(/\b(can|could|would|will)\s+we\b/gi, "$1 you");
+	const looks = (words: string) => {
+		const rest = words.replace(LEAD_WORDS, "");
+		return startsWithLook(rest) && !CHECK_OUT.test(rest);
+	};
+	return (
+		onlyLooks(prose) &&
+		prose.split(/(?<=[.;:!?\n])/).every((clause) => {
+			if (!clause.replace(LEAD_WORDS, "").trim()) return true;
+			// After a polite opener, what "and" or "then" joins on is asked for too ("… and push?").
+			const joined = POLITE_OPENER.test(clause) ? clause.split(/\b(?:and|then)\b/i).slice(1) : [];
+			const asked = [...clause.matchAll(ASKS_FOR)].map((match) => clause.slice(match.index + match[0].length));
+			return looks(clause) && [...joined, ...asked].every(looks);
+		})
 	);
 }
 

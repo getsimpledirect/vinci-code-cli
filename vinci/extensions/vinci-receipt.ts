@@ -9,6 +9,7 @@ import { existsSync, statSync } from "node:fs";
 import { basename, isAbsolute, resolve, sep } from "node:path";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { AgentEndEvent, ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
+import { vinciMaskSecrets } from "@earendil-works/pi-coding-agent/vinci-mask";
 import type { Component } from "@earendil-works/pi-tui";
 import { truncateToWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import {
@@ -18,6 +19,7 @@ import {
 } from "./lib/verification-state.ts";
 import { vinciVerificationDisabled } from "./lib/verification-control.ts";
 import { WRAP_UP_TIMEOUT_SENTENCE } from "./lib/vinci-gateway-timeout.ts";
+import { renderSecretPlaceholder } from "./lib/secret-placeholders.ts";
 import { getVinciCrewStatus } from "./lib/crew-status.ts";
 import { VINCI_BILLING_URL } from "./vinci-links.ts";
 import { closeCompletedQaAllowance } from "./lib/qa-allowance.ts";
@@ -87,7 +89,7 @@ export function getLatestRemoteVerdict(): RemoteIssuedAcceptanceVerdict | undefi
 /** Pure display decision for D10 (wave5.md decision 4): a non-staled remote
  *  verdict overrides the local outcome; a staled one adds context only. */
 export function remoteVerdictDisplay(
-  outcome: Readonly<Pick<VinciTaskOutcome, "state" | "reason" | "hardStop" | "requiredOperations">>,
+  outcome: Readonly<Pick<VinciTaskOutcome, "state" | "reason" | "hardStop" | "requiredOperations" | "cutOff">>,
   remoteVerdict?: Readonly<{ status?: string; staled?: boolean; summary?: string }>,
 ): { state: string; reason: string } {
   let displayState: string = outcome.state;
@@ -95,7 +97,8 @@ export function remoteVerdictDisplay(
   // [#5/#6, review BLOCK-5] A BLOCKED that a hard stop forced is a fact about THIS session's
   // ability to finish; a remote VERIFIED_PASS speaks to the snapshot it verified, not to the
   // commit the harness refused. The verdict may sit alongside, the state stays BLOCKED.
-  if ((outcome.hardStop || outcome.requiredOperations?.length) && outcome.state === "BLOCKED") {
+  // CLI-146: the same holds for a task that a time limit or an error cut off before its end.
+  if ((outcome.hardStop || outcome.requiredOperations?.length || outcome.cutOff) && outcome.state === "BLOCKED") {
     if (remoteVerdict && !remoteVerdict.staled && remoteVerdict.summary) {
       displayReason = `${outcome.reason}\nRemote verification reported: ${remoteVerdict.summary}`;
     }
@@ -116,7 +119,9 @@ export function remoteVerdictDisplay(
 function receiptWidget(outcome: Readonly<VinciTaskOutcome>, remoteVerdict?: Parameters<typeof remoteVerdictDisplay>[1]): (_tui: unknown, theme: Theme) => Component {
   return (_tui, theme) => ({
     render(width: number): string[] {
-      const { state: displayState, reason: displayReason } = remoteVerdictDisplay(outcome, remoteVerdict);
+      const { state: displayState, reason } = remoteVerdictDisplay(outcome, remoteVerdict);
+      // CLI-147: a reason saved by an older version, or sent by the remote check, may still hold a key.
+      const displayReason = vinciMaskSecrets(reason, { render: renderSecretPlaceholder });
 
       const files = outcome.changedFiles;
       const fileLabel = files.length === 1 ? "1 file" : `${files.length} files`;

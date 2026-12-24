@@ -264,6 +264,134 @@ check("an advisory request cannot silently become a file edit", advisoryWrite?.b
 check("the advisory guard tells the model to keep the turn read-only", /read-only/i.test(advisoryWrite?.reason ?? ""));
 check("read-only inspection remains available for an advisory request", await callTool("read", { path: "README.md" }) === undefined);
 
+// CLI-145 (F10): after a plain question, a shell command that changes files is refused, like write and edit.
+const ask = async (text) => {
+  for (const handler of handlers.input ?? []) await handler({ type: "input", text, source: "interactive" }, context);
+};
+const CHANGES = [
+  "mv cart.js old.js",
+  "touch new.js",
+  "cp cart.js copy.js",
+  "git checkout -- cart.js",
+  "git -C . restore cart.js",
+  "git stash",
+  // These lose work.
+  "git branch -D old",
+  "git branch --delete --force old",
+  "git branch -d old",
+  "git -C . branch -D old",
+  "git branch -f main HEAD~1",
+  "git branch -M old main",
+  "git branch -C old main",
+  "git tag -d v1",
+  "git update-ref -d refs/heads/old",
+  "git reflog expire --expire=now --all",
+  "git gc --prune=now",
+  "git worktree remove --force ../old",
+  "git reset --hard",
+  "git clean -fd",
+  "git stash drop",
+  "git stash clear",
+  "git restore cart.js",
+  "git push --force",
+  "git push origin +main",
+  `python3 -c "open('cart.js','w').write('x')"`,
+  `python3 -c "import os; os.rename('a','b')"`,
+  `node -e "require('fs').writeFileSync('cart.js','x')"`,
+  `node -e "require('fs').renameSync('a','b')"`,
+  "npm test; mv a b",
+  "if true; then touch a; fi",
+  "(cd sub && mv a b)",
+  "bash -c 'mv a b'",
+  "timeout 5 mv a b",
+  "find . -name x -exec mv {} y ;",
+  "echo $(touch a)",
+];
+const LOOKS = [
+  "npm test",
+  "node --test cart.test.mjs",
+  "git status && git log -3 && git diff",
+  "git stash list",
+  "git branch",
+  "git branch -a",
+  "git branch --show-current",
+  "git branch --contains HEAD",
+  "git tag -l",
+  "git reflog",
+  "git worktree list",
+  "git clean -n",
+  "git apply --check fix.patch",
+  `grep -n "mv a b" cart.js`,
+  `node -e "console.log([1,2].map((x) => x + 1))"`,
+  `python3 -c "print(open('cart.js').read())"`,
+  "find . -name cart.js",
+  "command -v touch",
+];
+await ask("Why does the cart test fail?");
+for (const command of CHANGES) {
+  const refused = await callTool("bash", { command });
+  check(`after a question, refused: ${command}`, refused?.block === true && /Keep this turn read-only/.test(refused.reason));
+}
+for (const command of LOOKS) {
+  check(`after a question, allowed: ${command}`, await callTool("bash", { command }) === undefined);
+}
+// A request worded as a question is a request: the shell command it asks for is not refused.
+const ASKED_FOR = [
+  ["Could you push this branch?", "git push --force"],
+  ["Could you push this branch?", "git push"],
+  ["Can you stash my changes?", "git stash"],
+  ["Can you switch to main?", "git switch main"],
+  ["Can you check out the release branch?", "git checkout release"],
+  ["Would you merge main into this branch?", "git merge main"],
+  ["Can you pull the latest?", "git pull"],
+  ["Can you copy the config folder to staging?", "cp -r config staging"],
+  ["Can you rename this file to old?", "mv cart.js old.js"],
+  ["Can you undo the last commit?", "git revert HEAD"],
+  ["Could you squash the commits?", "git reset --soft HEAD~3"],
+  ["Can you review the diff and commit it?", "git commit -am x"],
+  ["Can we stash this?", "git stash"],
+  ["Can you please stash this?", "git stash"],
+  ["Why does it fail, and can you stash my changes?", "git stash"],
+  ["Review the diff, then stash it.", "git stash"],
+];
+for (const [request, command] of ASKED_FOR) {
+  await ask(request);
+  const result = await callTool("bash", { command });
+  check(`asked for, not refused: ${request} -> ${command}`, !/Keep this turn read-only/.test(result?.reason ?? ""));
+}
+const ONLY_ASKED = [
+  "Can you explain why it fails?",
+  "Could you tell me how the cart works?",
+  "Can we look at why the test fails?",
+  "Could this be a race condition?",
+  "Can I delete the old branch safely?",
+  "How would you rename this file?",
+  "What would you change here?",
+  "Why can't you push this branch?",
+  "Review the create, update and delete handlers. How do they differ?",
+  "Walk me through the login code.",
+];
+for (const request of ONLY_ASKED) {
+  await ask(request);
+  const refused = await callTool("bash", { command: "git stash" });
+  check(`only asked, still refused: ${request}`, refused?.block === true && /Keep this turn read-only/.test(refused.reason));
+}
+await ask("Why does the cart test fail?");
+await ask("continue");
+check("a bare continue keeps the question's hold", /Keep this turn read-only/.test((await callTool("bash", { command: "git stash" }))?.reason ?? ""));
+await ask("Also, why is it slow?");
+check("a second question keeps the hold", /Keep this turn read-only/.test((await callTool("bash", { command: "git stash" }))?.reason ?? ""));
+await ask("Also stash my changes.");
+check("a follow-up that asks for work ends the hold", !/Keep this turn read-only/.test((await callTool("bash", { command: "git stash" }))?.reason ?? ""));
+await ask("Delete the old branch.");
+check("control: a request to delete the branch is not refused as a question",
+  !/Keep this turn read-only/.test((await callTool("bash", { command: "git branch -D old" }))?.reason ?? ""));
+await ask("Fix the cart test.");
+for (const command of CHANGES) {
+  const result = await callTool("bash", { command });
+  check(`after an edit request, not refused as a question: ${command}`, !/Keep this turn read-only/.test(result?.reason ?? ""));
+}
+
 for (const handler of handlers.input ?? []) {
   await handler({ type: "input", text: "Please add auth to this repo", source: "interactive" }, context);
 }

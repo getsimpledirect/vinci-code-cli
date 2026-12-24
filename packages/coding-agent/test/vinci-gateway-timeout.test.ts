@@ -23,7 +23,7 @@ const timeout = {
 
 test("receipt stays blocked with the full warning within 240 characters", () => {
 	const outcome = classifyVinciTaskState([timeout], [], getVinciVerificationState());
-	assert.deepEqual(outcome, { state: "BLOCKED", reason: shown });
+	assert.deepEqual(outcome, { state: "BLOCKED", reason: shown, cutOff: "timeout" });
 	assert.ok(outcome.reason.length <= 240);
 });
 

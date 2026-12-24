@@ -222,28 +222,57 @@ try {
 			? "The final summary of the split task failed because it hit the 120-second limit, so its parts were not combined into one result. What was used up to that point is charged. Try again, or ask only for what is missing."
 			: "The final summary of the split task failed, so its parts were not combined into one result. Try again, or ask only for what is missing.");
 		assert.equal(stops.resolveVinciHardStopByFinalization(ctx, "git commit -m done"), false);
+		// CLI-144: a later split that succeeds never clears an earlier split's failure.
 		await run();
-		assert.equal(stops.getVinciHardStop(taskId), undefined);
+		assert.equal(stops.getVinciHardStop(taskId)?.reason, stop.reason, "order B: the first split's failure stays");
+		stops.clearVinciHardStop(taskId);
 	}
+
+	// CLI-144 order A: a refused staging, then a split that loses a part, then a commit that lands.
+	stops.recordFinalizationRefusal(ctx, "guard", "git add -A", "Blocked for breadth.");
+	await run(["first", timeout()]);
+	assert.equal(stops.resolveVinciHardStopByFinalization(ctx, "git add a.ts && git commit -m x"), true);
+	assert.equal(stops.getVinciHardStop(taskId)?.source, "orchestrate", "order A: the split failure outlives the commit");
+	const outcomes = await loader.import(resolve(here, "../extensions/lib/task-outcome.ts"), { default: false });
+	const verification = await loader.import(resolve(here, "../extensions/lib/verification-state.ts"), { default: false });
+	const outcome = () => outcomes.buildVinciTaskOutcome({
+		taskId,
+		messages: [
+			{ role: "user", content: "Do the big task" },
+			{ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "All parts are finished." }] },
+		],
+		changedFiles: [],
+		verification: verification.getVinciVerificationState(),
+		cwd: ctx.cwd,
+	});
+	assert.equal(outcome().state, "BLOCKED", "order A: the outcome is not Done");
+	assert.match(outcome().reason, /^Part 2 of the split task failed/);
+	stops.clearVinciHardStop(taskId);
+	// Control: the refused staging alone is still cleared by the commit that lands.
+	stops.recordFinalizationRefusal(ctx, "guard", "git add -A", "Blocked for breadth.");
+	assert.equal(outcome().state, "BLOCKED");
+	assert.equal(stops.resolveVinciHardStopByFinalization(ctx, "git add a.ts && git commit -m x"), true);
+	assert.equal(stops.getVinciHardStop(taskId), undefined);
+	assert.equal(outcome().state, "DONE", "control: no split failure, so the landed commit clears the refusal");
 
 	const worker = await run(["first", timeout()]);
 	assert.ok(worker.content[0].text.startsWith('NOT FINISHED: part 2 ("Task 2") failed and produced no result (it hit the 120-second limit). Do not report the task as done.\n\ncombined'));
 	assert.deepEqual(worker.details.failures, [{ kind: "part", index: 2, task: "Task 2", timeout: true }]);
 	assert.equal(stops.getVinciHardStop(taskId).source, "orchestrate");
 	assert.equal(stops.getVinciHardStop(taskId).reason, "Part 2 of the split task failed because it hit the 120-second limit and produced no result. What was used up to that point is charged. Try again, or ask only for what is missing.");
-	await run();
+	stops.clearVinciHardStop(taskId);
 
 	const both = await run(["first", timeout(), "  "], "  ");
 	assert.match(both.content[0].text, /^NOT FINISHED: the final summary .*parts 2 and 3 failed .*Do not report the task as done\.\n\n/);
 	// Part 2 timed out, part 3 did not: no limit clause, but the timed-out part was charged, so the charge
 	// sentence appears (lead ruling n1 → b); each added sentence once, at the end.
 	assert.equal(stops.getVinciHardStop(taskId).reason, "The final summary of the split task failed, so its parts were not combined into one result. Parts 2 and 3 of the split task failed and produced no result. What was used up to that point is charged. Try again, or ask only for what is missing.");
-	await run();
+	stops.clearVinciHardStop(taskId);
 
 	const allTimedOut = await run([timeout(), timeout()]);
 	assert.deepEqual(allTimedOut.details.failures.map((failure) => failure.timeout), [true, true]);
 	assert.equal(stops.getVinciHardStop(taskId).reason, "Parts 1 and 2 of the split task failed because they hit the 120-second limit and produced no result. What was used up to that point is charged. Try again, or ask only for what is missing.");
-	await run();
+	stops.clearVinciHardStop(taskId);
 
 	stops.recordVinciHardStop(taskId, "latch", "Frozen");
 	await run();
@@ -251,6 +280,37 @@ try {
 } finally {
 	stops.clearVinciHardStop(taskId);
 	toolFaux.unregister();
+}
+
+// CLI-147: the warnings about a failed planner or part mask a key the provider repeats. The coded timeout is
+// only there because it is never resent, so the row needs no retry waits.
+{
+	const key = `sk-proj-${"Ab3dEf6hJk9mNp2qRs5t".repeat(2)}`;
+	const keyFaux = registerFauxProvider({ api: "faux:orchestrate-key", provider: "vinci", models: [{ id: "forte" }] });
+	const failure = { ...fauxAssistantMessage(""), stopReason: "error", errorCode: "timeout", errorMessage: `upstream said Authorization: Bearer ${key}` };
+	const warnings = [];
+	const originalWarn = console.warn;
+	console.warn = (...values) => warnings.push(values.join(" "));
+	try {
+		keyFaux.setResponses(Array.from({ length: 40 }, () => failure));
+		await orchestrate.runOrchestrator(
+			keyFaux.getModel("forte"),
+			{ apiKey: "faux-key" },
+			"Test the masked warnings",
+			resolve(here, "../.."),
+			{ getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "faux-key" }), find: () => undefined },
+			"orchestrate-key-test",
+		).catch(() => {});
+	} finally {
+		console.warn = originalWarn;
+		keyFaux.unregister();
+	}
+	for (const start of ["Orchestrator planner returned no usable output: ", "Orchestrator worker failed for subtask "]) {
+		const line = warnings.find((warning) => warning.startsWith(start));
+		assert.ok(line, `${start}: the warning was written`);
+		assert.match(line, /upstream said Authorization: Bearer <vinci-secret>/);
+	}
+	assert.ok(!warnings.join("\n").includes(key.slice(0, 14)), "no part of the key in any warning");
 }
 
 // CLI-124: a request that cannot succeed on a resend (no credit, refused) is sent once; outages keep retrying.

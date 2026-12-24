@@ -31,7 +31,7 @@ import { Type } from "typebox";
 import { canonicalVinciClass } from "./lib/vinci-class.ts";
 import { sanitizePlainInline, sanitizePlainText, vinciPlainPresentation } from "./lib/cli-presentation.ts";
 import { getVinciConfirmationGates, recordVinciDeclinedAction, resetVinciDeclinedActions, vinciDeclinedNotice } from "./lib/control.ts";
-import { isAdvisoryRequest, RESUME_PROMPT, requestIsClearlyQuestionOnly } from "./lib/grader.ts";
+import { isAdvisoryRequest, RESUME_PROMPT, requestIsClearlyQuestionOnly, requestOnlyLooks } from "./lib/grader.ts";
 import { VINCI_ADVISORY_REFUSAL } from "./lib/required-operations.ts";
 
 // Moved to lib/grader.ts (CLI-113) so verification, character and scope share one classifier.
@@ -68,6 +68,7 @@ import {
   classifyVinciModelError,
   describeVinciModelError,
 } from "./vinci-model-provenance.ts";
+import { shellCommandChangesFiles } from "./vinci-guard.ts";
 
 type Category = "delete" | "deps" | "config";
 
@@ -598,6 +599,8 @@ export function scopeDriftNote(file: string): string {
 export default function (pi: ExtensionAPI) {
   installVinciUsageAccumulator(pi);
   let taskIsAdvisory = false;
+  // CLI-145: the shell is held only while every message of the task just asks or looks.
+  let shellIsHeld = false;
   let dependencyGuidanceSent = false;
   let dependencyName = "";
 
@@ -613,6 +616,8 @@ export default function (pi: ExtensionAPI) {
       const queuedMidRun = Boolean((event as { streamingBehavior?: string }).streamingBehavior);
       if (task && (queuedMidRun || CONTEXTUAL_FOLLOW_UP.test(event.text) || MID_TASK_AMENDMENT.test(event.text))) {
         task = `${task}\nFollow-up: ${event.text.trim()}`;
+        // "Also push it" after a question asks for the push; a bare "continue" asks for nothing new.
+        if (!RESUME_PROMPT.test(event.text) && !requestOnlyLooks(event.text)) shellIsHeld = false;
         scopeChecks = 0;
         touchedFiles.clear();
         volumeAsked = false;
@@ -623,6 +628,7 @@ export default function (pi: ExtensionAPI) {
       // CLI-113: a message that is clearly only a question is read-only too (the strict test: refusing an
       // edit the user asked for is worse than an answer that offers the edit).
       taskIsAdvisory = selection ? false : isAdvisoryRequest(event.text) || requestIsClearlyQuestionOnly(event.text);
+      shellIsHeld = taskIsAdvisory && requestOnlyLooks(event.text);
       approved.clear();
       // CLI-111: declines follow this task boundary; a follow-up or amendment (above) keeps them, as does a bare continue.
       if (!RESUME_PROMPT.test(event.text)) resetVinciDeclinedActions();
@@ -653,7 +659,11 @@ export default function (pi: ExtensionAPI) {
       }
     }
 
-    if ((event.toolName === "write" || event.toolName === "edit") && taskIsAdvisory) {
+    // CLI-145: a shell command that changes files is the same step by another way.
+    const changesFiles = event.toolName === "write" || event.toolName === "edit" ||
+      (event.toolName === "bash" && shellIsHeld &&
+        shellCommandChangesFiles(String((event.input as { command?: unknown }).command ?? "")));
+    if (changesFiles && taskIsAdvisory) {
       return {
         block: true,
         reason: VINCI_ADVISORY_REFUSAL,
