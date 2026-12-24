@@ -30,7 +30,7 @@ import {
 import { Container, Markdown, matchesKey, Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { sanitizePlainInline, sanitizePlainText, vinciPlainPresentation } from "./lib/cli-presentation.ts";
-import { canonicalVinciClass } from "./lib/vinci-class.ts";
+import { canonicalVinciClass, vinciClassForCurrentKey } from "./lib/vinci-class.ts";
 import { displaySafeText } from "./lib/secrets.ts";
 import { recordVinciHardStop, vinciTaskIdOf } from "./lib/hard-stop.ts";
 import { isVinciGatewayTimeout, TIMEOUT_CHARGE_SENTENCE } from "./lib/vinci-gateway-timeout.ts";
@@ -257,7 +257,7 @@ const ESCALATE_TIMEOUT_MS = 45000;
 function nextTier(model: CtxModel, registry: Registry): CtxModel | null {
   const idx = TIER_ORDER.indexOf(canonicalVinciClass(model.id));
   if (idx < 0 || idx >= TIER_ORDER.length - 1) return null;
-  return (registry.find("vinci", TIER_ORDER[idx + 1]) as CtxModel | undefined) ?? null;
+  return (vinciClassForCurrentKey(registry, model, TIER_ORDER[idx + 1]) as CtxModel | undefined) ?? null;
 }
 
 // Read-only tools for sub-agents: they can EXPLORE (read/grep/find/ls) but never write — so parallel

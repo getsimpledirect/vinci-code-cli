@@ -28,7 +28,7 @@ import { classifyCompletionResult, complete } from "@earendil-works/pi-ai/compat
 import { type ExtensionAPI, type ExtensionContext, vinciMaskSecrets } from "@earendil-works/pi-coding-agent";
 import { matchesKey, truncateToWidth } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
-import { canonicalVinciClass } from "./lib/vinci-class.ts";
+import { canonicalVinciClass, vinciClassForCurrentKey } from "./lib/vinci-class.ts";
 import { sanitizePlainInline, sanitizePlainText, vinciPlainPresentation } from "./lib/cli-presentation.ts";
 import { getVinciConfirmationGates, recordVinciDeclinedAction, resetVinciDeclinedActions, vinciDeclinedNotice } from "./lib/control.ts";
 import { isAdvisoryRequest, RESUME_PROMPT, requestIsClearlyQuestionOnly, requestOnlyLooks } from "./lib/grader.ts";
@@ -434,7 +434,7 @@ export async function judgeScope(ctx: ExtensionContext, file: string): Promise<"
     for (let i = TIER_ORDER.length - 1; i > idx; i--) {
       tiers.push({
         classId: TIER_ORDER[i],
-        model: ctx.modelRegistry.find("vinci", TIER_ORDER[i]) as
+        model: vinciClassForCurrentKey(ctx.modelRegistry, ctx.model, TIER_ORDER[i]) as
           | NonNullable<ExtensionContext["model"]>
           | undefined,
       });

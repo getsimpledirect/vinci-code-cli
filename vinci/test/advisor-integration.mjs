@@ -82,7 +82,7 @@ const strongerFaux = registerFauxProvider({
 try {
 	strongerFaux.setResponses([fauxAssistantMessage("  \n")]);
 	const stronger = await extension.askStronger(
-		{ id: "auto", provider: "vinci" },
+		{ id: "auto", provider: strongerFaux.getModel("forte").provider },
 		{ find: (_provider, id) => id === "forte" ? strongerFaux.getModel("forte") : undefined },
 		{ apiKey: "faux-key" },
 		"Review this approach",
@@ -106,7 +106,7 @@ const autoFaux = registerFauxProvider({
 try {
 	autoFaux.setResponses([fauxAssistantMessage("Forte's considered opinion.")]);
 	const fromAuto = await extension.askStronger(
-		{ id: "auto", provider: "vinci" },
+		{ id: "auto", provider: autoFaux.getModel("forte").provider },
 		{ find: (_p, id) => (id === "forte" ? autoFaux.getModel("forte") : undefined) },
 		{ apiKey: "faux-key" },
 		"Is this approach sound?",
@@ -132,3 +132,70 @@ assert.equal(unknown.answer, undefined, "an unplaceable class yields no stronger
 assert.equal(unknown.unknownClass, true, "and it is flagged so the caller can disclose it");
 
 console.log("advisor-integration: Auto obtains an opinion and unknown classes disclose (#182)");
+
+// CLI-155: model ids are not unique. OpenRouter has its own "auto", and the advisor took it for Vinci Auto: it sent the
+// customer's OpenRouter key and the reviewed text to Vinci. A key goes only to the provider it belongs to.
+{
+	const { readFileSync, readdirSync } = await import("node:fs");
+	const catalogue = readFileSync(resolve(here, "../../packages/ai/src/providers/openrouter.models.ts"), "utf8");
+	assert.match(catalogue, /"auto": \{\s*id: "auto",/, "OpenRouter still has a model with the id auto");
+
+	const received = [];
+	const provider = (name, models) => {
+		const faux = registerFauxProvider({ api: `faux:advisor-key-${name}`, provider: name, models: models.map((id) => ({ id })) });
+		faux.setResponses(Array.from({ length: 6 }, () => (context, options) => {
+			received.push({ provider: name, apiKey: options.apiKey, text: JSON.stringify(context.messages) });
+			return fauxAssistantMessage(`Opinion from ${name}.`);
+		}));
+		return faux;
+	};
+	const vinci = provider("vinci", ["auto", "forte"]);
+	const openrouter = provider("openrouter", ["auto", "forte"]);
+	const providers = { vinci, openrouter };
+	const keys = { vinci: "made-up-vinci-key", openrouter: "made-up-openrouter-key" };
+	const ask = async (providerName, id) => {
+		received.length = 0;
+		const notices = [];
+		const result = await advisor.execute("advisor-key", { question: "Is this sound?", context: "SECRET-DIFF" }, undefined, undefined, {
+			model: providers[providerName].getModel(id),
+			modelRegistry: {
+				find: (name, modelId) => providers[name]?.getModel(modelId),
+				getApiKeyAndHeaders: async (model) => ({ ok: true, apiKey: keys[model.provider] }),
+			},
+			sessionManager: { getSessionId: () => "advisor-key-test" },
+			hasUI: true,
+			ui: { notify: (message) => notices.push(message) },
+		});
+		return { text: result.content[0].text, details: result.details, notices };
+	};
+	try {
+		for (const id of ["auto", "forte"]) {
+			const own = await ask("openrouter", id);
+			assert.deepEqual(received.map((call) => call.provider), ["openrouter"], `openrouter/${id}: nothing may go to Vinci`);
+			assert.equal(received[0].apiKey, keys.openrouter);
+			assert.match(own.text, /self-review/, `openrouter/${id}: the answer says it is a self-review`);
+			assert.match(own.text, /Opinion from openrouter\./);
+			assert.equal(own.details.reviewed, true);
+		}
+		// Positive control: with Vinci Auto and its own key, Forte still answers.
+		const auto = await ask("vinci", "auto");
+		assert.deepEqual(received.map((call) => [call.provider, call.apiKey]), [["vinci", keys.vinci]]);
+		assert.match(auto.text, /forte advises:/i);
+		assert.match(received[0].text, /SECRET-DIFF/, "the reviewed text does travel with the call");
+	} finally {
+		vinci.unregister();
+		openrouter.unregister();
+	}
+
+	// The same lookup is in four more tools, where no class above Forte exists today. They must keep to the one checked way.
+	const classes = await loader.import(resolve(here, "../extensions/lib/vinci-class.ts"), { default: false });
+	const registry = { find: (name, id) => ({ provider: name, id }) };
+	assert.equal(classes.vinciClassForCurrentKey(registry, { provider: "openrouter" }, "forte"), undefined);
+	assert.deepEqual(classes.vinciClassForCurrentKey(registry, { provider: "vinci" }, "forte"), { provider: "vinci", id: "forte" });
+	const directory = resolve(here, "../extensions");
+	const unchecked = readdirSync(directory, { recursive: true })
+		.filter((file) => file.endsWith(".ts") && file !== "lib/vinci-class.ts")
+		.filter((file) => /\.find\(\s*["'`]vinci["'`]/.test(readFileSync(resolve(directory, file), "utf8")));
+	assert.deepEqual(unchecked, [], "a Vinci model is looked up without the key's provider being checked");
+	console.log("advisor-integration: a key goes only to its own provider (CLI-155)");
+}
