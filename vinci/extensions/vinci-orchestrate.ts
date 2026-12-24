@@ -203,7 +203,7 @@ export function parseVerdict(text: string): { verdict: Verdict; critique: string
   const lead = clean.toLowerCase();
   const firstLine = clean.split("\n")[0];
   // "Correct, no issues." has no reservation in it.
-  const judged = firstLine.replace(/\b(?:no|without(?: any)?)\s+(?:issues?|problems?|errors?)\b|\bnothing (?:is )?missing\b/gi, "");
+  const judged = firstLine.replace(/\b(?:no|without(?: any)?)\s+(?:issues?|problems?|errors?)(?=\s*(?:[.,;:!]|$))|\bnothing (?:is )?missing\b/gi, "");
   let verdict: Verdict = "unclear";
   if (lead.startsWith("needs")) verdict = "needs-work";
   else if (/^pass(?:es|ed)?\b/.test(lead)) verdict = "pass";

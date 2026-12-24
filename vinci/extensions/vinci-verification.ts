@@ -1940,10 +1940,10 @@ function staticUnverifiedNote(text: string, isWeb: boolean, ranTheCode = false):
   return clean ? `${clean}\n\n${suffix}` : suffix;
 }
 
-function zeroCollectionUnverifiedNote(text: string, command: string, madeChanges: boolean): string {
+function zeroCollectionUnverifiedNote(text: string, command: string, madeChanges: boolean, changedNothing: boolean): string {
   // CLI-112: "Done" claims work; with nothing changed the note is a report under the answer.
   if (!madeChanges) {
-    return keepModelText(text, `${shortCommand(command)} ran without executing tests, so nothing was verified. I haven’t changed anything.`, true);
+    return keepModelText(text, `${shortCommand(command)} ran without executing tests, so nothing was verified.${changedNothing ? " I haven’t changed anything." : ""}`, changedNothing);
   }
   const warning = `Done — please check it: ${shortCommand(command)} ran without executing tests, so nothing was verified.`;
   const clean = text
@@ -2347,7 +2347,7 @@ export default function (pi: ExtensionAPI) {
     clearVerificationWorking();
     continueAfterTurn = false;
     const before = getVinciVerificationState();
-    if ((before.variant === "normal" && before.mutationRevision > 0) || mutatingBashThisTurn) filesTouchedInSession = true;
+    if (before.variant === "normal" && before.mutationRevision > 0) filesTouchedInSession = true;
     const exhaustedRecovery = before.variant === "normal" && before.recoveryAttempts >= MAX_RECOVERY_ATTEMPTS;
     const resume = RESUME_PROMPT.test(text);
     // CLI-113: an answered question stays answered only across a bare continue of that question.
@@ -2748,6 +2748,7 @@ export default function (pi: ExtensionAPI) {
     if (event.toolName !== "bash") return;
     const command = String((event.input as { command?: unknown }).command ?? "").trim();
     const mutatingBashBefore = mutatingBashThisTurn;
+    const filesTouchedBefore = filesTouchedInSession;
     const stateBefore = getVinciVerificationState();
     const memoBefore = snapshotVinciRequiredCheckMemo();
     const keepUndo = (recorded: boolean) => {
@@ -2767,6 +2768,7 @@ export default function (pi: ExtensionAPI) {
           // be put back exactly, so the record stays (fail closed).
           if (recorded && !isDeepStrictEqual(parseVinciVerificationState(stateBefore), { ...stateBefore })) return false;
           mutatingBashThisTurn = mutatingBashBefore;
+          filesTouchedInSession = filesTouchedBefore;
           if (!recorded) return true;
           restoreVinciVerificationStateWithMemo(stateBefore, memoBefore);
           persistVerificationState();
@@ -2774,7 +2776,11 @@ export default function (pi: ExtensionAPI) {
         },
       };
     };
-    if (bashLooksMutating(command)) mutatingBashThisTurn = true;
+    if (bashLooksMutating(command)) {
+      mutatingBashThisTurn = true;
+      // A plain test run looks like it could write; where git shows the files, the paths tell instead.
+      if (!isDirectVerificationCommand(command) || !turnMutationBaseline?.digest) filesTouchedInSession = true;
+    }
     const checkClass = classifyVerificationCommand(command);
     if (checkClass !== "behavioral") return keepUndo(false);
     recordVinciVerificationAttempt(command, checkClass);
@@ -3069,6 +3075,16 @@ export default function (pi: ExtensionAPI) {
     await reconcileTurnMutationDigest(ctx.cwd);
 
     const state = getVinciVerificationState();
+    // The project's paths now against those at the prompt: a new file that a script made (untracked, never
+    // a recorded mutation) counts as a change too.
+    const pathsNow = turnMutationBaseline?.digest?.broad;
+    const pathsKnown = Boolean(promptPaths && pathsNow);
+    const pathsChanged = Boolean(promptPaths && pathsNow && digestChanged(promptPaths, pathsNow));
+    const changedNothing =
+      state.variant === "normal" &&
+      state.mutationRevision === 0 &&
+      !filesTouchedInSession &&
+      !pathsChanged;
     if (state.variant === "normal" && hasVinciZeroCollectionAttempt(state)) {
       continueAfterTurn = false;
       requestVinciAutomationStop(state.summary, "verification");
@@ -3079,6 +3095,7 @@ export default function (pi: ExtensionAPI) {
           text,
           state.behavioralAttemptCommand || state.command,
           state.mutationRevision > 0,
+          changedNothing,
         ),
       );
       const annotated = await maybeAnnotateDeviation(
@@ -3107,17 +3124,7 @@ export default function (pi: ExtensionAPI) {
       return { message: annotated ?? blocked };
     }
     const text = textContent(event.message.content);
-    // Under a finished answer the note needs proof: the project's paths now are those at the prompt, so a
-    // new file that a script made (untracked, never a recorded mutation) counts as a change too.
-    const pathsNow = turnMutationBaseline?.digest?.broad;
-    const pathsKnown = Boolean(promptPaths && pathsNow);
-    const pathsChanged = Boolean(promptPaths && pathsNow && digestChanged(promptPaths, pathsNow));
-    const changedNothing =
-      state.variant === "normal" &&
-      state.mutationRevision === 0 &&
-      !filesTouchedInSession &&
-      !mutatingBashThisTurn &&
-      !pathsChanged;
+    // Under a finished answer the note needs proof, so the paths must be known.
     const noFileChanged = (answer: string) =>
       changedNothing && pathsKnown && !currentRequestIsQuestion(ctx)
         ? withNoFileChangedNote(answer)

@@ -392,6 +392,31 @@ describe("Issue #360: no false change claim; the answer is kept", () => {
 		},
 	);
 
+	it("CLI-148: a test run that finds no tests keeps a true sentence from an earlier message", async () => {
+		vi.stubEnv("VINCI_CODE", "1");
+		const f = createFixture(true);
+		await f.type(EDIT);
+		await f.edit("cart.js", "export const total = 2;\n");
+		await f.answer("I've fixed the rounding bug in cart.js.");
+		await f.type("Run the tests.");
+		recordVinciVerification("npm test", false, "no tests ran", false, "behavioral", undefined, true, undefined, true);
+		const final = await f.answer("I've fixed the rounding bug in cart.js. There are no tests yet.");
+		expect(final).toBe(
+			"I've fixed the rounding bug in cart.js. There are no tests yet.\n\nnpm test ran without executing tests, so nothing was verified.",
+		);
+	});
+
+	it("CLI-148: a failing test run through the shell does not hide a false change claim", async () => {
+		vi.stubEnv("VINCI_CODE", "1");
+		const f = createFixture(true);
+		await f.type(EDIT);
+		await f.bash("npm test", "✖ add (1.2ms)\n  AssertionError: -1 !== 5\nℹ fail 1", true);
+		expect(getVinciVerificationState().status).toBe("failed");
+		const final = await f.answer("The bug is in add. I've fixed the rounding bug in cart.js.");
+		expect(final).toMatch(/^The bug is in add\.\n\n/);
+		expect(final).not.toContain("I've fixed");
+	});
+
 	it("CLI-148: a document edited with the edit tool counts as a change", async () => {
 		vi.stubEnv("VINCI_CODE", "1");
 		const f = createFixture(true);

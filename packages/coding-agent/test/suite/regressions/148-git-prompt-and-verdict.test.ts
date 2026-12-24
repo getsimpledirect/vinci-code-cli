@@ -77,6 +77,7 @@ describe("CLI-148 F9: the split-task reviewer's first line", () => {
 		["Passes. Nothing is missing.", "pass"],
 		["The result is correct.", "pass"],
 		["Correct, no issues.", "pass"],
+		["No errors are handled, otherwise correct.", "unclear"],
 		["NEEDS WORK\nadd a test", "needs-work"],
 		["This is not correct.", "needs-work"],
 		["This isn't correct", "needs-work"],
