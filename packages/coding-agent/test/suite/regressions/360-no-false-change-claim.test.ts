@@ -74,7 +74,12 @@ function createFixture(snapshots = false) {
 		// Without this the extension has no snapshot of the project, as outside a git repository.
 		...(snapshots && {
 			async exec(command: string, args: string[], options: { cwd: string }) {
-				return { code: 0, killed: false, stderr: "", stdout: execFileSync(command, args, { ...options, encoding: "utf8" }) };
+				return {
+					code: 0,
+					killed: false,
+					stderr: "",
+					stdout: execFileSync(command, args, { ...options, encoding: "utf8" }),
+				};
 			},
 		}),
 		registerCommand() {},
