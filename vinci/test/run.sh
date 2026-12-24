@@ -998,6 +998,7 @@ fi
 # Integration: vinci-crew git mechanic — worktree isolation + diff + apply (real git, no gateway).
 run_group crew-integration node "${ROOT}/vinci/test/crew-integration.mjs"
 run_group orchestrate-integration node "${ROOT}/vinci/test/orchestrate-integration.mjs"
+run_group orchestrate-parts-integration node "${ROOT}/vinci/test/orchestrate-parts-integration.mjs"
 run_group council-integration node "${ROOT}/vinci/test/council-integration.mjs"
 # Integration: per-result context budget — read/grep/find keep tool output bounded (real modules).
 run_group resultbudget-integration node "${ROOT}/vinci/test/resultbudget-integration.mjs"

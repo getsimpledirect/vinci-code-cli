@@ -108,6 +108,10 @@ type ErrorShaped = { stopReason?: string; errorMessage?: string; errorCode?: str
 // CLI-124: a request refused for a reason that a resend cannot change: no credit, a bad key, or a
 // refused request. Codes only as standalone numbers, as in pi-ai's retry classifier.
 const REFUSED_REQUEST = /(?<![=\w.-])(?:400|401|403|404|413|422)(?![\w.-])|invalid_api_key|\brefusal\b/i;
+// CLI-150: refusals of ONE request (its size, shape or content). The other parts can still succeed. Any sign of
+// a key, access or model refusal in the same text makes it a refusal of the whole task.
+const ONE_REQUEST_REFUSED = /(?<![=\w.-])(?:400|413|422)(?![\w.-])|\brefusal\b/i;
+const EVERY_REQUEST_REFUSED = /(?<![=\w.-])(?:401|403|404)(?![\w.-])|invalid_api_key/i;
 const OTHER_PROVIDER_NO_CREDIT = /(?<![=\w.-])402(?![\w.-])|insufficient_quota|quota exceeded|out of budget|billing/i;
 
 /**
@@ -118,6 +122,11 @@ const OTHER_PROVIDER_NO_CREDIT = /(?<![=\w.-])402(?![\w.-])|insufficient_quota|q
  * still waits and retries as before. An unknown error also keeps its retries.
  */
 export function finalErrorReason(result: ErrorShaped, taskId = ""): string | undefined {
+  return finalError(result, taskId)?.reason;
+}
+
+/** The final refusal, and in `oneRequest` the provider's cleaned text when it concerns only this one request (CLI-150). */
+function finalError(result: ErrorShaped, taskId: string): { reason: string; oneRequest?: string } | undefined {
   if (result.stopReason !== "error" || !result.errorMessage) return undefined;
   if (isVinciGatewayTimeout(result as never)) return undefined;
   if (isRetryableAssistantError(result as never)) return undefined;
@@ -126,11 +135,13 @@ export function finalErrorReason(result: ErrorShaped, taskId = ""): string | und
     // Not on Vinci's own retryable "max_tokens=402; please retry": the main loop's helper matches any 402.
     const numeric402 = /\b402\b/.test(message);
     const budget = vinciBudgetBlockedMessage(message, taskId);
-    if (budget && (!numeric402 || /(?<![=\w.-])402(?![\w.-])/.test(message))) return budget;
+    if (budget && (!numeric402 || /(?<![=\w.-])402(?![\w.-])/.test(message))) return { reason: budget };
   } else if (OTHER_PROVIDER_NO_CREDIT.test(message)) {
-    return SPLIT_REFUSED(message);
+    return { reason: SPLIT_REFUSED(message) };
   }
-  return REFUSED_REQUEST.test(message) ? SPLIT_REFUSED(message) : undefined;
+  if (!REFUSED_REQUEST.test(message)) return undefined;
+  const oneRequest = ONE_REQUEST_REFUSED.test(message) && !EVERY_REQUEST_REFUSED.test(message);
+  return { reason: SPLIT_REFUSED(message), ...(oneRequest ? { oneRequest: refusalText(message) } : {}) };
 }
 
 export async function withRetry<T extends { stopReason?: string; errorMessage?: string; errorCode?: string; provider?: string }>(fn: () => Promise<T>, signal?: AbortSignal, tries = 5): Promise<T> {
@@ -167,7 +178,7 @@ async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T, i: number
   const out: R[] = new Array(items.length);
   let next = 0;
   // CLI-124: once one item throws, the other lanes start no new item (a final refusal must not be
-  // followed by more calls); items already running finish on their own.
+  // followed by more calls). Items already running are waited for (CLI-150): their paid work is kept.
   let failed = false;
   const worker = async () => {
     while (!failed && next < items.length) {
@@ -180,7 +191,10 @@ async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T, i: number
       }
     }
   };
-  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+  const lanes = await Promise.allSettled(Array.from({ length: Math.min(limit, items.length) }, worker));
+  const thrown = lanes.filter((lane): lane is PromiseRejectedResult => lane.status === "rejected").map((lane) => lane.reason);
+  // A refusal that ends the whole task explains it better than one that concerns a single request.
+  if (thrown.length) throw thrown.find((error) => error instanceof OrchestrationStoppedError && error.oneRequest === undefined) ?? thrown[0];
   return out;
 }
 const CONCURRENCY = 2;
@@ -220,7 +234,7 @@ export function parseVerdict(text: string): { verdict: Verdict; critique: string
 export type OrchestratedPart = { task: string; result: string; verdict: Verdict; critique: string; tier?: string };
 export type OrchestrationFailure =
   | { kind: "synthesis"; timeout: boolean }
-  | { kind: "part"; index: number; task: string; timeout: boolean };
+  | { kind: "part"; index: number; task: string; timeout: boolean; refused?: string };
 export type Orchestration = { synthesis: string; parts: OrchestratedPart[]; failures: OrchestrationFailure[] };
 
 // Auto-escalation ladder: when a part fails review, Vinci retries it on the next model up. A tier
@@ -236,20 +250,27 @@ class CompletionClassificationError extends Error {
   }
 }
 
-/** CLI-124: a final refusal (no credit, refused request). It ends the whole split task: no later call can succeed. */
+/**
+ * CLI-124: a final refusal (no credit, refused request). It ends the whole split task, unless `oneRequest` is set:
+ * then only that request was refused, and a part or a review can fail alone (CLI-150). `parts` holds the work that
+ * was finished before the stop.
+ */
 export class OrchestrationStoppedError extends Error {
   readonly reason: string;
+  readonly oneRequest?: string;
+  parts: OrchestratedPart[] = [];
 
-  constructor(reason: string) {
+  constructor(reason: string, oneRequest?: string) {
     super(reason);
     this.reason = reason;
+    this.oneRequest = oneRequest;
   }
 }
 
 /** Throw OrchestrationStoppedError when this response is a final refusal; otherwise do nothing. */
 function stopOnFinalError(result: ErrorShaped, taskId: string): void {
-  const reason = finalErrorReason(result, taskId);
-  if (reason !== undefined) throw new OrchestrationStoppedError(reason);
+  const refusal = finalError(result, taskId);
+  if (refusal) throw new OrchestrationStoppedError(refusal.reason, refusal.oneRequest);
 }
 // The retry worker runs a full multi-step tool loop, so it gets a longer budget than a single-call
 // guard (loopbreak's 9s) — enough for legit exploration, but still bounding a slow route.
@@ -375,7 +396,11 @@ export async function runOrchestrator(
         ),
       );
     } catch (error) {
-      if (!(error instanceof CompletionClassificationError)) throw error;
+      if (opts.signal?.aborted) return { verdict: "unclear" as const, critique: "" };
+      if (error instanceof OrchestrationStoppedError) {
+        if (error.oneRequest === undefined) throw error;
+        return { verdict: "needs-work" as const, critique: "the review request was refused, so this part was not reviewed" };
+      }
       return { verdict: "needs-work" as const, critique: "grader returned no usable output" };
     }
   };
@@ -402,26 +427,43 @@ export async function runOrchestrator(
   if (subtasks.length < 2) subtasks = [task]; // simple/single → one part, still graded + synthesized
 
   onPhase?.(`Working ${subtasks.length} part${subtasks.length === 1 ? "" : "s"} (exploring the code)…`);
+  // CLI-150: every part as far as it got, by plan position, so that no way of ending loses finished work.
+  const progress: OrchestratedPart[] = subtasks.map((st) => ({ task: st, result: "", verdict: "unclear", critique: "" }));
+  const stopped = (error: unknown): never => {
+    if (error instanceof OrchestrationStoppedError) error.parts = progress;
+    throw error;
+  };
+  let firstRefusal: OrchestrationStoppedError | undefined;
   const worked = await mapLimit(subtasks, CONCURRENCY, async (st, i) => {
     try {
       const result = await toolLoopWorker(model, opts, task, st, tools, taskId);
+      progress[i].result = result;
       return { task: st, result };
     } catch (error) {
-      if (error instanceof OrchestrationStoppedError) throw error;
+      if (error instanceof OrchestrationStoppedError) {
+        if (error.oneRequest === undefined) throw error;
+        firstRefusal ??= error;
+        return { task: st, result: "", failure: { kind: "part" as const, index: i + 1, task: st, timeout: false, refused: error.oneRequest } };
+      }
       console.warn(`Orchestrator worker failed for subtask "${displaySafeText(st)}": ${describeVinciModelError(error)}`);
       const timeout = error instanceof CompletionClassificationError && error.timeout === true;
       return { task: st, result: "", failure: { kind: "part" as const, index: i + 1, task: st, timeout } };
     }
-  });
+  }).catch(stopped);
   // mapLimit preserves plan order even if the workers fail out of order.
   const failures: OrchestrationFailure[] = worked.flatMap((w) => w.failure ? [w.failure] : []);
-  if (aborted()) return { synthesis: "", parts: [], failures };
+  if (aborted()) return { synthesis: "", parts: progress, failures };
+  // Every part refused: nothing to review or combine, so end as the first refusal says.
+  if (firstRefusal && worked.every((w) => w.failure && "refused" in w.failure)) throw firstRefusal;
 
   onPhase?.("Reviewing each result…");
-  const parts: OrchestratedPart[] = await mapLimit(worked, CONCURRENCY, async (w) => {
-    const { verdict, critique } = await grade(w.task, w.result);
-    return { task: w.task, result: w.result, verdict, critique };
-  });
+  const parts: OrchestratedPart[] = await mapLimit(worked, CONCURRENCY, async (w, i) => {
+    // A refused part has no result, so a review of it would only cost a call.
+    const review = w.failure && "refused" in w.failure
+      ? { verdict: "needs-work" as const, critique: "its request was refused, so it produced no result" }
+      : await grade(w.task, w.result);
+    return Object.assign(progress[i], review);
+  }).catch(stopped);
   if (aborted()) return { synthesis: "", parts, failures };
 
   // Auto-escalate: any part that didn't pass review is retried on a stronger serving class
@@ -458,7 +500,7 @@ export async function runOrchestrator(
         p.tier = stronger.name ?? stronger.id;
         if (v.verdict === "pass") break; // good enough — stop climbing
       } catch (error) {
-        if (error instanceof OrchestrationStoppedError) throw error;
+        if (error instanceof OrchestrationStoppedError && error.oneRequest === undefined) stopped(error);
         break; // this tier isn't serving (dormant) or timed out — keep the current result
       }
       stronger = nextTier(stronger, registry);
@@ -480,9 +522,12 @@ export async function runOrchestrator(
     );
     synthesis = textOf(synth);
   } catch (error) {
-    if (!(error instanceof CompletionClassificationError)) throw error;
-    failures.push({ kind: "synthesis", timeout: error.timeout === true });
-    synthesis = "Synthesis unavailable — the reviewed parts are shown as produced.";
+    if (error instanceof OrchestrationStoppedError) stopped(error);
+    failures.push({ kind: "synthesis", timeout: error instanceof CompletionClassificationError && error.timeout === true });
+    if (aborted()) return { synthesis: "", parts, failures };
+    synthesis = parts.some((p) => p.result.trim())
+      ? "Synthesis unavailable — the reviewed parts are shown as produced."
+      : "Synthesis unavailable, and no part produced a result.";
   }
   return { synthesis: noStrongerNotice ? `${noStrongerNotice}\n\n${synthesis}` : synthesis, parts, failures };
 }
@@ -500,12 +545,17 @@ export const SPLIT_NEXT_STEP = "Try again, or ask only for what is missing.";
 // CLI-124 (PL-approved 2026-12-18): a refused request that is not a Vinci billing refusal (those keep the main
 // loop's text). The provider's text is shown with secrets masked and control characters and line breaks removed,
 // and only then cut to 240 characters; nothing left → the sentence ends at "refused.".
+const refusalText = (message: string) => displaySafeText(message).replace(/\s+/g, " ").trim().slice(0, 240).trim();
 export const SPLIT_REFUSED = (message: string) => {
-  const shown = displaySafeText(message).replace(/\s+/g, " ").trim().slice(0, 240).trim();
+  const shown = refusalText(message);
   return shown
     ? `The split task stopped because the request was refused: ${shown}`
     : "The split task stopped because the request was refused.";
 };
+
+// CLI-150: added after the failed-parts sentence; short, because the task outcome cuts the whole reason.
+export const SPLIT_PART_REFUSED = (index: number, shown: string) =>
+  shown ? `The request for part ${index} was refused: ${shown.slice(0, 80).trim()}${/[.!?]$/.test(shown.slice(0, 80).trim()) ? "" : "."}` : `The request for part ${index} was refused.`;
 
 /** Model-facing first line and the customer sentence (receipt, print stderr, /orchestrate) for failed work. */
 export function failureNotice(failures: readonly OrchestrationFailure[]): { prefix: string; reason: string } {
@@ -531,8 +581,11 @@ export function failureNotice(failures: readonly OrchestrationFailure[]): { pref
     else if (timedOut.length) {
       timeout = ` (part${timedOut.length > 1 ? "s" : ""} ${list.format(timedOut.map((part) => String(part.index)))} hit the 120-second limit)`;
     }
-    clauses.push(`${label.toLowerCase()}${task} failed and produced no result${timeout}`);
+    const refused = parts.filter((part) => part.refused !== undefined);
+    const refusals = refused.map((part) => `; the request for part ${part.index} was refused${part.refused ? `: ${part.refused}` : ""}`).join("");
+    clauses.push(`${label.toLowerCase()}${task} failed and produced no result${timeout}${refusals}`);
     reasons.push(allTimedOut ? SPLIT_PARTS_TIMED_OUT(label, several) : SPLIT_PARTS_FAILED(label));
+    if (refused.length) reasons.push(SPLIT_PART_REFUSED(refused[0].index, refused[0].refused ?? ""));
   }
   if (anyLimit) reasons.push(TIMEOUT_CHARGE_SENTENCE);
   reasons.push(SPLIT_NEXT_STEP);
@@ -549,12 +602,51 @@ function orchestrationErrorText(error: unknown): string {
     : "The orchestrator couldn't finish that one — mind trying again in a moment?";
 }
 
+// CLI-150: a worker's answer is at most 1200 tokens, so 6000 characters hold it whole unless a provider ignores that.
+const PART_TEXT_LIMIT = 6000;
+
+/** The text of every finished part, for a split task whose parts were not combined; "" when no part finished. */
+export function finishedPartsText(parts: readonly OrchestratedPart[]): string {
+  return parts
+    .flatMap((p, i) => {
+      // Masked before the cut, so that a key at the limit does not show its start.
+      const text = displaySafeText(p.result).trim();
+      if (!text) return [];
+      const cut = text.length - PART_TEXT_LIMIT;
+      const shown = cut > 0 ? `${text.slice(0, PART_TEXT_LIMIT)}\n[${cut} more characters of this part are not shown]` : text;
+      const review =
+        p.verdict === "pass" ? "passed" : p.verdict === "needs-work" ? `needs work${p.critique ? ` — ${p.critique}` : ""}` : p.critique ? "unclear" : "not reviewed";
+      return [`### Part ${i + 1}: ${sanitizePlainInline(displaySafeText(p.task))}\nReview: ${displaySafeText(review)}\n\n${shown}`];
+    })
+    .join("\n\n");
+}
+
+/** `text`, then the finished parts when their work is not in it already. */
+function withFinishedParts(text: string, parts: readonly OrchestratedPart[]): string {
+  const finished = finishedPartsText(parts);
+  return finished ? `${text}\n\nFinished parts, not combined:\n\n${finished}` : text;
+}
+
+const synthesisFailed = (o: Orchestration) => o.failures.some((failure) => failure.kind === "synthesis");
+
+/** What /orchestrate shows: the summary, or the finished parts when there is no summary. */
+function orchestrationForDisplay(o: Orchestration): Orchestration {
+  return synthesisFailed(o) ? { ...o, synthesis: withFinishedParts(o.synthesis, o.parts) } : o;
+}
+
+/** What /orchestrate shows when the run threw. */
+function orchestrationFromError(error: unknown): Orchestration {
+  const parts = error instanceof OrchestrationStoppedError ? error.parts : [];
+  return { synthesis: withFinishedParts(orchestrationErrorText(error), parts), parts: [], failures: [] };
+}
+
 /** Compact, model-facing trace so the agent can act on what the orchestrator found. */
 function traceForModel(o: Orchestration): string {
   const trace = o.parts
     .map((p, i) => `${i + 1}. [${p.verdict}] ${p.task}${p.tier ? ` · redone with ${p.tier}` : ""}${p.verdict === "needs-work" && p.critique ? ` (flag: ${p.critique})` : ""}`)
     .join("\n");
-  return `${o.synthesis}\n\n---\nHow this was broken down (and reviewed):\n${trace}`;
+  const body = synthesisFailed(o) ? withFinishedParts(o.synthesis, o.parts) : o.synthesis;
+  return `${body}\n\n---\nHow this was broken down (and reviewed):\n${trace}`;
 }
 
 const ORCH_PARAMS = Type.Object({
@@ -605,13 +697,13 @@ export default function (pi: ExtensionAPI) {
         details.stopped = error.reason;
         recordVinciHardStop(taskId, "orchestrate", error.reason);
         const text = `NOT FINISHED: the split task stopped after a request was refused; it cannot succeed by retrying. Do not report the task as done.\n\n${error.reason}`;
-        return { content: [{ type: "text", text }], details };
+        return { content: [{ type: "text", text: withFinishedParts(text, error.parts) }], details };
       }
       details.failures = o.failures;
       const { prefix, reason } = failureNotice(o.failures);
       // CLI-144: a later split that succeeds never clears this; its parts are not the ones that were lost.
       if (o.failures.length) recordVinciHardStop(taskId, "orchestrate", reason);
-      const text = prefix + (o.synthesis ? traceForModel(o) : "Orchestration returned nothing.");
+      const text = prefix + (o.synthesis ? traceForModel(o) : withFinishedParts("Orchestration returned nothing.", o.parts));
       return { content: [{ type: "text", text }], details };
     },
   });
@@ -643,7 +735,7 @@ export default function (pi: ExtensionAPI) {
           registry,
           taskId,
           (msg) => ctx.ui.notify(`Taking charge - ${sanitizePlainText(msg)}`, "info"),
-        ).catch((error): Orchestration => ({ synthesis: orchestrationErrorText(error), parts: [], failures: [] }));
+        ).then(orchestrationForDisplay, orchestrationFromError);
         if (!result?.synthesis) return void ctx.ui.notify("Orchestration cancelled", "info");
         const markPlain = (v: Verdict) => (v === "pass" ? "pass" : v === "needs-work" ? "needs-work" : "pending");
         const breakdown = result.parts.length
@@ -666,8 +758,8 @@ export default function (pi: ExtensionAPI) {
         const loader = new BorderedLoader(tui, theme, "Taking charge · planning…");
         loader.onAbort = () => done(null);
         runOrchestrator(model, { ...opts, signal: loader.signal }, task, cwd, registry, taskId, (msg) => setPhase(loader, `Taking charge · ${msg}`))
-          .then((o) => done(o.synthesis ? o : null))
-          .catch((error) => done({ synthesis: orchestrationErrorText(error), parts: [], failures: [] }));
+          .then((o) => done(o.synthesis ? orchestrationForDisplay(o) : null))
+          .catch((error) => done(orchestrationFromError(error)));
         return loader;
       });
 

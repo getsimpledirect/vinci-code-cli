@@ -26,6 +26,7 @@
 ### Fixed
 
 - Fixed the advisor tool sending another provider's key, and the text under review, to Vinci's gateway when that provider's model has the id `auto`, as OpenRouter's does. A key now goes only to the provider it belongs to; the advisor reviews with the customer's own model instead (CLI-155).
+- Fixed a split task losing its finished parts when the summary or a review was refused or timed out. The text of each finished part is now in the result (up to 6,000 characters each), and one part refused for its size or content no longer stops the others (CLI-150).
 - Fixed several secret formats and positions the masker missed: more vendor tokens, `curl -u`, `mysql -p`, `--password value`, `Cookie` headers, URL passwords containing `@` or `/`, and passwords that contain a word such as "Todo". The interactive view also hides the start of a known key while an answer is still streaming.
 - Fixed the `.git` question being skipped by other spellings of the same command, a split-task review of "not correct" being read as a pass, and "I've fixed it" being shown with no correction when no file was changed. The note appears only in a git repository, and only while no file has or may have changed in the session.
 - Fixed provider error messages showing the API key in use when the provider repeats it. The exact key of a request, whatever its format, is masked in the session, on stderr and in the print-mode result. Still visible: a key shorter than 16 characters or without a digit, and a key the provider returns in a changed form (CLI-147).
