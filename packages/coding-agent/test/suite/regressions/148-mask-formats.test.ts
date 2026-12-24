@@ -1,0 +1,41 @@
+// CLI-148 F5: key formats and positions the masker did not know. Every key here is made up.
+import { describe, expect, it } from "vitest";
+import { vinciMaskSecrets } from "../../../src/core/vinci-mask-secrets.ts";
+
+const HEX = "0123456789abcdef";
+const TAIL = "Zq7Wm2Rt9Lx4";
+
+describe("CLI-148 F5: masker formats", () => {
+	it.each([
+		["Shopify", `token is shpat_${HEX}${HEX} now`, HEX],
+		["DigitalOcean", `dop_v1_${HEX.repeat(4)}`, HEX],
+		["Slack app", `xapp-1-A0123456789-1234567890123-${HEX.repeat(4)}`, HEX],
+		["Slack webhook", `https://hooks.slack.com/services/T01234567/B01234567/${TAIL}${TAIL}`, TAIL],
+		["Linear", `lin_api_${TAIL}${TAIL}${TAIL}${TAIL}`, TAIL],
+		["age", `AGE-SECRET-KEY-1${"QPZRY9X8GF".repeat(6)}`, "QPZRY9X8GFQPZRY9X8GF"],
+		["curl -u", `curl -s -u admin:${TAIL} https://host.test/x`, TAIL],
+		["--password value", `tool login --password ${TAIL} --verbose`, TAIL],
+		["mysql -p", `mysql -u root -p${TAIL} shop`, TAIL],
+		["PASSPHRASE=", `GPG_PASSPHRASE=${TAIL}`, TAIL],
+		["Cookie", `Cookie: session=${TAIL}; theme=dark`, TAIL],
+		["AWS secret, spaced", `aws_secret_access_key ${TAIL}${TAIL}${TAIL}abcd`, TAIL],
+		["URL password with @ and /", `postgres://app:p@ss/${TAIL}@db.test:5432/shop`, TAIL],
+	])("hides %s", (_name, text, secret) => {
+		const masked = vinciMaskSecrets(text);
+		expect(masked).toContain("‹redacted›");
+		expect(masked).not.toContain(secret);
+	});
+
+	it.each([
+		"Pass the --token flag to log in.",
+		"Use --password $DB_PASSWORD here.",
+		"tool --password --verbose",
+		"mysql -u root -p shop",
+		"curl -u $USER https://host.test/x",
+		"http://localhost:8080/users/@me",
+		"https://registry.test:4873/@scope/name@1.2.3",
+		"Cookie: a=b",
+	])("leaves readable: %s", (text) => {
+		expect(vinciMaskSecrets(text)).toBe(text);
+	});
+});
