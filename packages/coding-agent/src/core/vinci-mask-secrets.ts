@@ -439,8 +439,16 @@ function replaceAssignments(text: string, render: SecretRenderer): string {
 			scanned.openQuote === "" &&
 			/^(?:Bearer|Basic|Token)$/i.test(scanned.value) &&
 			/^\s+\S/.test(text.slice(scanned.end));
+		// "invalid_api_key" is a provider's error code: "invalid_api_key: Connection error." names no key. Only
+		// one plain capitalised word with more text after it stays, so a key, or the start of one, does not.
+		const isErrorCodeWord =
+			scanned.openQuote === "" &&
+			/(?<![A-Za-z0-9_.-])invalid_api_key:\s*$/i.test(match[1]) &&
+			/^[A-Z][a-z]{0,19}$/.test(scanned.value) &&
+			/^\s+\S/.test(text.slice(scanned.end));
 		const preserved =
 			isUnquotedSchemePrefix ||
+			isErrorCodeWord ||
 			isPlaceholderValue(scanned.value) ||
 			isSecretReferenceList(scanned.value) ||
 			(scanned.openQuote === "" && isCodeReference(scanned.value));

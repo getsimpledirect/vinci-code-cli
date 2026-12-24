@@ -1354,7 +1354,9 @@ const cases = {
         };
         console.log(`${name} ${mode} ${submission}: ${JSON.stringify(classification)}`);
         if (submission === "settle") {
-          assert.equal(outcome?.state, "DONE", `${name}: verified work survives an interrupted wrap-up`);
+          // CLI-146: the reply was cut with no text, so nothing proves the task was finished. The evidence stays.
+          assert.equal(outcome?.state, "BLOCKED", `${name}: a cut reply is not reported as done`);
+          assert.equal(outcome.reason, "Connection error. Changes so far are kept. Type continue to go on.");
           assert.equal(outcome.verificationStatus, "passed");
           assert.deepEqual(outcome.changedFiles, ["verified.test.mjs"]);
           reference = classification;

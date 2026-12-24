@@ -159,6 +159,22 @@ test("a stand-in key for a local server stays an ordinary word", () => {
 	expect(vinciMaskSecrets(`see ${BODY} here`)).toBe("see Ab3d…‹redacted› here");
 });
 
+test("the words after the error code invalid_api_key stay readable, a key there does not", () => {
+	for (const text of ["invalid_api_key: Connection error.", "401 invalid_api_key: Incorrect API key provided"]) {
+		expect(vinciMaskSecrets(text)).toBe(text);
+	}
+	for (const [text, value] of [
+		[`invalid_api_key: ${KEY} was refused`, KEY],
+		["invalid_api_key: hunter2abc was refused", "hunter2abc"],
+		["invalid_api_key: Abcdefgh", "Abcdefgh"], // may be the start of a longer value
+		["my_invalid_api_key: Abcdefgh is set", "Abcdefgh"],
+		["api_key: Abcdefgh is set", "Abcdefgh"],
+		["password: Connection error", "Connection"],
+	]) {
+		expect(vinciMaskSecrets(text), text).not.toContain(value);
+	}
+});
+
 test("print masks a thrown error too", async () => {
 	vi.stubEnv("VINCI_CODE", "1");
 	const stderr: string[] = [];
