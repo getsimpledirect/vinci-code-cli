@@ -106,7 +106,7 @@ const KEY = `sk-${"A1b2C3d4E5f6G7h8".repeat(3)}`; // made up
 			assert.deepEqual(kept(both.text), ["Alpha", "Gamma"], `${status}, then the summary without credit: the finished parts are kept`);
 		}
 		// A key, access or model refusal is not about one part: it still ends the task at once.
-		for (const message of ["403 Forbidden", "400 API key not valid", "400 The model gpt-4.1 does not exist"]) {
+		for (const message of ["403 Forbidden", "400 API key not valid", "400 The model gpt-4.1 does not exist", "400 Your credit balance is too low to access the API", "400 model_not_found", "400 m is not a valid model ID"]) {
 			const forbidden = await run({ Alpha: refused(message) });
 			assert.equal(forbidden.counts.worker, 2, message);
 			assert.ok(forbidden.details.stopped.includes(message), forbidden.details.stopped);

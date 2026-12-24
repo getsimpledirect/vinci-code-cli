@@ -111,7 +111,7 @@ const REFUSED_REQUEST = /(?<![=\w.-])(?:400|401|403|404|413|422)(?![\w.-])|inval
 // CLI-150: refusals of ONE request (its size, shape or content). The other parts can still succeed. Any sign of
 // a key, access or model refusal in the same text makes it a refusal of the whole task.
 const ONE_REQUEST_REFUSED = /(?<![=\w.-])(?:400|413|422)(?![\w.-])|\brefusal\b/i;
-const EVERY_REQUEST_REFUSED = /(?<![=\w.-])(?:401|403|404)(?![\w.-])|invalid_api_key|api.?key|unauthori[sz]ed|permission|\bmodel\b.{0,80}?\b(?:does not exist|not found|not (?:available|supported|allowed))\b|\b(?:unknown|invalid|unsupported) model\b(?! (?:input|output|request|response))/i;
+const EVERY_REQUEST_REFUSED = /(?<![=\w.-])(?:401|403|404)(?![\w.-])|invalid_api_key|api.?key|unauthori[sz]ed|permission|credit balance|model_not_found|\bmodel\b.{0,80}?\b(?:does not exist|not found|not (?:available|supported|allowed))\b|\b(?:unknown|invalid|unsupported|valid) model\b(?! (?:input|output|request|response))/i;
 // Vinci's own per-request cost ceiling arrives as a 402, but it is about one request, not about the credit.
 const COST_CEILING = "This request exceeds the per-request cost ceiling.";
 const OTHER_PROVIDER_NO_CREDIT = /(?<![=\w.-])402(?![\w.-])|insufficient_quota|quota exceeded|out of budget|billing/i;
@@ -497,12 +497,14 @@ export async function runOrchestrator(
       noStrongerNotice = "No stronger Vinci class was used; parts that need work retain their original results and review findings.";
       onPhase?.(noStrongerNotice);
     }
-    while (stronger) {
+    while (stronger && !aborted()) {
       onPhase?.(`This part's tricky — bringing in ${stronger.name ?? stronger.id}…`);
       // Bound the whole stronger-tier retry worker: with no per-call timeout, a slow route could hang
       // here. On timeout the worker either throws (→ catch below) or returns empty (→ the guard below)
       // — either way we keep the current result (loopbreak/scope escalation idiom).
-      const escalateSignal = AbortSignal.timeout(ESCALATE_TIMEOUT_MS);
+      const timeLimit = AbortSignal.timeout(ESCALATE_TIMEOUT_MS);
+      // The user's stop ends this retry too.
+      const escalateSignal = opts.signal ? AbortSignal.any([timeLimit, opts.signal]) : timeLimit;
       try {
         const better = await toolLoopWorker(stronger, { ...opts, signal: escalateSignal }, task, p.task, tools, taskId);
         if (escalateSignal.aborted) break; // timed out mid-worker → keep the current result, don't overwrite with a partial
