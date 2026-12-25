@@ -394,6 +394,7 @@ run_group vinci-copy-integration node "${ROOT}/vinci/test/vinci-copy-integration
 run_group ask-checklist-integration node "${ROOT}/vinci/test/ask-checklist-integration.mjs"
 run_group issue-integration node "${ROOT}/vinci/test/issue-integration.mjs"
 run_group billing-codes-integration node "${ROOT}/vinci/test/billing-codes-integration.mjs"
+run_group refusal-and-wait-integration node "${ROOT}/vinci/test/refusal-and-wait-integration.mjs"
 run_group 402-classification-integration node "${ROOT}/vinci/test/402-classification-integration.mjs"
 run_group model-error-status-boundaries node --test "${ROOT}/vinci/test/model-error-status-boundaries.test.mjs"
 run_group 402-escalation-no-downgrade node "${ROOT}/vinci/test/402-escalation-no-downgrade.mjs"

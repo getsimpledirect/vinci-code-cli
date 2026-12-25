@@ -25,6 +25,7 @@
 
 ### Fixed
 
+- Fixed Vinci Code giving up after 14 seconds when Vinci is busy and names a longer wait: it now waits as long as the reply says, up to five minutes, and Esc ends the wait. A longer wait is named and not tried again. An account without a verified email now gets one line with the address instead of the raw reply (CLI-159, CLI-160).
 - Fixed the advisor tool sending another provider's key, and the text under review, to Vinci's gateway when that provider's model has the id `auto`, as OpenRouter's does. A key now goes only to the provider it belongs to; the advisor reviews with the customer's own model instead (CLI-155).
 - Fixed several secret formats and positions the masker missed: more vendor tokens, `curl -u`, `mysql -p`, `--password value`, `Cookie` headers, URL passwords containing `@` or `/`, and passwords that contain a word such as "Todo". The interactive view also hides the start of a known key while an answer is still streaming.
 - Fixed the `.git` question being skipped by other spellings of the same command, a split-task review of "not correct" being read as a pass, and "I've fixed it" being shown with no correction when no file was changed. The note appears only in a git repository, and only while no file has or may have changed in the session.
