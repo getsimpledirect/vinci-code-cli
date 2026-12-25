@@ -29,7 +29,7 @@ If you cannot tell which applies, **open it here** and we will route it. See
 ## A security vulnerability
 
 **Do not open a public issue.** Follow [`SECURITY.md`](SECURITY.md), which routes
-to GitHub Security Advisories or `security@getsimpledirect.com`.
+to GitHub Security Advisories or `support@getsimpledirect.com`.
 
 ## Feedback you would rather not make public
 
