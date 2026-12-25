@@ -26,6 +26,7 @@
 ### Fixed
 
 - Stricter command checks: Vinci asks before it commits unless your request tells it to (CLI-151).
+- Stricter command checks: "Always allow installs here" covers a command that only installs. `npm install && npm run build` in one command, and an install from a local folder, ask each time (CLI-152).
 - Stricter command checks for commands that throw work away or read credentials. `set -e; npm test`, `git clean -fn` and `cat .env.example` no longer ask (CLI-153).
 - Stricter command checks cover more ways of writing a command (CLI-157).
 - Stricter command checks for credentials files (CLI-158).
