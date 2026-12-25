@@ -10,7 +10,7 @@ misrouted report than none.
 ## How to report
 
 - Open a private report through **GitHub Security Advisories** on this repository, or
-- Email **security@getsimpledirect.com**
+- Email **support@getsimpledirect.com**
 
 Please do **not** open a public issue for a security-sensitive report.
 
