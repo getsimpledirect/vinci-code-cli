@@ -211,13 +211,65 @@ export function vinciBudgetBlockedMessage(errorBodyOrMessage: string | undefined
   return terminalBudgetMessage(taskId);
 }
 
+const SIGN_IN_TIMEOUT_MS = 30_000;
+const SIGN_IN_START_TRIES = 3;
+const SIGN_IN_MAX_PAUSE_MS = 30_000;
+/** The server lets an unconfirmed key lapse after ten minutes; stop trying to confirm it well before that. */
+const SIGN_IN_CONFIRM_MS = 120_000;
+
+/** One sign-in request. Undefined when no usable answer came: no connection, no reply in time, or a server error. */
+async function signInRequest(
+  path: string,
+  init: RequestInit,
+  signal: AbortSignal | undefined,
+): Promise<{ response?: Response; retryAfter?: string | null }> {
+  const timeout = AbortSignal.timeout(SIGN_IN_TIMEOUT_MS);
+  try {
+    const response = await fetch(`${PLATFORM_URL}${path}`, {
+      ...init,
+      method: "POST",
+      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+    });
+    if (response.status === 408 || response.status >= 500) return { retryAfter: response.headers.get("retry-after") };
+    return { response };
+  } catch {
+    if (signal?.aborted) throw new Error("Sign-in cancelled.");
+    return {};
+  }
+}
+
+/** Tells the server that the new key arrived. Until then the key has a ten-minute life, so a lost one ends by itself. */
+async function confirmSignInKey(key: string, signal: AbortSignal | undefined): Promise<void> {
+  const deadline = Date.now() + SIGN_IN_CONFIRM_MS;
+  while (Date.now() < deadline) {
+    if (signal?.aborted) throw new Error("Sign-in cancelled.");
+    const { response, retryAfter } = await signInRequest(
+      "/api/device/token/claim",
+      { headers: { Authorization: `Bearer ${key}` } },
+      signal,
+    );
+    // 404: a server without this step, which gave the key no end date.
+    if (response?.ok || response?.status === 404) return;
+    if (response && response.status !== 429) break;
+    const pause = boundedRetryAfterMs(retryAfter ?? response?.headers.get("retry-after"), 5);
+    await sleep(Math.min(Math.max(pause, 1000), SIGN_IN_MAX_PAUSE_MS), signal);
+  }
+  throw new Error("Vinci couldn't confirm the sign-in. Run /login vinci again.");
+}
+
 /**
  * The device-authorization login. Starts a pairing, shows the user the code + URL (Pi
  * renders this natively via onDeviceCode), then polls until they authorize in the browser.
  * Returns the minted vinci_live_ key as the credential (getApiKey → cred.access).
  */
 async function loginVinci(callbacks: OAuthLoginCallbacks): Promise<OAuthCredentials> {
-  const start = await fetch(`${PLATFORM_URL}/api/device/code`, { method: "POST" });
+  let start: Response | undefined;
+  for (let attempt = 1; !start && attempt <= SIGN_IN_START_TRIES; attempt++) {
+    if (attempt > 1) await sleep(2000, callbacks.signal);
+    if (callbacks.signal?.aborted) throw new Error("Sign-in cancelled.");
+    start = (await signInRequest("/api/device/code", {}, callbacks.signal)).response;
+  }
+  if (!start) throw new Error("Couldn't reach Vinci to start signing in. Check your connection and run /login vinci again.");
   if (!start.ok) throw new Error(`Couldn't start pairing (${start.status}). Try again in a moment.`);
   const d = (await start.json()) as {
     device_code: string;
@@ -240,16 +292,33 @@ async function loginVinci(callbacks: OAuthLoginCallbacks): Promise<OAuthCredenti
   let intervalMs = Math.max(1, d.interval ?? 5) * 1000;
   const deadline = Date.now() + (d.expires_in ?? 600) * 1000;
   let waitingNotified = false;
+  let unreachable = false;
+  let unreachableNotified = false;
 
   while (Date.now() < deadline) {
     if (callbacks.signal?.aborted) throw new Error("Sign-in cancelled.");
-    await sleep(intervalMs);
+    await sleep(intervalMs, callbacks.signal);
+    if (callbacks.signal?.aborted) throw new Error("Sign-in cancelled.");
 
-    const res = await fetch(`${PLATFORM_URL}/api/device/token`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ device_code: d.device_code }),
-    });
+    const { response: res, retryAfter } = await signInRequest(
+      "/api/device/token",
+      {
+        headers: { "Content-Type": "application/json" },
+        // `claim`: the key lapses by itself unless confirmSignInKey says it arrived.
+        body: JSON.stringify({ device_code: d.device_code, claim: true }),
+      },
+      callbacks.signal,
+    );
+    unreachable = !res;
+    if (!res) {
+      // The code in the browser is still good, so one failed check does not end the sign-in.
+      if (!unreachableNotified) {
+        callbacks.onProgress?.("Vinci isn't answering right now. Still trying…");
+        unreachableNotified = true;
+      }
+      if (retryAfter) intervalMs = Math.max(intervalMs, Math.min(boundedRetryAfterMs(retryAfter, 5), SIGN_IN_MAX_PAUSE_MS));
+      continue;
+    }
 
     if (res.status === 429) {
       // Rate-limited — honor Retry-After and keep polling.
@@ -264,6 +333,7 @@ async function loginVinci(callbacks: OAuthLoginCallbacks): Promise<OAuthCredenti
     };
 
     if (res.ok && body.access_token) {
+      await confirmSignInKey(body.access_token, callbacks.signal);
 			setVinciConnection("signed-in");
       return { access: body.access_token, refresh: "", expires: FAR_FUTURE };
     }
@@ -281,6 +351,7 @@ async function loginVinci(callbacks: OAuthLoginCallbacks): Promise<OAuthCredenti
     if (body.error === "expired_token") throw new Error("The pairing expired — run /login vinci again.");
     throw new Error(body.error_description || body.error || "Pairing failed. Run /login vinci again.");
   }
+  if (unreachable) throw new Error("Couldn't reach Vinci to finish signing in. Check your connection and run /login vinci again.");
   throw new Error("Pairing timed out — run /login vinci again.");
 }
 
