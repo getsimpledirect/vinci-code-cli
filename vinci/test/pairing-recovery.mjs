@@ -22,6 +22,9 @@ const text = (body, status, headers) => () => new Response(body, { status, heade
 const drop = () => {
   throw new TypeError("fetch failed");
 };
+/** The headers arrive, then the connection breaks in the middle of the text. */
+const broken = (status) => () =>
+  new Response(new ReadableStream({ start: (stream) => stream.enqueue(new TextEncoder().encode('{"err')), pull: (stream) => stream.error(new TypeError("terminated")) }), { status });
 const code = json({ device_code: "dc", user_code: "uc", verification_uri: "https://example.invalid", interval: 5, expires_in: 60 });
 const pending = json({ error: "authorization_pending" }, 400);
 const key = json({ access_token: "test-key" });
@@ -32,7 +35,7 @@ const WAITING = "Waiting for you to authorize in the browser…";
 const original = { fetch: globalThis.fetch, setTimeout: globalThis.setTimeout, now: Date.now };
 
 /** Each list answers its own address in order; the last answer repeats. */
-async function signIn(answers, { cancelAt } = {}) {
+async function signIn(answers, { cancelAt, cancelLate } = {}) {
   let now = 0;
   const calls = [];
   const progress = [];
@@ -53,7 +56,9 @@ async function signIn(answers, { cancelAt } = {}) {
     assert.ok(calls.length < 200, "the sign-in never ends");
     if (cancelAt === name) abort.abort();
     if (options.signal?.aborted) throw options.signal.reason;
-    return (left[name].length > 1 ? left[name].shift() : left[name][0])();
+    const response = (left[name].length > 1 ? left[name].shift() : left[name][0])();
+    if (cancelLate && name === "poll") abort.abort();
+    return response;
   };
   let credentials;
   let error;
@@ -71,7 +76,7 @@ async function signIn(answers, { cancelAt } = {}) {
 
 const rows = {
   async "a server error while waiting does not end the sign-in"() {
-    for (const failure of [text("<html>502</html>", 502), text("", 503), json({ error: "server_error" }, 500), text("", 408), drop]) {
+    for (const failure of [text("<html>502</html>", 502), text("", 503), json({ error: "server_error" }, 500), text("", 408), drop, broken(400)]) {
       const result = await signIn({ poll: [pending, failure, failure, pending, key] });
       assert.equal(result.access, "test-key");
       assert.equal(result.names, "code poll poll poll poll poll claim");
@@ -101,7 +106,7 @@ const rows = {
     }
   },
   async "starting is tried three times, and a refusal is not tried again"() {
-    const recovered = await signIn({ code: [text("", 503), drop, code], poll: [key] });
+    const recovered = await signIn({ code: [broken(200), drop, code], poll: [key] });
     assert.equal(recovered.access, "test-key");
     const down = await signIn({ code: [text("", 503)], poll: [key] });
     assert.match(down.error, /Couldn't reach Vinci to start signing in/);
@@ -117,7 +122,7 @@ const rows = {
     assert.equal(result.calls.at(-1).auth, "Bearer test-key");
   },
   async "a failed confirmation is tried again with the same key"() {
-    const result = await signIn({ poll: [key], claim: [text("", 503, { "Retry-After": "5" }), drop, text("", 429), ok] });
+    const result = await signIn({ poll: [key], claim: [text("", 503, { "Retry-After": "5" }), broken(200), text("", 429), ok] });
     assert.equal(result.access, "test-key");
     assert.equal(result.names, "code poll claim claim claim claim");
   },
@@ -133,6 +138,11 @@ const rows = {
   async "a server without the confirmation step still signs in"() {
     const result = await signIn({ poll: [key], claim: [text("Not found", 404)] });
     assert.equal(result.access, "test-key");
+  },
+  async "cancelling while a reply is being read is a cancel, not a failure"() {
+    const result = await signIn({ poll: [broken(400)] }, { cancelLate: true });
+    assert.equal(result.error, "Sign-in cancelled.");
+    assert.equal(result.names, "code poll");
   },
   async "cancelling ends it during a check and during the confirmation"() {
     for (const cancelAt of ["code", "poll", "claim"]) {

@@ -217,12 +217,12 @@ const SIGN_IN_MAX_PAUSE_MS = 30_000;
 /** The server lets an unconfirmed key lapse after ten minutes; stop trying to confirm it well before that. */
 const SIGN_IN_CONFIRM_MS = 120_000;
 
-/** One sign-in request. Undefined when no usable answer came: no connection, no reply in time, or a server error. */
+/** One sign-in request, read to its end. No response when none came whole: no connection, too slow, or a server error. */
 async function signInRequest(
   path: string,
   init: RequestInit,
   signal: AbortSignal | undefined,
-): Promise<{ response?: Response; retryAfter?: string | null }> {
+): Promise<{ response?: Response; text?: string; retryAfter?: string | null }> {
   const timeout = AbortSignal.timeout(SIGN_IN_TIMEOUT_MS);
   try {
     const response = await fetch(`${PLATFORM_URL}${path}`, {
@@ -231,7 +231,7 @@ async function signInRequest(
       signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
     });
     if (response.status === 408 || response.status >= 500) return { retryAfter: response.headers.get("retry-after") };
-    return { response };
+    return { response, text: await response.text() };
   } catch {
     if (signal?.aborted) throw new Error("Sign-in cancelled.");
     return {};
@@ -263,15 +263,15 @@ async function confirmSignInKey(key: string, signal: AbortSignal | undefined): P
  * Returns the minted vinci_live_ key as the credential (getApiKey → cred.access).
  */
 async function loginVinci(callbacks: OAuthLoginCallbacks): Promise<OAuthCredentials> {
-  let start: Response | undefined;
-  for (let attempt = 1; !start && attempt <= SIGN_IN_START_TRIES; attempt++) {
+  let start: Awaited<ReturnType<typeof signInRequest>> = {};
+  for (let attempt = 1; !start.response && attempt <= SIGN_IN_START_TRIES; attempt++) {
     if (attempt > 1) await sleep(2000, callbacks.signal);
     if (callbacks.signal?.aborted) throw new Error("Sign-in cancelled.");
-    start = (await signInRequest("/api/device/code", {}, callbacks.signal)).response;
+    start = await signInRequest("/api/device/code", {}, callbacks.signal);
   }
-  if (!start) throw new Error("Couldn't reach Vinci to start signing in. Check your connection and run /login vinci again.");
-  if (!start.ok) throw new Error(`Couldn't start pairing (${start.status}). Try again in a moment.`);
-  const d = (await start.json()) as {
+  if (!start.response) throw new Error("Couldn't reach Vinci to start signing in. Check your connection and run /login vinci again.");
+  if (!start.response.ok) throw new Error(`Couldn't start pairing (${start.response.status}). Try again in a moment.`);
+  const d = JSON.parse(start.text ?? "") as {
     device_code: string;
     user_code: string;
     verification_uri: string;
@@ -300,7 +300,7 @@ async function loginVinci(callbacks: OAuthLoginCallbacks): Promise<OAuthCredenti
     await sleep(intervalMs, callbacks.signal);
     if (callbacks.signal?.aborted) throw new Error("Sign-in cancelled.");
 
-    const { response: res, retryAfter } = await signInRequest(
+    const { response: res, text, retryAfter } = await signInRequest(
       "/api/device/token",
       {
         headers: { "Content-Type": "application/json" },
@@ -326,11 +326,12 @@ async function loginVinci(callbacks: OAuthLoginCallbacks): Promise<OAuthCredenti
       continue;
     }
 
-    const body = (await res.json().catch(() => ({}))) as {
-      access_token?: string;
-      error?: string;
-      error_description?: string;
-    };
+    let body: { access_token?: string; error?: string; error_description?: string } = {};
+    try {
+      body = JSON.parse(text ?? "") ?? {};
+    } catch {
+      // Not JSON: the checks below end the sign-in.
+    }
 
     if (res.ok && body.access_token) {
       await confirmSignInKey(body.access_token, callbacks.signal);
