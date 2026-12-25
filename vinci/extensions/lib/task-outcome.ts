@@ -786,9 +786,9 @@ export function buildVinciTaskOutcome(input: BuildOutcomeInput): VinciTaskOutcom
   const hardStop = getVinciHardStop(input.taskId);
   const terminal =
     hardStop && classified.state !== "BLOCKED"
-      // CLI-125: an orchestrate stop is built from fixed sentences (≤ ~320 chars) whose last one says
+      // CLI-125: an orchestrate stop is built from fixed sentences (≤ ~440 chars) whose last one says
       // what to do next; cutting it at 240 would drop that sentence.
-      ? { state: "BLOCKED" as const, reason: hardStop.reason.slice(0, hardStop.source === "orchestrate" ? 400 : 240) }
+      ? { state: "BLOCKED" as const, reason: hardStop.reason.slice(0, hardStop.source === "orchestrate" ? 480 : 240) }
       : classified;
   const usageMessages = input.usageMessages ?? input.messages;
   const streamUsage = summarizeAssistantUsage(usageMessages);
