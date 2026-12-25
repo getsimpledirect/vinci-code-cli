@@ -1768,8 +1768,8 @@ const cases = {
       f.faux.setResponses([
         connectionError(),
         fauxAssistantMessage("Request B finished with enough detail to compact cleanly across turns."),
-        fauxAssistantMessage("Compacted summary of A and B."),
-        fauxAssistantMessage("Turn prefix summary of B."),
+        fauxAssistantMessage("## Goal\nCompacted summary of A and B."),
+        fauxAssistantMessage("## Original Request\nTurn prefix summary of B."),
       ]);
       completion = f.session.prompt("Complete request A with enough detail to compact cleanly across turns.");
       await assertWithin(firstBackoff, 3_000, `${name}: A did not enter backoff`);

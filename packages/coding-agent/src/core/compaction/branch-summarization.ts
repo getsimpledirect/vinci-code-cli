@@ -22,8 +22,10 @@ import {
 	extractFileOpsFromMessage,
 	type FileOperations,
 	formatFileOperations,
+	isUsableSummary,
 	SUMMARIZATION_SYSTEM_PROMPT,
 	serializeConversation,
+	UNUSABLE_BRANCH_SUMMARY_MESSAGE,
 } from "./utils.ts";
 
 // ============================================================================
@@ -362,6 +364,11 @@ export async function generateBranchSummary(
 		.filter((c): c is { type: "text"; text: string } => c.type === "text")
 		.map((c) => c.text)
 		.join("\n");
+
+	// [vinci] Custom instructions can replace the format, so only the built-in one is checked.
+	if (!(replaceInstructions && customInstructions) && !isUsableSummary(response, summary)) {
+		return { error: UNUSABLE_BRANCH_SUMMARY_MESSAGE };
+	}
 
 	// Prepend preamble to provide context about the branch summary
 	summary = BRANCH_SUMMARY_PREAMBLE + summary;
