@@ -549,7 +549,7 @@ export async function runOrchestrator(
     if (aborted()) return { synthesis: "", parts, failures };
     synthesis = parts.some((p) => p.result.trim())
       ? "Synthesis unavailable — the reviewed parts are shown as produced."
-      : "Synthesis unavailable, and no part produced a result.";
+      : "The parts could not be combined, and no part produced a result.";
   }
   return { synthesis: noStrongerNotice ? `${noStrongerNotice}\n\n${synthesis}` : synthesis, parts, failures };
 }

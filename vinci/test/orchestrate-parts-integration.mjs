@@ -71,6 +71,12 @@ const KEY = `sk-${"A1b2C3d4E5f6G7h8".repeat(3)}`; // made up
 		assert.deepEqual(kept(combined.text), []);
 		assert.equal(combined.stop, undefined);
 
+		const empty = fauxAssistantMessage("  \n");
+		const nothing = await run({ Alpha: empty, Beta: empty, Gamma: empty, summary: empty });
+		assert.equal(nothing.counts.summary, 1, "the summary was asked for");
+		assert.match(nothing.text, /The parts could not be combined, and no part produced a result\./);
+		assert.doesNotMatch(nothing.text, /shown as produced|Finished parts, not combined/);
+
 		const summaryRefused = await run({ summary: refused(BALANCE_402) });
 		assert.deepEqual(kept(summaryRefused.text), NAMES, "summary refused: every finished part is kept");
 		assert.match(summaryRefused.text, /^NOT FINISHED: /);
