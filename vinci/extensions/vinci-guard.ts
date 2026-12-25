@@ -6,7 +6,6 @@
  *
  * Tune the lists below; err toward catching the classics, not nagging on routine work.
  */
-import { execFileSync } from "node:child_process";
 import { createHmac, randomBytes } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -24,11 +23,12 @@ import {
   vinciWritableRoots,
 } from "@earendil-works/pi-coding-agent";
 import { recordVinciConfirmationGate, recordVinciDeclinedAction, sendVinciControl, vinciDeclinedNotice } from "./lib/control.ts";
+import { makesCheckpoint, requestAsksForCheckpoint, requestAsksForGitAction, secretsStagedBy, stagesWholeTree } from "./lib/git-checkpoint.ts";
 import { gitInternalsWrite } from "./lib/git-internals.ts";
 import { currentRequestForbidsEdits, NO_EDIT_STEER_LINE } from "./lib/grader.ts";
 import { recordFinalizationRefusal, vinciTaskIdOf } from "./lib/hard-stop.ts";
 import { clearVinciGitCheckpointDeclines, recordVinciGitCheckpointDecline, recordVinciGitCheckpointDeclinedToolCall, recordVinciShellWriteRedirectToolCall } from "./lib/task-outcome.ts";
-import { parseLocalGitSegment } from "./lib/unattended.ts";
+import { type LocalGitCommand, parseLocalGitWords } from "./lib/unattended.ts";
 import {
   escalationReason,
   keepBlockingReason,
@@ -1977,17 +1977,15 @@ export function shellRiskText(command: string): string {
 export function isGitStageOrCommit(command: string): boolean {
   // Shared argv parser with the loopbreak reserve exemption (review BLOCK-1): `git -C .. commit`
   // and `git --no-pager commit` are commits here exactly as they are there.
-  return shellSegments(command).some((segment) => {
-    const parsed = parseLocalGitSegment(commandBody(segment));
-    return parsed !== null && (parsed.subcommand === "add" || parsed.subcommand === "commit");
-  });
+  return gitCheckpointSteps(command, null).steps.length > 0;
 }
 
 /** The user must explicitly ask for staging or committing in the current request. Asking to PUSH
  *  counts: a push requires a commit, so "push my fix to GitHub" authorizes the commit it implies —
- *  otherwise the prerequisite is blocked as "not requested" and the whole task dead-ends. */
+ *  otherwise the prerequisite is blocked as "not requested" and the whole task dead-ends.
+ *  "Do not commit" and "add push notifications" are not requests (CLI-151). */
 export function userAskedForGitCheckpoint(request: string): boolean {
-  return /\b(commit|committing|stage|staging|push(?:ing)?|save (?:a )?(?:git )?checkpoint|git\s+add)\b/i.test(request);
+  return requestAsksForCheckpoint(request);
 }
 
 /** A headless (no-UI) block for an action that would normally get a confirmation dialog. Records the
@@ -2174,16 +2172,15 @@ const OPAQUE_PATHSPEC = "\u0000vinci-opaque-pathspec";
  *  flags and their values dropped. The commit-message exclusions are the point — `git commit -m "fix
  *  credentials.json parsing"` names a secret-looking file in PROSE and stages nothing, so treating
  *  the message as an operand would refuse a legitimate commit. Uses the SHARED argv parser
- *  (parseLocalGitSegment), like every other git classifier in this file, so `git -C .. commit` and
+ *  (parseLocalGitWords), like every other git classifier in this file, so `git -C .. commit` and
  *  `git --no-pager add` are parsed here exactly as they are there — and, since 2026-08-29, that
  *  parse is now what DECIDES, rather than being computed and then discarded by a text precondition
  *  that could not see past a global option (see isCommitSecrets). */
 function gitPathOperands(command: string): string[] {
   const operands: string[] = [];
   const FLAG_WITH_VALUE = /^(?:-m|--message|-F|--file|-C|--reuse-message|--reedit-message|--author|--date|--cleanup|--gpg-sign|-S)$/;
-  for (const segment of shellSegments(command)) {
-    const parsed = parseLocalGitSegment(commandBody(segment));
-    if (!parsed || (parsed.subcommand !== "add" && parsed.subcommand !== "commit")) continue;
+  for (const { git: parsed } of gitCheckpointSteps(command, null).steps) {
+    if (!/^(?:add|stage|commit)$/.test(parsed.subcommand)) continue; // a merge or a tag names no files
     for (let index = 0; index < parsed.args.length; index += 1) {
       const arg = parsed.args[index];
       // `--pathspec-from-file[=<file>]` (and the `--pathspec-file-nul` that accompanies it) launder
@@ -2243,27 +2240,81 @@ export const isBroadGitStage = (cmd: string) =>
   /\bgit\s+add\b[^\n]*\s(?:-A|--all)\b/i.test(cmd) ||
   /\bgit\s+commit\b[^\n]*\s-[a-z]*a[a-z]*\b/i.test(cmd);
 
+/** Programs that only run the command after them: `timeout 5 git add …`, `… | xargs git add`. */
+const RUNS_GIT = /^(?:timeout|nice|nohup|time|command|exec|builtin|setsid|caffeinate|stdbuf|env|sudo|xargs)$/;
+
+/** Words of one command as a git command, also as `/usr/bin/git` or behind a program that only runs it. */
+function gitFromWords(words: readonly string[]): LocalGitCommand | null {
+  let index = 0;
+  let piped = false;
+  while (/^[A-Za-z_]\w*=/.test(words[index] ?? "")) index++;
+  while (RUNS_GIT.test(words[index]?.split("/").pop() ?? "")) {
+    piped ||= words[index].endsWith("xargs");
+    index++;
+    // Its options, a time or a signal name, `{}` and VAR=value.
+    while (/^(?:-.*|\d.*|[A-Z]+|\{\}|[A-Za-z_]\w*=.*)$/.test(words[index] ?? "")) index++;
+  }
+  if (words[index]?.split("/").pop() !== "git") return null;
+  // xargs adds paths that are not in the command, so they stand as a value nobody can read here.
+  return parseLocalGitWords(["git", ...words.slice(index + 1), ...(piped ? ["$PIPED"] : [])]);
+}
+
+type GitSteps = {
+  steps: Array<{ git: LocalGitCommand; cwd: string | null }>;
+  /** Files the same command makes, which are not on disk when the guard looks. */
+  made: string[];
+  /** How many dry runs there are. They change nothing, so they are not steps. */
+  dry: number;
+};
+
+/** Each git command here that stages or makes a commit (makesCheckpoint) with the folder it runs in, following a
+ *  plain `cd`, also inside `bash -c '…'`. The folder is null when it cannot be followed. */
+function gitCheckpointSteps(command: string, cwd: string | null, depth = 0, found: GitSteps = { steps: [], made: [], dry: 0 }): GitSteps {
+  const tokens = shellWriteTokens(command, depth);
+  const parts = tokens.ok
+    ? tokens.commands
+    : shellSegments(command).map((segment) => ({ words: shellWords(commandBody(segment)), redirects: [] as ShellRedirectToken[], nested: [] as string[] }));
+  // A `cd` inside brackets ends with them, and the parts do not show where.
+  const brackets = /\(/.test(command.replace(/'[^']*'|"(?:[^"\\]|\\.)*"|\$\(/g, " "));
+  let directory = cwd;
+  const make = (target: string | undefined) => {
+    if (target && directory !== null && !/[$`~*]/.test(target)) found.made.push(resolve(directory, target));
+  };
+  for (const { words, redirects, nested } of parts) {
+    for (const redirect of redirects) if (redirect.op.includes(">")) make(redirect.target);
+    if (words[0] === "cd" || words[0] === "pushd") {
+      const target = words[1];
+      directory = brackets || directory === null || !target || /^-|[$`~*]/.test(target) ? null : resolve(directory, target);
+      continue;
+    }
+    if (/^(?:cp|mv|ln|install)$/.test(words[0] ?? "")) make(words.at(-1));
+    else if (/^(?:touch|tee)$/.test(words[0] ?? "")) words.slice(1).forEach(make);
+    const git = gitFromWords(words);
+    if (git && makesCheckpoint(git)) found.steps.push({ git, cwd: directory });
+    else if (git && /^(?:add|stage|commit)$/.test(git.subcommand)) found.dry++;
+    if (depth < TOKEN_MAX_DEPTH) for (const text of [...nested, ...extractNestedShellTexts(words)]) gitCheckpointSteps(text, directory, depth + 1, found);
+  }
+  return found;
+}
+
 // A filename that looks like a secret we don't want swept into git.
 const SECRET_FILE_RE = /(^|\/)\.env(\.[\w.-]+)?$|\.(pem|key|p12|pfx)$|(^|\/)(id_rsa|id_ed25519|id_ecdsa)$/i;
 
-// Secret files that a broad add/commit would actually stage: git status lists modified+untracked files
-// but EXCLUDES gitignored ones, so an .env that's properly gitignored never trips this (no false alarm);
-// an un-gitignored one does. Best-effort — any git error just yields "nothing found" (fail open).
-function secretsAboutToBeStaged(cwd: string): string[] {
-  try {
-    const out = execFileSync("git", ["status", "--porcelain", "--untracked-files=all"], {
-      cwd,
-      stdio: ["ignore", "pipe", "ignore"],
-    }).toString();
-    return out
-      .split("\n")
-      .map((l) => l.slice(3).trim()) // strip the 2-char XY status + space
-      .filter(Boolean)
-      .map((p) => (p.includes(" -> ") ? p.split(" -> ")[1] : p)) // renames: take the new path
-      .filter((p) => SECRET_FILE_RE.test(p));
-  } catch {
-    return [];
+/** A file name that must not be swept into git unasked. Templates hold no real values. */
+const isSweptSecret = (path: string) =>
+  !/(^|\/)\.env\.(?:example|sample|template)$/i.test(path) && (SECRET_FILE_RE.test(path) || isSensitiveReadPath(path));
+
+/** Secret files the command takes without naming them. Every broad form is refused before this runs. */
+function secretsAboutToBeStaged(command: string, cwd: string): { files: string[]; unsure: boolean } {
+  const files = new Set<string>();
+  let unsure = false;
+  const { steps, made } = gitCheckpointSteps(command, cwd);
+  for (const step of steps) {
+    const found = secretsStagedBy(step.git, step.cwd, isSweptSecret, made);
+    for (const file of found.files) files.add(file);
+    unsure ||= found.unsure;
   }
+  return { files: [...files], unsure };
 }
 
 // Files the model's write/edit tools should not quietly clobber — a non-programmer won't notice an
@@ -2729,6 +2780,8 @@ export function isFalseGreenTestChange(path: string, proposedContent: string): b
 export default function (pi: ExtensionAPI) {
   let latestUserRequest = "";
   let gitCheckpointApproved = false;
+  /** The request when a user typed it: it can ask for a merge or a rebase without the word commit. */
+  let gitActionRequest = "";
   let gitCheckpointDeclined = false;
   let newTaskPending = true;
 
@@ -2738,6 +2791,7 @@ export default function (pi: ExtensionAPI) {
     // Only interactive/RPC user inputs can grant git checkpoint approval (#153).
     // Extension-sourced or unknown-source inputs always clear prior approval (fail closed).
     gitCheckpointApproved = isUserSource && userAskedForGitCheckpoint(latestUserRequest);
+    gitActionRequest = isUserSource ? latestUserRequest : "";
     if (isUserSource && !event.streamingBehavior && latestUserRequest) {
       gitCheckpointDeclined = false;
       newTaskPending = true;
@@ -3375,7 +3429,9 @@ export default function (pi: ExtensionAPI) {
 
       // Broad staging can silently absorb unrelated work from another session. Never do it: exact
       // paths keep the checkpoint reviewable even when the user explicitly asked for a commit.
-      if (isBroadGitStage(riskText)) {
+      const checkpoint = gitCheckpointSteps(cmd, ctx.cwd);
+      const onlyDryRuns = checkpoint.dry > 0 && (riskText.match(/\bgit\b/g) ?? []).length === checkpoint.dry;
+      if ((!onlyDryRuns && isBroadGitStage(riskText)) || checkpoint.steps.some((step) => stagesWholeTree(step.git, step.cwd ?? ctx.cwd))) {
         if (ctx.hasUI) ctx.ui.notify("Vinci kept unrelated changes out of the checkpoint.", "info");
         sendVinciControl(
           pi,
@@ -3388,7 +3444,7 @@ export default function (pi: ExtensionAPI) {
         return { block: true, reason: "Vinci blocked broad git staging. Stage only explicit files from the current task." };
       }
 
-      if (isGitStageOrCommit(riskText) && !gitCheckpointApproved) {
+      if (!gitCheckpointApproved && gitCheckpointSteps(riskText, null).steps.some(({ git }) => !requestAsksForGitAction(gitActionRequest, git))) {
         if (!ctx.hasUI) {
           // [W2 bucket: PROCEED] This gate's own predicate is "the user did not ASK for a checkpoint
           // in this request" (userAskedForGitCheckpoint). Under a work order the order IS the
@@ -3433,6 +3489,15 @@ export default function (pi: ExtensionAPI) {
         }
       }
 
+      // Judged here, before the confirmations below can return early: a yes to deleting a folder is not
+      // a yes to putting a secret file into git (CLI-151).
+      const named = isCommitSecrets(riskText);
+      // Also when one secret is named: a folder beside it can hold another.
+      const scanned = secretsAboutToBeStaged(cmd, ctx.cwd);
+      const staged = { files: scanned.files, unsure: scanned.unsure && !named };
+      const swept = staged.files;
+      const secretQuestion = named || swept.length > 0 || staged.unsure;
+
       // Catastrophic: fixed patterns + a recursive-force rm aimed at / or home — plus the same
       // delete delivered through find's own action (-delete, destructive -exec) on a root/home
       // search root. Only inspected parsed operands so a home path used by an earlier cd does not
@@ -3468,7 +3533,7 @@ export default function (pi: ExtensionAPI) {
           return { block: true, reason: "Blocked — the user declined the risky command. Do not retry it or achieve the same effect another way; do what they asked differently, or ask them." };
         }
         confirmedClasses.add("dangerous");
-        if (!hasMultipleGuardClasses) return commitPendingGrants();
+        if (!hasMultipleGuardClasses && !secretQuestion) return commitPendingGrants();
       }
 
       // Consequential — reaches the real world / changes your whole computer. Confirm with tailored wording.
@@ -3497,14 +3562,13 @@ export default function (pi: ExtensionAPI) {
           return { block: true, reason: `Blocked — the user declined to ${hit[1]}. Don't run this; do what they asked another way, or ask them.` };
         }
         confirmedClasses.add(guardClass);
-        if (!hasMultipleGuardClasses) return commitPendingGrants();
+        if (!hasMultipleGuardClasses && !secretQuestion) return commitPendingGrants();
       }
 
       // Committing secret files → leaks them once pushed. Two ways in: the command NAMES a secret file,
-      // or a BROAD add/commit would sweep an un-gitignored one the user never mentioned.
-      const named = isCommitSecrets(riskText);
-      const swept = !named && isBroadGitStage(riskText) ? secretsAboutToBeStaged(ctx.cwd) : [];
-      if (named || swept.length) {
+      // or a folder, a pattern or `add -u` takes an un-gitignored one the user never mentioned. When git
+      // cannot say which files it takes, that is a question too.
+      if (secretQuestion) {
         if (!ctx.hasUI) {
           // [W2 bucket: KEEP-BLOCKING] Committing a secret is the one action on this list that the
           // worker's own success path makes WORSE: the publisher pushes the task branch and opens a
@@ -3515,8 +3579,8 @@ export default function (pi: ExtensionAPI) {
             pi,
             "commit-secret-files",
             "keep-blocking",
-            "commit secret files to git",
-            `If they shouldn't be in git, add ${swept.length ? swept.join(", ") : "them"} to .gitignore and commit the rest.`,
+            staged.unsure ? "add files to git that Vinci could not check for secrets" : "commit secret files to git",
+            staged.unsure ? "Stage the exact files by name instead." : `If they shouldn't be in git, add ${swept.length ? swept.join(", ") : "them"} to .gitignore and commit the rest.`,
           );
           // `keep-blocking` never returns undefined; the guard is here so a future re-bucketing of
           // this site cannot silently fall through into the interactive branch with no UI.
@@ -3528,7 +3592,9 @@ export default function (pi: ExtensionAPI) {
         const ok = await confirmSafely(
           ctx,
           "Vinci — put secrets into git?",
-          `This would add secret files to git, which leaks them once the repo is pushed:\n\n  ${displayCommand}${which}\n\nAre you sure?`,
+          staged.unsure
+            ? `Vinci can't tell which files this would add to git. Secret files leak once the repo is pushed:\n\n  ${displayCommand}${swept.length ? `\n\nThis could include: ${swept.join(", ")}` : ""}\n\nAre you sure?`
+            : `This would add secret files to git, which leaks them once the repo is pushed:\n\n  ${displayCommand}${which}\n\nAre you sure?`,
           displayCommand,
         );
         if (!ok) {

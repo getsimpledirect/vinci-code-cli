@@ -2114,6 +2114,18 @@ try {
   const requestedCommit = await toolCall("bash", { command: "git commit -m 'docs: add setup guide'" });
   check("an explicitly requested exact checkpoint can stage and commit", requestedStage === undefined && requestedCommit === undefined);
 
+  // CLI-151: an order not to commit is not permission to commit; every spelling of "add everything" is refused.
+  for (const request of ["Fix the setup guide. Do not commit anything.", "Add push notifications to the app"]) {
+    await userInput(request);
+    const asked = selections.length;
+    const unrequested = await toolCall("bash", { command: "git commit -m 'docs: add setup guide'" });
+    check(`a commit still asks after: ${request}`, unrequested?.block === true && selections.length === asked + 1 && /git checkpoint/i.test(selections.at(-1).title));
+  }
+  await userInput("Commit the SETUP.md change");
+  for (const command of ["git add ./", "git add -- .", "git add :/", "git -C . add -A", "git commit --all -m x"]) {
+    check(`broad git staging is blocked in another spelling: ${command}`, /broad git staging/.test((await toolCall("bash", { command }))?.reason ?? ""));
+  }
+
   const push = await toolCall("bash", { command: "git push origin feature" });
   check("an ordinary git push requires one-command network confirmation", push?.block === true && /network command/i.test(selections.at(-1)?.title ?? ""));
   const confirmedPush = { command: "git push origin feature" };
