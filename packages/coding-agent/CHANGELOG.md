@@ -26,6 +26,7 @@
 ### Fixed
 
 - Stricter command checks: Vinci asks before it commits unless your request tells it to (CLI-151).
+- Stricter command checks for commands that throw work away or read credentials. `set -e; npm test`, `git clean -fn` and `cat .env.example` no longer ask (CLI-153).
 - Fixed the advisor tool sending another provider's key, and the text under review, to Vinci's gateway when that provider's model has the id `auto`, as OpenRouter's does. A key now goes only to the provider it belongs to; the advisor reviews with the customer's own model instead (CLI-155).
 - Fixed several secret formats and positions the masker missed: more vendor tokens, `curl -u`, `mysql -p`, `--password value`, `Cookie` headers, URL passwords containing `@` or `/`, and passwords that contain a word such as "Todo". The interactive view also hides the start of a known key while an answer is still streaming.
 - Fixed the `.git` question being skipped by other spellings of the same command, a split-task review of "not correct" being read as a pass, and "I've fixed it" being shown with no correction when no file was changed. The note appears only in a git repository, and only while no file has or may have changed in the session.

@@ -424,3 +424,16 @@ export function secretsStagedBy(git: LocalGitCommand, cwd: string | null, isSecr
   const nearby = (listFiles(directory, ["-m", ...untracked], []) ?? []).filter(isSecret);
   return { files: nearby, unsure: nearby.length > 0 };
 }
+
+/** Files that differ from the last commit, new ones included, as paths from the top of the repository.
+ *  Undefined when git cannot say, for example outside a repository. */
+export function changedFiles(cwd: string): string[] | undefined {
+  try {
+    const args = ["-c", "core.fsmonitor=false", "--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=all"];
+    const records = execFileSync("git", args, { cwd, encoding: "utf8", timeout: 5000, maxBuffer: 32 * 1024 * 1024, stdio: ["ignore", "pipe", "ignore"] });
+    // `XY path`; a rename is followed by its old path, without the letters.
+    return records.split("\0").filter(Boolean).map((record) => (/^[ MADRCUT?!]{2} /.test(record) ? record.slice(3) : record));
+  } catch {
+    return undefined;
+  }
+}

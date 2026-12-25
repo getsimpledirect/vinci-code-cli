@@ -9,7 +9,7 @@
 import { createHmac, randomBytes } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, normalize, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   type ExtensionAPI,
@@ -23,7 +23,7 @@ import {
   vinciWritableRoots,
 } from "@earendil-works/pi-coding-agent";
 import { recordVinciConfirmationGate, recordVinciDeclinedAction, sendVinciControl, vinciDeclinedNotice } from "./lib/control.ts";
-import { makesCheckpoint, requestAsksForCheckpoint, requestAsksForGitAction, secretsStagedBy, stagesWholeTree } from "./lib/git-checkpoint.ts";
+import { changedFiles, makesCheckpoint, requestAsksForCheckpoint, requestAsksForGitAction, secretsStagedBy, stagesWholeTree } from "./lib/git-checkpoint.ts";
 import { gitInternalsWrite } from "./lib/git-internals.ts";
 import { currentRequestForbidsEdits, NO_EDIT_STEER_LINE } from "./lib/grader.ts";
 import { recordFinalizationRefusal, vinciTaskIdOf } from "./lib/hard-stop.ts";
@@ -185,7 +185,7 @@ async function confirmSafely(ctx: ExtensionContext, title: string, detail: strin
   return choice === YES;
 }
 
-/** rm with BOTH a recursive and a force flag (any order, combined like -rf or separate). */
+/** rm with a recursive flag. Without -f it deletes the same files: no one is there to answer its prompts (CLI-153). */
 function isRecursiveForceRm(cmd: string): boolean {
   return recursiveForceRmTargets(cmd).length > 0;
 }
@@ -273,7 +273,6 @@ function extractRmTargetsFromWords(rawWords: string[], invocations: string[][]):
   if ((words[0]?.split("/").pop() ?? "").toLowerCase() !== "rm") return;
 
   let recursive = false;
-  let force = false;
   let parseOptions = true;
   const targets: string[] = [];
   for (const word of words.slice(1)) {
@@ -281,18 +280,16 @@ function extractRmTargetsFromWords(rawWords: string[], invocations: string[][]):
       parseOptions = false;
     } else if (parseOptions && word.startsWith("--")) {
       recursive ||= word === "--recursive";
-      force ||= word === "--force";
     } else if (parseOptions && /^-[^-]/.test(word)) {
       recursive ||= /r/i.test(word.slice(1));
-      force ||= /f/i.test(word.slice(1));
     } else {
       targets.push(word);
     }
   }
-  if (recursive && force) invocations.push(targets);
+  if (recursive) invocations.push(targets);
 }
 
-/** Non-flag operands for each rm invocation carrying both recursive and force flags. */
+/** Non-flag operands for each rm invocation carrying a recursive flag. */
 function recursiveForceRmTargets(command: string): string[][] {
   const invocations: string[][] = [];
   visitShellCommands(
@@ -322,6 +319,35 @@ const DESTRUCTIVE_EXEC_WORD = /^(?:rm|shred|mkfs[^/\s]*|mkswap|dd)$/i;
 /** rmdir carrying a recursive flag — not a thing a benign invocation spells. */
 const RMDIR_RECURSIVE = /^-[^-]*r/i;
 
+/** Words that only run the command after them: options whose value is the next word, and how many
+ *  plain words come before the command (`timeout 5 rm …`). */
+const RUNS_THE_REST = new Map<string, { valued: RegExp; plain: number }>([
+  ["timeout", { valued: /^(?:-s|--signal|-k|--kill-after)$/, plain: 1 }],
+  ["nice", { valued: /^(?:-n|--adjustment)$/, plain: 0 }],
+  ["ionice", { valued: /^-[cn]$/, plain: 0 }],
+  ["stdbuf", { valued: /^(?:-[ioe]|--(?:input|output|error))$/, plain: 0 }],
+  ["time", { valued: /^(?:-[fo]|--(?:format|output))$/, plain: 0 }],
+  ["caffeinate", { valued: /^-[tw]$/, plain: 0 }],
+  ["exec", { valued: /^-a$/, plain: 0 }],
+  ["nohup", { valued: /$^/, plain: 0 }],
+  ["setsid", { valued: /$^/, plain: 0 }],
+  ["builtin", { valued: /$^/, plain: 0 }],
+  ["busybox", { valued: /$^/, plain: 0 }],
+]);
+
+/** Where the command starts that `timeout 5`, `nice -n 5` and the like run. */
+function afterRunner(words: readonly string[], start: number, runner: { valued: RegExp; plain: number }): number {
+  let next = start + 1;
+  while (words[next]?.startsWith("-")) {
+    if (words[next] === "--") {
+      next++;
+      break;
+    }
+    next += runner.valued.test(words[next]) ? 2 : 1;
+  }
+  return next + runner.plain;
+}
+
 /** Peel known execution wrappers using each wrapper's option grammar. Unknown options and excessive
  * nesting remain opaque; callers may veto them, never treat them as a safe executable. */
 function unwrapExecutableWords(input: string[]): string[] | null {
@@ -329,6 +355,11 @@ function unwrapExecutableWords(input: string[]): string[] | null {
   for (let depth = 0; depth < 8; depth += 1) {
     while (/^[A-Za-z_]\w*=/.test(words[0] ?? "")) words = words.slice(1);
     const executable = words[0]?.split("/").pop();
+    const runsTheRest = RUNS_THE_REST.get(executable ?? "");
+    if (runsTheRest) {
+      words = words.slice(afterRunner(words, 0, runsTheRest));
+      continue;
+    }
     if (executable !== "env" && executable !== "command" && executable !== "sudo") return words;
     let index = 1;
     while (index < words.length) {
@@ -401,9 +432,107 @@ function deliveredCommandDestructive(input: string[], depth = 0): boolean {
   }
   if (commandWord === "xargs") {
     const trailing = xargsTrailingCommand(words);
-    return trailing !== null && deliveredCommandDestructive(trailing, depth + 1);
+    return trailing !== null && (deliveredCommandDestructive(trailing, depth + 1) || gitDiscardWhy([...trailing, "*"]) !== null);
   }
-  return false;
+  if (commandWord === "parallel") return parallelDestructive(words, depth);
+  return gitDiscardWhy(words) !== null;
+}
+
+/** parallel options whose value is the next word. */
+const PARALLEL_VALUED =
+  /^(?:-[jNnLlaISPsCEd]|--(?:header|jobs|max-procs|max-args|max-replace-args|max-lines|max-chars|arg-file|joblog|results|delay|timeout|retries|colsep|delimiter|sshlogin|sshloginfile|workdir|wd|tagstring|load|memfree|memsuspend|halt|halt-on-error|nice|shuf-seed|env|basefile|return|tmpdir|tempdir|block|recstart|recend|pipepart|progress-file|seqreplace))$/;
+
+/** GNU parallel joins its command into one line of shell. With no command, every input is a command. */
+function parallelLines(words: string[]): string[] {
+  let start = 1;
+  while (words[start]?.startsWith("-")) {
+    if (/^--dry-?run$/.test(words[start])) return []; // only prints the commands
+    start += PARALLEL_VALUED.test(words[start]) ? 2 : 1;
+  }
+  const inputs = words.findIndex((word) => /^:{3,4}\+?$/.test(word));
+  const own = words.slice(start, inputs === -1 ? undefined : inputs);
+  return own.length > 0 ? [own.join(" ")] : inputs === -1 ? [] : words.slice(inputs + 1);
+}
+
+function parallelDestructive(words: string[], depth: number): boolean {
+  return parallelLines(words).some((line) => deliveredCommandDestructive(["sh", "-c", line], depth + 1));
+}
+
+/** A word that can only be a path, not a branch: `.`, `:/`, a pattern or a folder written with its slash. */
+const ONLY_A_PATH = /^(?:\.{1,2}(?:\/\.{0,2})*|:.*|.*[*?[].*|.*\/|\$\{?PWD\}?)$/;
+
+/** Whether undoing this path only undoes the run's own work: nothing at it was changed when the run started.
+ *  Names are compared by their end, so `cd src && git restore a.ts` and `git -C src …` need no folder. */
+function isOwnChange(path: string, changedBefore: readonly string[], cwd: string): boolean {
+  if (ONLY_A_PATH.test(path) || /[$`~{]/.test(path)) return false;
+  const name = (isAbsolute(path) ? relative(cwd, path) : normalize(path)).replace(/^(?:\.\.\/)+/, "").toLowerCase();
+  if (/^\.{0,2}$/.test(name)) return false;
+  return !changedBefore.some((file) => {
+    const changed = `/${file.toLowerCase()}/`;
+    return changed.includes(`/${name}/`) || (isAbsolute(path) && `${path.toLowerCase()}/`.includes(changed));
+  });
+}
+
+/** Why this git command loses uncommitted or saved work, or null. Read as words, so an option before
+ *  the action (`git -C . reset --hard`) or a split flag (`git clean -d -f`) makes no difference. */
+function gitDiscardWhy(words: string[], cwd?: string, isOwn?: (path: string) => boolean): string | null {
+  if ((words[0]?.split("/").pop() ?? "").toLowerCase() !== "git") return null;
+  let index = 1;
+  while (words[index]?.startsWith("-")) index += /^(?:-[Cc]|--(?:git-dir|work-tree|namespace|config-env))$/.test(words[index]) ? 2 : 1;
+  const action = (words[index] ?? "").toLowerCase();
+  const rest = words.slice(index + 1);
+  // `-enotes` and `-bfeature` carry a value, so the letters after `e` and `b` are not options.
+  const valued = ({ clean: "e", checkout: "bB", switch: "cC", restore: "sU" } as Record<string, string>)[action] ?? "";
+  let letters = "";
+  const options: string[] = [];
+  const paths: string[] = [];
+  for (let at = 0; at < rest.length; at++) {
+    const word = rest[at];
+    if (word === "--") {
+      paths.push(...rest.slice(at + 1));
+      break;
+    }
+    if (word.startsWith("--")) {
+      options.push(word);
+      if (/^--(?:exclude|source|conflict|orphan|create|force-create|pathspec-from-file)$/.test(word)) at++;
+    } else if (/^-./.test(word)) {
+      const stop = [...word].findIndex((letter, index) => index > 0 && valued.includes(letter));
+      letters += word.slice(1, stop === -1 ? undefined : stop);
+      if (stop === word.length - 1) at++; // the value is the next word
+    } else paths.push(word);
+  }
+  // Git takes any clear start of a long option: `--har` is `--hard`.
+  const has = (letter: string, long: string) =>
+    (letter !== "" && letters.includes(letter)) || options.some((option) => option.length > 2 && long.startsWith(option));
+  // The first plain word of a checkout is a branch, unless it can only be a path or a file has that name.
+  const dashes = rest.indexOf("--");
+  const listed = options.some((option) => option.startsWith("--pathspec-from-file"));
+  const own = isOwn !== undefined && !listed && paths.every(isOwn);
+  const files =
+    listed ||
+    (action === "restore"
+      ? paths.length > 0
+      : (dashes === -1 ? paths.length > 1 : dashes < rest.length - 1) ||
+        paths.some((path) => ONLY_A_PATH.test(path) || (cwd !== undefined && existsSync(resolve(cwd, path)))));
+  if (action === "reset" && has("", "--hard")) return "git reset --hard — discards uncommitted work";
+  if (action === "clean" && !has("n", "--dry-run")) {
+    const forced = has("f", "--force") || has("i", "--interactive") || words.some((word) => /^clean\.requireForce=(?:false|0|no|off)$/i.test(word));
+    return forced ? "git clean -f — deletes untracked files" : null;
+  }
+  if (action === "checkout" && has("f", "--force")) return "git checkout -f — discards changes";
+  if (/^(?:checkout|switch)$/.test(action) && has("m", "--merge")) return `git ${action} -m — can leave your changes in conflict`;
+  if (action === "checkout" && files && !own) return "git checkout of files — discards their changes";
+  if (action === "switch" && (has("f", "--force") || has("", "--discard-changes"))) return "git switch -f — discards changes";
+  // `--staged` alone only takes files out of the next commit; the files themselves stay as they are.
+  if (action === "restore" && files && !own && (!has("S", "--staged") || has("W", "--worktree"))) {
+    return "git restore of files — discards their changes";
+  }
+  if (action === "stash" && /^(?:drop|clear)$/.test(rest[0] ?? "")) return `git stash ${rest[0]} — deletes saved changes`;
+  if (action === "stash" && rest[0] === "pop") return "git stash pop — removes the saved copy of your changes";
+  if (action === "rm" && has("f", "--force") && !has("", "--cached")) return "git rm -f — deletes files with their changes";
+  if (action === "branch" && (/[DMC]/.test(letters) || has("f", "--force"))) return "git branch with force — can lose commits";
+  if (action === "worktree" && rest[0] === "remove" && has("f", "--force")) return "git worktree remove --force — deletes its changes";
+  return null;
 }
 
 /** find flags whose value is a separate word, so a value (`-name '*.log'`) is never mistaken for a
@@ -466,9 +595,10 @@ function parseFindDestructive(words: string[]): FindDestructive | null {
 }
 
 /** xargs options that consume the NEXT word as their value (attached forms like `-n2`, `-I{}`
- *  and `--flag=v` carry the value inside the same word and need no skip). */
+ *  and `--flag=v` carry the value inside the same word and need no skip). `-i`, `-e`, `-l`, `--eof`,
+ *  `--replace` and `--max-lines` only take an attached value: in `xargs -i rm -rf {}` the command is rm. */
 const XARGS_FLAG_WITH_VALUE =
-  /^(?:-[EeIiJLlnPsSdaR]|--(?:arg-file|args-file|delimiter|eof|replace|max-lines|max-args|max-chars|max-procs|max-stride))$/;
+  /^(?:-[EIJLnPsSdaR]|--(?:arg-file|args-file|delimiter|max-args|max-chars|max-procs|max-stride))$/;
 
 /** The trailing command an xargs argv delivers (its argv after xargs's own flags), or null when
  *  xargs would run its default /bin/echo. The command's targets come over stdin and are invisible
@@ -492,7 +622,7 @@ function xargsTrailingCommand(words: string[]): string[] | null {
   return trailing.length > 0 ? trailing : null;
 }
 
-function wordsDestructiveDelivery(rawWords: string[]): string | null {
+function wordsDestructiveDelivery(rawWords: string[], cwd?: string, isOwn?: (path: string) => boolean): string | null {
   const words = unwrapExecutableWords(rawWords);
   if (words === null) return "opaque executable delivery (requires review)";
   const word = (words[0]?.split("/").pop() ?? "").toLowerCase();
@@ -506,13 +636,15 @@ function wordsDestructiveDelivery(rawWords: string[]): string | null {
   }
   if (word === "xargs") {
     const trailing = xargsTrailingCommand(words);
-    if (trailing && deliveredCommandDestructive(trailing)) {
+    // The paths come from the pipe, so for git they count as many files.
+    if (trailing && (deliveredCommandDestructive(trailing) || gitDiscardWhy([...trailing, "*"]) !== null)) {
       return `xargs ${trailing[0]} (runs it on everything piped in)`;
     }
     return null;
   }
+  if (word === "parallel") return parallelDestructive(words, 0) ? "parallel (runs a delete on every input)" : null;
   if (word === "shred") return "shred (irrecoverable file overwrite)";
-  return null;
+  return gitDiscardWhy(words, cwd, isOwn);
 }
 
 /** A destructive delete delivered through another tool's argv, with a description for the confirm
@@ -521,18 +653,19 @@ export function segmentDestructiveDelivery(segment: string): string | null {
   return destructiveDeliveryWhy(segment);
 }
 
-/** The destructive-delivery description for the first matching command, or null. */
-export function destructiveDeliveryWhy(command: string): string | null {
+/** The destructive-delivery description for the first matching command, or null. Undoing files is left out
+ *  when `isOwn` holds for each of them. */
+export function destructiveDeliveryWhy(command: string, cwd?: string, isOwn?: (path: string) => boolean): string | null {
   let found: string | null = null;
   visitShellCommands(
     command,
     (part) => {
-      if (found === null) found = wordsDestructiveDelivery(part.words);
+      if (found === null) found = wordsDestructiveDelivery(part.words, cwd, isOwn);
     },
     (fallback) => {
       if (found !== null) return;
       for (const segment of shellSegments(fallback)) {
-        const why = wordsDestructiveDelivery(shellWords(commandBody(segment)));
+        const why = wordsDestructiveDelivery(shellWords(commandBody(segment)), cwd, isOwn);
         if (why !== null) {
           found = why;
           break;
@@ -657,6 +790,11 @@ function extractNestedShellTexts(words: readonly string[]): string[] {
     while (start < words.length && /^[A-Za-z_]\w*=/.test(words[start])) start++;
     const executable = words[start] ?? "";
     if (/^eval$/i.test(executable)) return [words.slice(words[start + 1] === "--" ? start + 2 : start + 1).join(" ")];
+    const runner = RUNS_THE_REST.get(executable.split("/").pop() ?? "");
+    if (runner) {
+      start = afterRunner(words, start, runner);
+      continue;
+    }
     if (!/^(?:builtin|exec|command|sudo|env|nohup|time|xargs)$/i.test(executable)) break;
     let index = start + 1;
     while (index < words.length && (words[index].startsWith("-") || /^[A-Za-z_]\w*=/.test(words[index]))) {
@@ -2110,7 +2248,8 @@ const CATASTROPHIC: Array<[RegExp, string]> = [
 const DANGEROUS: Array<[RegExp, string]> = [
   [/\bgit\s+push\b[^\n]*\s(-f|--force)(?!-with-lease)\b/i, "git force-push"],
   [/\bgit\s+reset\s+--hard\b/i, "git reset --hard — discards uncommitted work"],
-  [/\bgit\s+clean\s+-[a-z]*f/i, "git clean -f — deletes untracked files"],
+  // Not with -n, which only lists. Split and long flags are read by gitDiscardWhy.
+  [/\bgit\s+clean\s+(?![^\n;&|]*-[a-z]*n|[^\n;&|]*--dry-run)-[a-z]*f/i, "git clean -f — deletes untracked files"],
   [/\bgit\s+checkout\s+--\s+\./i, "git checkout -- . — discards changes"],
   [/\b(chmod|chown)\b[^\n]*(-R|--recursive)[^\n]*\b777\b/i, "recursive chmod/chown 777"],
   [/\bsudo\b/i, "sudo"],
@@ -2349,14 +2488,120 @@ export function isSensitiveReadPath(path: string): boolean {
   );
 }
 
+/** Prints every variable: `env`, `printenv`, `set` or `export -p` with nothing to run. `set -e` and
+ *  `env NODE_ENV=test npm test` print none (CLI-153). */
+function printsEnvironment(input: string[]): boolean {
+  const words = input.slice(Math.max(0, input.findIndex((word) => !/^[A-Za-z_]\w*=/.test(word))));
+  const name = (words[0]?.split("/").pop() ?? "").toLowerCase();
+  if (name === "printenv") return true;
+  // The whole environment from code: `node -p process.env`, not `process.env.PORT`.
+  if (/^(?:node|python[\d.]*)$/.test(name)) return words.slice(1).some((word) => /\b(?:process\.env|os\.environ)[\s);]*$/.test(word));
+  if (name === "set") return words.length === 1;
+  if (/^(?:export|declare|typeset)$/.test(name)) return words.slice(1).every((word) => /^-[px]+$/.test(word));
+  const runner = RUNS_THE_REST.get(name);
+  if (runner) return words.length > 1 && printsEnvironment(words.slice(afterRunner(words, 0, runner)));
+  if (/^(?:command|sudo)$/.test(name)) return words.length > 1 && !words[1].startsWith("-") && printsEnvironment(words.slice(1));
+  if (name !== "env") return false;
+  let index = 1;
+  while (index < words.length && (words[index].startsWith("-") || /^[A-Za-z_]\w*=/.test(words[index]))) {
+    if (/^(?:-S|--split-string)/.test(words[index])) return false; // carries a command
+    index += /^(?:-[uCP]|--(?:unset|chdir))$/.test(words[index]) ? 2 : 1;
+  }
+  return index >= words.length || printsEnvironment(words.slice(index));
+}
+
+/** One part of a command as words, without its redirects or the brackets around a group. */
+function partWords(segment: string): string[] {
+  let end = segment.length;
+  while (end > 0 && /[)}\s]/.test(segment[end - 1])) end--;
+  const body = commandBody(segment.slice(0, end).replace(/^[({\s]+/, ""));
+  return shellWords(body.replace(/(?<!\d)\d*[<>]+&?\s*\S*/g, " ").replace(/(?:^|\s)#.*$/s, ""));
+}
+
+/** Programs that print the file they are given, judged only as the command itself: the names are common words. */
+const PRINTS_ITS_FILE =
+  /^(?:cat|head|tail|sed|awk|grep|rg|less|more|base64|xxd|openssl|tar|zip|python[\d.]*|node|nl|strings|sort|uniq|cut|tac|rev|jq|yq|perl|ruby|od|hexdump|hd|paste|fold|fmt|column|expand|pr|comm|diff|bat|gawk|mawk|egrep|fgrep|zcat|zgrep)$/;
+
+const CREDENTIAL_FILES = [".env", ".env.local", ".envrc", ".dev.vars", ".npmrc", ".netrc", ".pypirc", "credentials.json", "secrets.json", "terraform.tfvars", "id_rsa", "id_ed25519"];
+
+/** `cat .en*` reads .env. A pattern must start with a dot or three letters: `*.json` is not a credential read. */
+function patternTakesCredentials(path: string): boolean {
+  const pattern = path.split("/").pop() ?? "";
+  const start = /^[^*?[]*/.exec(pattern)?.[0] ?? "";
+  if (start === pattern || pattern.length > 80 || start.length < (start.startsWith(".") ? 1 : 3)) return false;
+  if (start === ".env.") return !/example|sample|template/.test(pattern); // .env.*.local
+  // Any other `.env.<name>` is a real one: .env.prod* is .env.production.
+  const suffix = /^\.env\.([\w-]+)$/.exec(start)?.[1];
+  if (suffix !== undefined) return !(/^(?:ex|sa|tem)/.test(suffix) && ["example", "sample", "template"].some((name) => name.startsWith(suffix)));
+  const source = pattern.replace(/\[[^\]]*\]|\*+|[^*]/g, (part) =>
+    part.startsWith("*") ? ".*" : part === "?" || part.length > 1 ? "." : part.replace(/[^\w]/, "\\$&"),
+  );
+  return CREDENTIAL_FILES.some((name) => new RegExp(`^${source}$`).test(name));
+}
+
+function programName(words: string[]): string {
+  return (unwrapExecutableWords(words)?.[0]?.split("/").pop() ?? "").toLowerCase();
+}
+
+type ReadPart = { words: string[]; inputs: string[] };
+
+/** `find -name` and `rg --files` only list names. */
+function listsNames({ words }: ReadPart): boolean {
+  const name = programName(words);
+  return (name === "find" && !words.some((word) => /^-(?:exec|execdir|ok|okdir)$/.test(word))) || (name === "rg" && words.includes("--files"));
+}
+
+/** True when this part prints file contents, also through `find -exec cat`, `xargs cat` or `parallel cat`. */
+function printsFiles(part: ReadPart): boolean {
+  const { words } = part;
+  const name = programName(words);
+  if (listsNames(part)) return false;
+  if (name === "find") return PRINTS_ITS_FILE.test(programName(words.slice(words.findIndex((word) => /^-(?:exec|execdir|ok|okdir)$/.test(word)) + 1)));
+  if (name === "xargs") return PRINTS_ITS_FILE.test(programName(xargsTrailingCommand(unwrapExecutableWords(words) ?? []) ?? []));
+  if (name === "parallel") return parallelLines(unwrapExecutableWords(words) ?? []).some((line) => PRINTS_ITS_FILE.test(programName(shellWords(line))));
+  return PRINTS_ITS_FILE.test(name);
+}
+
+/** The pattern of a search or a filter, which is text and not a file, or -1. */
+function searchPatternAt(words: string[], operands: string[]): number {
+  if (!/^(?:[efz]?grep|rg|sed|g?awk|mawk|perl|jq|yq)$/.test(programName(words)) || operands.some((word) => /^-(?:e|f|-regexp|-file)/.test(word))) return -1;
+  return operands.findIndex((word) => !word.startsWith("-"));
+}
+
+/** What a reader may open. The first operand of a search or a filter is its pattern: `rg '.*' src`. */
+function readOperands({ words, inputs }: ReadPart): string[] {
+  const operands = (unwrapExecutableWords(words) ?? words).slice(1);
+  const pattern = searchPatternAt(words, operands);
+  if (pattern !== -1) operands.splice(pattern, 1);
+  return [...operands.filter((word) => !word.startsWith("!")), ...inputs]; // `-g '!.env*'` leaves files out
+}
+
 /** Shell reads which can place credentials directly into the next model-bound tool result. */
 export function isSensitiveShellRead(command: string): boolean {
+  const parts: ReadPart[] = [];
+  visitShellCommands(
+    command,
+    (part) => parts.push({ words: part.words, inputs: part.redirects.filter(({ op }) => op.endsWith("<")).map(({ target }) => target) }),
+    (fallback) => parts.push(...shellSegments(fallback).map((segment) => ({ words: partWords(segment), inputs: [] }))),
+  );
+  if (parts.some(({ words }) => printsEnvironment(words))) return true;
+  const readers = parts.filter(printsFiles);
+  // `find . -name '.env*' | xargs cat` reads what another part names.
+  const opened = readers.some(({ words }) => /^(?:xargs|parallel)$/.test(programName(words))) ? parts.flatMap(({ words }) => words) : readers.flatMap(readOperands);
+  // The words as the shell reads them, so `api/\.env` is api/.env. A backslash still there is a search pattern.
+  if (opened.some((word) => !word.includes("\\") && (isSensitiveReadPath(word) || patternTakesCredentials(word)))) return true;
+  // Paths inside quoted code or on another program's line: `python3 -c "open('.env')"`.
+  const lists = parts.some(listsNames);
   const risk = shellRiskText(command);
-  if (shellSegments(command).some((segment) => /^(?:env|printenv|set)\b/i.test(commandBody(segment)))) return true;
-  if (!/\b(?:cat|head|tail|sed|awk|grep|rg|find|less|more|base64|xxd|openssl|tar|zip|python\d*|node)\b/i.test(risk)) {
-    return false;
-  }
-  return /(?:^|[\s'"`])(?:\.\/)?(?:\.env(?:\.[\w.-]+)?|\.envrc|\.dev\.vars|\.npmrc|\.pypirc|\.netrc|terraform\.tfvars|[^\s/]+\.auto\.tfvars|credentials\.json|secrets?\.json|\.aws\/credentials|\.ssh\/id_[^\s/]+|\.docker\/config\.json|\.kube\/config)(?=$|[\s'"`;|&])/i.test(risk);
+  const programs = lists ? risk.replace(/\b(?:find|rg)\b/gi, " ") : risk;
+  if (!/\b(?:cat|head|tail|sed|awk|grep|rg|find|less|more|base64|xxd|openssl|tar|zip|python\d*|node)\b/i.test(programs)) return false;
+  const searched = new Set(
+    readers.map(({ words }) => {
+      const operands = (unwrapExecutableWords(words) ?? words).slice(1);
+      return operands[searchPatternAt(words, operands)];
+    }),
+  );
+  return risk.split(/[\s'"`;|&<>()]+/).some((path) => !path.includes("\\") && !path.startsWith("!") && !searched.has(path) && isSensitiveReadPath(path));
 }
 
 /**
@@ -2907,7 +3152,10 @@ export default function (pi: ExtensionAPI) {
     },
   });
 
+  // What was already changed when a run with no user started. That is not the run's to undo.
+  let changedBefore: string[] | undefined;
   pi.on("session_start", (_event, ctx) => {
+    changedBefore = ctx.hasUI ? undefined : changedFiles(ctx.cwd);
     vinciResetSandboxPermissions();
     resetSecretVault(); // credentials the user supplied are scoped to one session and never outlive it
     const status = sandboxBackend();
@@ -3516,11 +3764,17 @@ export default function (pi: ExtensionAPI) {
       // Dangerous: a recursive-force rm (non-root), a delivered destructive command (find -delete,
       // find -exec rm, xargs rm, shred), or a listed pattern → confirm.
       const danger = confirmedClasses.has("dangerous") ? undefined : DANGEROUS.find(([re]) => re.test(riskText));
-      const deliveryWhy = destructiveDeliveryWhy(riskText);
+      // The network question already showed the whole command with this reason, so a git form is not asked twice.
+      // Nobody can answer in a run with no user, so it may undo its own change to a file, as before. When git
+      // could not say what was changed at the start, no change is known to be the run's own.
+      const before = ctx.hasUI ? undefined : changedBefore;
+      const isOwn = before && ((path: string) => isOwnChange(path, before, ctx.cwd));
+      const delivered = destructiveDeliveryWhy(riskText, ctx.cwd, isOwn);
+      const deliveryWhy = confirmedClasses.has("dangerous") && delivered?.startsWith("git ") ? null : delivered;
       const why = danger
         ? danger[1]
         : isRecursiveForceRm(riskText)
-          ? "recursive force delete (rm -rf)"
+          ? "recursive delete (rm -r)"
           : deliveryWhy;
       if (why) {
         // [W2 bucket: KEEP-BLOCKING] Same class as the network-branch DANGEROUS check above, plus a
