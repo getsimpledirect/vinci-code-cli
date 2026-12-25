@@ -1055,6 +1055,153 @@ interface ShellCommandTokens {
   nested: string[];
   rawText: string;
   danglingRedirect?: boolean;
+  /** Its output goes to the next command: `echo … | sh`. */
+  piped?: boolean;
+}
+
+/** A shell that reads its commands from the input: `sh`, `bash -s`, `bash -x`, `sh /dev/stdin`, `source /dev/stdin`. */
+function readsCommandsFromInput(input: readonly string[]): boolean {
+  let words = unwrapExecutableWords([...input]) ?? [...input];
+  if (/^(?:source|\.)$/.test(words[0] ?? "")) return words[1] === "/dev/stdin" || words[1] === "-";
+  if (!NESTED_SHELL.test(words[0] ?? "")) return false;
+  words = words.slice(1);
+  for (let index = 0; index < words.length; index++) {
+    const word = words[index];
+    if (word === "-" || word === "/dev/stdin" || /^-[a-z]*s[a-z]*$/.test(word)) return true;
+    if (/^-[a-z]*c/.test(word) || !/^[-+]/.test(word)) return false;
+    if (/^[-+][a-z]*[oO]$/.test(word) || word === "--rcfile" || word === "--init-file") index++;
+  }
+  return true;
+}
+
+/** What a command writes when its own words say so: echo, printf, or cat with a here-document. */
+function writtenText(part: ShellCommandTokens): string | null {
+  if (/^(?:echo|printf)$/.test(part.words[0] ?? "")) {
+    let index = 1;
+    while (/^-[neE]+$/.test(part.words[index] ?? "")) index++;
+    return part.words.slice(index).join(" ").replace(/\\n/g, "\n");
+  }
+  if (part.words[0] === "cat" && part.words.length === 1) return inputText(part);
+  return null;
+}
+
+/** The here-document or here-string given to a command. */
+function inputText(part: ShellCommandTokens): string | null {
+  const entry = part.redirects.filter(({ op }) => /<<[-<]?$/.test(op)).at(-1);
+  return entry ? (entry.op.endsWith("<<<") ? entry.target : (entry.heredocBody ?? null)) : null;
+}
+
+/**
+ * Adds the commands a shell runs without having them on its own command line, so every check sees them (CLI-157):
+ * text sent to a shell (`echo "git commit" | sh`, `bash <<< "…"`), and a command held in a variable or an
+ * alias set in the same command (`g=git; $g commit`, `${G:-git} commit`, `git$IFS commit`).
+ */
+const RESOLVED_WORD_MAX = 2000;
+const LOOP_VALUES_MAX = 20;
+
+/** Where the first command of a function starts: `f(){ git commit; }`, `function f { …`. 0 for any other command. */
+function functionBodyAt(words: readonly string[]): number {
+  let at = 0;
+  if (words[0] === "function") at = 2;
+  else if (/^[\w.:-]+\(\)\{?$/.test(words[0] ?? "")) at = 1;
+  if (words[at] === "()" || (at === 0 && words[1] === "()")) at = at === 0 ? 2 : at + 1;
+  if (at > 0 && /^[{(]$/.test(words[at] ?? "")) at++;
+  return at;
+}
+
+/** The git command or line of shell that find or parallel starts. Names that only come at run time stand as `$PIPED`. */
+function startedForEach(input: readonly string[]): string[][] {
+  const words = unwrapExecutableWords([...input]) ?? [];
+  const name = words[0]?.split("/").pop() ?? "";
+  const starts = (command: readonly string[]) => /^(?:git|(?:ba|da|z|k)?sh)$/.test(command[0]?.split("/").pop() ?? "");
+  if (name === "find") {
+    const payloads = parseFindDestructive(words)?.execPayloads ?? [];
+    return payloads.filter(starts).map((payload) => payload.map((word) => (word === "{}" ? "$PIPED" : word)));
+  }
+  if (name !== "parallel") return [];
+  const inputs = words.findIndex((word) => /^:{3,4}\+?$/.test(word));
+  const given = inputs > 0 && words[inputs].startsWith(":::") && !words[inputs].startsWith("::::") ? words.slice(inputs + 1) : ["$PIPED"];
+  return parallelLines(words).map((line) => [...shellWords(line), ...given]).filter(starts);
+}
+
+function addIndirectCommands(commands: ShellCommandTokens[]): void {
+  const variables = new Map<string, string>();
+  const loops = new Map<string, string[]>();
+  const aliases = new Map<string, string>();
+  // `a=$a$a` again and again doubles a value each time. A word that gets too long stays as it is written.
+  const resolveWord = (word: string): string => {
+    let size = word.length;
+    const resolved = word.replace(/\$(?:\{([A-Za-z_]\w*)(?::?-([^{}$`]*))?\}|([A-Za-z_]\w*))/g, (whole, braced, fallback, plain) => {
+      const name = braced ?? plain;
+      if (size > RESOLVED_WORD_MAX) return whole;
+      const value = name === "IFS" ? "\0" : (variables.get(name) ?? fallback ?? whole);
+      size += value.length;
+      return value;
+    });
+    return size > RESOLVED_WORD_MAX ? word : resolved;
+  };
+  // The shell splits at `$IFS`, and a variable on its own at its blanks: `o="reset --hard"; git $o`. Not after an
+  // option, where it is most often one quoted text: `git commit -m "$message"`.
+  const resolveWords = (words: readonly string[]): string[] =>
+    words.flatMap((word, at) => {
+      const resolved = resolveWord(word);
+      const alone = /^\$(?:\w+|\{\w+\})$/.test(word) && at > 0 && !words[at - 1].startsWith("-");
+      return resolved === word ? [word] : resolved.split(alone ? /[\0\s]+/ : "\0").filter(Boolean);
+    });
+  const quoted = (word: string): string => (/^[\w./:=@%+,-]+$/.test(word) ? word : `'${word.replaceAll("'", "'\\''")}'`);
+  for (const [index, part] of commands.entries()) {
+    if (readsCommandsFromInput(part.words)) {
+      const text = inputText(part) ?? (commands[index - 1]?.piped ? writtenText(commands[index - 1]) : null);
+      if (text) part.nested.push(text);
+    }
+    const body = functionBodyAt(part.words);
+    let start = body;
+    while (/^[A-Za-z_]\w*=/.test(part.words[start] ?? "")) start++;
+    const head = part.words[start] ?? "";
+    if (head === "for" && part.words[start + 2] === "in") {
+      loops.set(part.words[start + 1], part.words.slice(start + 3, start + 3 + LOOP_VALUES_MAX).filter((value) => !/[$`]/.test(value)));
+      continue;
+    }
+    if (head === "" || /^(?:export|declare|typeset|local|readonly)$/.test(head)) {
+      for (const word of part.words) {
+        const [, name, value] = /^([A-Za-z_]\w*)=(.*)$/s.exec(word) ?? [];
+        if (name !== undefined) {
+          const known = resolveWord(value);
+          if (/[$`]/.test(known)) variables.delete(name);
+          else variables.set(name, known);
+        }
+      }
+      continue;
+    }
+    if (head === "alias") {
+      for (const word of part.words.slice(start + 1)) {
+        const [, name, value] = /^([^=]+)=(.*)$/s.exec(word) ?? [];
+        if (name !== undefined) aliases.set(name, value);
+      }
+      continue;
+    }
+    if (/^(?:echo|printf)$/.test(head)) continue; // prints the value
+    const words = part.words.slice(start);
+    for (const started of startedForEach(words)) part.nested.push(started.map(quoted).join(" "));
+    const resolve = () => {
+      // `$GIT commit` with a value from elsewhere: the name says what it is.
+      const known = resolveWord(head).replaceAll("\0", " ");
+      const command = aliases.get(head) ?? (/^\$\{?git(?:_?(?:cmd|bin|path|exe))?\}?$/i.test(known) ? "git" : known);
+      const rest = resolveWords(words).slice(resolveWords(words.slice(0, 1)).length);
+      const changed = body > 0 || command !== head || rest.length !== words.length - 1 || rest.some((word, at) => word !== words[at + 1]);
+      const text = [command, ...rest.map(quoted)].join(" ");
+      if (changed && !part.nested.includes(text)) part.nested.push(text);
+    };
+    // In a loop, once for each value: `for f in .e*; do cat $f; done`.
+    const loop = [...loops.keys()].find((name) => words.some((word) => new RegExp(`\\$(?:${name}\\b|\\{${name}\\})`).test(word)));
+    const values = loop === undefined ? [] : (loops.get(loop) ?? []);
+    if (loop === undefined || values.length === 0) resolve();
+    for (const value of values) {
+      variables.set(loop as string, value);
+      resolve();
+    }
+    if (loop !== undefined) variables.delete(loop);
+  }
 }
 
 /** Heredoc bodies are data unless the delimiter is unquoted (when `$(...)` and backticks expand). */
@@ -1467,6 +1614,8 @@ function shellWriteTokens(command: string, depth: number): {
       const ahead = tokenLookahead(command, index);
       const next = ahead.ends[(ch === "&" || ch === "|") && ahead.text[1] === ch ? 1 : 0];
       finishCommand(index, next);
+      const last = commands.at(-1);
+      if (ch === "|" && ahead.text[1] !== "|" && last) last.piped = true;
       index = next;
       continue;
     }
@@ -1477,6 +1626,7 @@ function shellWriteTokens(command: string, depth: number): {
   }
   if (quote !== null || frames.length > 0 || heredocs.length > 0) return { ok: false, bounded: false, commands };
   finishCommand(command.length);
+  addIndirectCommands(commands);
   return { ok: true, bounded: false, commands };
 }
 
