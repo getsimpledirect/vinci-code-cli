@@ -2675,7 +2675,14 @@ const PRINTS_ITS_FILE =
 const CREDENTIAL_FILES = [".env", ".env.local", ".envrc", ".dev.vars", ".npmrc", ".netrc", ".pypirc", "credentials.json", "secrets.json", "terraform.tfvars", "id_rsa", "id_ed25519"];
 
 /** `cat .en*` reads .env. A pattern must start with a dot or three letters: `*.json` is not a credential read. */
-function patternTakesCredentials(path: string): boolean {
+function patternTakesCredentials(path: string, depth = 0): boolean {
+  // `cat .e{n,m}v` and `cat .env{,}` read .env.
+  const list = /^([^{]*)\{([^{}]*,[^{}]*)\}(.*)$/s.exec(path);
+  if (list) {
+    if (depth > 2) return false;
+    const names = list[2].split(",").slice(0, 20).map((name) => list[1] + name + list[3]);
+    return names.some((name) => isSensitiveReadPath(name) || patternTakesCredentials(name, depth + 1));
+  }
   const pattern = path.split("/").pop() ?? "";
   const start = /^[^*?[]*/.exec(pattern)?.[0] ?? "";
   if (start === pattern || pattern.length > 80 || start.length < (start.startsWith(".") ? 1 : 3)) return false;
@@ -2715,7 +2722,10 @@ function printsFiles(part: ReadPart): boolean {
 /** The pattern of a search or a filter, which is text and not a file, or -1. */
 function searchPatternAt(words: string[], operands: string[]): number {
   if (!/^(?:[efz]?grep|rg|sed|g?awk|mawk|perl|jq|yq)$/.test(programName(words)) || operands.some((word) => /^-(?:e|f|-regexp|-file)/.test(word))) return -1;
-  return operands.findIndex((word) => !word.startsWith("-"));
+  // The value of an option is not the pattern: `rg -g .env KEY` looks into .env.
+  const valued = programName(words) === "rg" ? /^(?:-[gtTABCmjrEMd]|--(?:glob|iglob|type|type-not|max-depth|max-count|replace))$/ : /^-[ABCm]$/;
+  const takesValues = /^(?:[efz]?grep|rg)$/.test(programName(words));
+  return operands.findIndex((word, at) => !word.startsWith("-") && !(takesValues && valued.test(operands[at - 1] ?? "")));
 }
 
 /** What a reader may open. The first operand of a search or a filter is its pattern: `rg '.*' src`. */
@@ -2724,6 +2734,60 @@ function readOperands({ words, inputs }: ReadPart): string[] {
   const pattern = searchPatternAt(words, operands);
   if (pattern !== -1) operands.splice(pattern, 1);
   return [...operands.filter((word) => !word.startsWith("!")), ...inputs]; // `-g '!.env*'` leaves files out
+}
+
+const GIT_PRINTS = /^(?:show|diff|blame|annotate|cat-file|grep|log|stash|archive|difftool)$/;
+
+/** True for a credential file that is taken by something other than a program printing its operands (CLI-158). */
+function takesCredentials(part: ReadPart): boolean {
+  const words = unwrapExecutableWords(part.words) ?? part.words;
+  const name = programName(part.words);
+  const secret = (path: string) => isSensitiveReadPath(path) || patternTakesCredentials(path);
+  const plain = words.slice(1).filter((word) => !word.startsWith("-"));
+  // `mapfile a < .env`, `while read l; do …; done < .env`, `$(<.env)`. `wc` only counts.
+  if (name !== "wc" && part.inputs.some(secret)) return true;
+  if (/^(?:cp|mv|ln|install|ditto|rsync)$/.test(name)) {
+    // A copy that is still named like a credential file is still protected. `cp .env.example .env` takes a template.
+    const target = plain.at(-1) ?? "";
+    return plain.slice(0, -1).some(secret) && !/(?:^|\/)\.{0,2}$/.test(target) && !isSensitiveReadPath(target);
+  }
+  if (name === "dd") return plain.some((word) => word.startsWith("if=") && secret(word.slice(3)));
+  if (/^(?:node|nodejs|deno|bun|python[\d.]*|ruby|perl|php)$/.test(name)) {
+    const code = words.findIndex((word) => /^-[a-z]*[cepr]$|^--(?:eval|print)$|^eval$/.test(word));
+    return code !== -1 && (words[code + 1] ?? "").split(/[\s'"`;|&<>(),]+/).some((path) => isSensitiveReadPath(path));
+  }
+  if (name !== "git") return false;
+  const git = parseLocalGitWords(["git", ...words.slice(1)]);
+  if (!git || !GIT_PRINTS.test(git.subcommand)) return false;
+  if (git.args.some((arg) => /^--(?:name-only|name-status|stat|shortstat|numstat|quiet|summary)\b/.test(arg))) return false;
+  if (git.subcommand === "log" && !git.args.some((arg) => /^(?:-[a-z]*[pu]|--patch|-L.*)$/.test(arg))) return false;
+  const operands = git.args.filter((arg) => !arg.startsWith("-"));
+  // The first operand of a search is its pattern.
+  if (git.subcommand === "grep" && !git.args.some((arg) => /^-[ef]/.test(arg))) operands.shift();
+  return operands.some((operand) => secret(operand.slice(operand.lastIndexOf(":") + 1)));
+}
+
+/** Reads every file of a folder, hidden and ignored ones too: `find . -type f -exec cat {} +`, `ls -a | xargs cat`,
+ *  `rg -uuu KEY`. An ordinary search (`grep -r KEY .`, `rg KEY`) is everyday work and has no question. */
+function readsWholeFolder(parts: ReadPart[]): boolean {
+  return parts.some((part, at) => {
+    const words = unwrapExecutableWords(part.words) ?? [];
+    const name = programName(part.words);
+    const has = (pattern: RegExp) => words.some((word) => pattern.test(word));
+    if (name === "find") return printsFiles(part) && !has(/^-i?(?:name|path|wholename|regex)$/) && !has(/^(?:[efz]?grep|rg)$/);
+    if (name === "xargs") {
+      const before = parts[at - 1]?.words ?? [];
+      return printsFiles(part) && programName(before) === "ls" && before.some((word) => /^-[a-zA-Z]*[aA]|^--(?:almost-)?all$/.test(word));
+    }
+    if (name !== "rg" || has(/^(?:-[gtl].*|--(?:i?glob|type|files.*|count)(?:=.*)?)$/)) return false;
+    return has(/^-uu+$/) || (has(/^(?:-u|--no-ignore|--unrestricted)$/) && has(/^(?:-\.|--hidden)$/));
+  });
+}
+
+/** `source .env; echo $KEY`. The file alone prints nothing, and its values are gone when the command ends. */
+function printsSourcedCredentials(parts: ReadPart[]): boolean {
+  const from = parts.findIndex(({ words }) => /^(?:source|\.)$/.test(words[0] ?? "") && isSensitiveReadPath(words[1] ?? ""));
+  return from !== -1 && parts.slice(from + 1).some(({ words }) => /^(?:echo|printf|print)$/.test(words[0] ?? "") && words.some((word) => /\$[{\w]/.test(word)));
 }
 
 /** Shell reads which can place credentials directly into the next model-bound tool result. */
@@ -2735,6 +2799,7 @@ export function isSensitiveShellRead(command: string): boolean {
     (fallback) => parts.push(...shellSegments(fallback).map((segment) => ({ words: partWords(segment), inputs: [] }))),
   );
   if (parts.some(({ words }) => printsEnvironment(words))) return true;
+  if (parts.some(takesCredentials) || printsSourcedCredentials(parts) || readsWholeFolder(parts)) return true;
   const readers = parts.filter(printsFiles);
   // `find . -name '.env*' | xargs cat` reads what another part names.
   const opened = readers.some(({ words }) => /^(?:xargs|parallel)$/.test(programName(words))) ? parts.flatMap(({ words }) => words) : readers.flatMap(readOperands);
