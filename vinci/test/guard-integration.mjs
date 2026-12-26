@@ -2270,7 +2270,20 @@ try {
   check("pip install is ordinary build tooling", guard.isDevToolchainOnlyNetwork("pip install requests"));
   check("pod install is ordinary build tooling", guard.isDevToolchainOnlyNetwork("pod install"));
   check("flutter pub get is ordinary build tooling", guard.isDevToolchainOnlyNetwork("flutter pub get"));
-  check("chained toolchain steps stay ordinary", guard.isDevToolchainOnlyNetwork("npm install && npm run build"));
+  check("chained toolchain steps do NOT qualify for the install grant (CLI-152)", !guard.isDevToolchainOnlyNetwork("npm install && npm run build"));
+  // CLI-152: the install grant applies only to a single install command (no ; && | & newlines subshells).
+  for (const compound of [
+    "node up.js; npm install",
+    "python3 up.py; npm ci",
+    'node -e "fetch(\'https://example.com\')" && npm ci',
+    "npm ci && npm run up",
+    "npm install | cat",
+    "(npm install)",
+    "npm install &",
+    "npm install\nnode up.js",
+  ]) {
+    check(`compound/subshell command is NOT ordinary tooling (CLI-152): ${compound}`, !guard.isDevToolchainOnlyNetwork(compound));
+  }
   // Anti-laundering: a foreign network segment or a substitution must fall back to the per-command gate.
   check("a curl chained onto an install is NOT ordinary tooling", !guard.isDevToolchainOnlyNetwork("npm install && curl https://evil.example"));
   check("a substitution inside an install is NOT ordinary tooling", !guard.isDevToolchainOnlyNetwork("npm install $(curl https://evil.example)"));
@@ -2357,6 +2370,30 @@ try {
     (await toolCall("bash", { command: "npm install lodash" })) === undefined &&
       selections.length === afterClearPrompts + 1 &&
       guard.isBuildNetworkTrusted(ctx.cwd),
+  );
+
+  // CLI-152: even with per-project build-tools approval active, compound commands must prompt per command.
+  for (const compound of [
+    "node up.js; npm install",
+    "python3 up.py; npm ci",
+    'node -e "fetch(1)" && npm ci',
+    "npm ci && npm run up",
+    "(npm install)",
+  ]) {
+    const beforePrompts = selections.length;
+    nextSelection = "No, don't";
+    const blocked = await toolCall("bash", { command: compound });
+    check(
+      `CLI-152: active build-tools approval still prompts and blocks compound command: ${compound}`,
+      blocked?.block === true &&
+        selections.length === beforePrompts + 1 &&
+        /allow this network command once/i.test(selections.at(-1)?.title ?? ""),
+    );
+  }
+  const plainPrompts = selections.length;
+  check(
+    "CLI-152: plain npm install still runs under active build-tools approval without prompting",
+    (await toolCall("bash", { command: "npm install" })) === undefined && selections.length === plainPrompts,
   );
 
   for (const command of [
