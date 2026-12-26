@@ -3421,7 +3421,7 @@ try {
   const placeholder2 = await toolCall("write", { path: "/path/to/app.js", content: "x" });
   check("another placeholder base is caught", placeholder2?.block === true && /placeholder path/i.test(placeholder2.reason));
   // A genuine (non-placeholder) outside-project path still triggers the deliberate confirm.
-  const realOutside = await toolCall("write", { path: "/tmp/vinci-real-outside-xyz.txt", content: "x" });
+  const realOutside = await toolCall("write", { path: join(runRoot, "vinci-real-outside-xyz.txt"), content: "x" });
   check("a real outside-project path still asks for confirmation", realOutside?.block === true && /outside the project|declined changes outside/i.test(realOutside.reason));
 
   const grantedDirectory = join(runRoot, "approved-project");
