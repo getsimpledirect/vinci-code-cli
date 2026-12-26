@@ -71,7 +71,11 @@ function shellWords(segment: string): string[] | null {
  * `-c core.pager=x` disqualifies the command; this function never decides that itself.
  */
 export function parseLocalGitSegment(segment: string): LocalGitCommand | null {
-  const words = shellWords(segment);
+  return parseLocalGitWords(shellWords(segment));
+}
+
+/** The same for a command already split into words. */
+export function parseLocalGitWords(words: string[] | null): LocalGitCommand | null {
   if (!words || words[0] !== "git") return null;
   const globals: string[] = [];
   let i = 1;
