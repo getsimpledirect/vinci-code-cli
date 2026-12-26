@@ -1196,7 +1196,8 @@ function addIndirectCommands(commands: ShellCommandTokens[]): void {
       if (changed && !part.nested.includes(text)) part.nested.push(text);
     };
     // In a loop, once for each value: `for f in .e*; do cat $f; done`.
-    const loop = [...loops.keys()].find((name) => words.some((word) => new RegExp(`\\$(?:${name}\\b|\\{${name}\\})`).test(word)));
+    const used = new Set(loops.size === 0 ? [] : words.flatMap((word) => [...word.matchAll(/\$(?:(\w+)|\{(\w+)\})/g)].map((found) => found[1] ?? found[2])));
+    const loop = used.size === 0 ? undefined : [...loops.keys()].find((name) => used.has(name));
     const values = loop === undefined ? [] : (loops.get(loop) ?? []);
     if (loop === undefined || values.length === 0) resolve();
     for (const value of values) {
@@ -4105,7 +4106,7 @@ export default function (pi: ExtensionAPI) {
           const ok = await confirmSafely(
             ctx,
             "Vinci — save a git checkpoint?",
-            `You didn't ask Vinci to stage or commit changes in this request:\n\n  ${displayCommand}\n\nCreate a git checkpoint now?`,
+            `Vinci isn't sure you asked for a commit:\n\n  ${displayCommand}\n\nCreate a git checkpoint now?`,
             displayCommand,
           );
           if (!ok) {

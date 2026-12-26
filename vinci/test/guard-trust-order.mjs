@@ -326,7 +326,7 @@ const rows = [
           options: [NO, ALLOW],
         },
         {
-          title: `Vinci — save a git checkpoint?\n\nYou didn't ask Vinci to stage or commit changes in this request:\n\n  ${command}\n\nCreate a git checkpoint now?`,
+          title: `Vinci — save a git checkpoint?\n\nVinci isn't sure you asked for a commit:\n\n  ${command}\n\nCreate a git checkpoint now?`,
           options: [NO, ALLOW],
         },
         {
