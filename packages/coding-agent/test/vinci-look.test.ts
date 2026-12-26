@@ -10,7 +10,7 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { registerOAuthProvider, unregisterOAuthProvider } from "@earendil-works/pi-ai/oauth";
 import { detectCapabilities, Loader, TUI } from "@earendil-works/pi-tui";
@@ -1111,7 +1111,7 @@ describe("launcher exit bookend colours", () => {
 	writeFileSync(join(bin, "pi"), "#!/bin/sh\nexit 0\n");
 	chmodSync(join(bin, "pi"), 0o755);
 	const base = {
-		PATH: `${bin}:/usr/bin:/bin`,
+		PATH: `${bin}:${dirname(process.execPath)}:/usr/bin:/bin`,
 		HOME: join(temp, "home"),
 		TMPDIR: tmpdir(),
 		LANG: "en_US.UTF-8",

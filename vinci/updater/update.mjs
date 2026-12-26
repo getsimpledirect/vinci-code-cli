@@ -22,6 +22,7 @@ import { basename, dirname, join, posix, resolve } from "node:path";
 import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
+import * as zlib from "node:zlib";
 
 const UPDATER_SCHEMA_VERSION = 1;
 const DEFAULT_MANIFEST_URL =
@@ -849,14 +850,30 @@ async function doctor() {
 	const state = await readState(home);
 	if (typeof state.binDir === "string") checks.push(join(state.binDir, "vinci"));
 	for (const path of checks) if (!(await pathIsFile(path))) fail(`Missing installation component: ${path}`);
+	const nodeVersion = String((process.versions && process.versions.node) || "");
+	const [nodeMajor, nodeMinor] = nodeVersion.split(".").map(Number);
+	const nodeVersionOk =
+		Number.isInteger(nodeMajor) && Number.isInteger(nodeMinor) && (nodeMajor > 22 || (nodeMajor === 22 && nodeMinor >= 19));
+	if (!nodeVersionOk) {
+		fail(
+			`Vinci Code needs Node.js v22.19 or newer with zstd support; found v${nodeVersion} at ${process.execPath}. Install Node 22.19+ LTS from https://nodejs.org, then run Vinci again.`,
+		);
+	}
+	if (typeof zlib.createZstdDecompress !== "function") {
+		fail(
+			`Vinci Code cannot start on Node.js v${nodeVersion} at ${process.execPath}: required runtime capability 'zlib.createZstdDecompress' is missing. Switch to an official Node 22.19+ LTS build from https://nodejs.org (or Node 24+), then run Vinci again.`,
+		);
+	}
 	const report = environmentReport();
 	console.log(`Vinci Code ${version}`);
 	console.log(`Active: ${target}`);
+	console.log(`Node: v${nodeVersion} (${process.execPath})`);
+	console.log("Runtime capabilities: zstd=ok");
 	console.log(`Environment: ${report.environment}`);
 	console.log(`Gateway: ${report.gateway}`);
 	console.log(`Platform: ${report.platform}`);
 	console.log(`Agent config: ${report.agentDir}`);
-	console.log("Updater: ready");
+	console.log("Updater: ready (0.0.44)");
 	console.log("Installation: healthy");
 	return 0;
 }
@@ -912,4 +929,4 @@ main(process.argv.slice(2))
 		process.exitCode = 1;
 	});
 
-// payload-updater-version: 0.0.43
+// payload-updater-version: 0.0.44
