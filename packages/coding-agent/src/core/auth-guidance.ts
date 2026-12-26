@@ -19,6 +19,13 @@ export type VinciRecoveryGuidance = {
 export function getVinciRecoveryGuidance(errorMessage: string, provider?: string): VinciRecoveryGuidance {
 	const sandbox = getSandboxRecoveryGuidance(errorMessage);
 	if (sandbox) return { kind: "sandbox", nextStep: sandbox.nextStep };
+	// The provider extension's own two lines: each already says what happened.
+	if (/^Verify your email to use Vinci: /.test(errorMessage)) {
+		return { kind: "access", nextStep: "Open that page, verify your email, then type continue." };
+	}
+	if (/^Vinci takes no more requests from this account for about \d+ (?:minutes|hours)\.$/.test(errorMessage)) {
+		return { kind: "provider-unavailable", nextStep: "Wait until then, then type continue." };
+	}
 	if (
 		/\b403\b|forbidden|access denied|permission denied|operation not permitted|\b(?:EACCES|EPERM)\b/i.test(
 			errorMessage,

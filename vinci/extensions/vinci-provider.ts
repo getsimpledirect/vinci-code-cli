@@ -1,11 +1,11 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import type { OAuthCredentials, OAuthLoginCallbacks } from "@earendil-works/pi-ai/compat";
+import { isRetryableAssistantError, type OAuthCredentials, type OAuthLoginCallbacks } from "@earendil-works/pi-ai/compat";
 import { RESUME_PROMPT } from "./lib/grader.ts";
 import { VINCI_MODEL_NAMES } from "./lib/model-catalogue.ts";
 import { setVinciConnection } from "./lib/ui-state.ts";
 import { canonicalVinciClass } from "./lib/vinci-class.ts";
 import { isVinciGatewayTimeout } from "./lib/vinci-gateway-timeout.ts";
-import { VINCI_BILLING_URL, VINCI_GATEWAY_BASE_URL, VINCI_PLATFORM_BASE_URL } from "./vinci-links.ts";
+import { VINCI_BILLING_URL, VINCI_GATEWAY_BASE_URL, VINCI_ONBOARDING_URL, VINCI_PLATFORM_BASE_URL } from "./vinci-links.ts";
 
 /**
  * Vinci provider for Vinci Code — the default (and only) provider.
@@ -118,6 +118,20 @@ export function vinciRetryAfterMs(
   }
   if (!retryAfter) return undefined;
   return boundedRetryAfterMs(retryAfter, 5);
+}
+
+/** The gateway's 403 for an account whose email isn't verified: one line that says where to do it. */
+export function vinciEmailVerificationMessage(errorMessage: string): string | undefined {
+  // Only this exact envelope counts, so prose that mentions the code is left alone.
+  const code = structuredBudgetCode(errorMessage.replace(/^403:\s*(?=\{)/, ""));
+  return code === "email_verification_required" ? `Verify your email to use Vinci: ${VINCI_ONBOARDING_URL}` : undefined;
+}
+
+/** Whole seconds from a 429's Retry-After, in ms. Anything else, or 12 days and more, counts as no header. */
+export function vinciRateLimitWaitMs(retryAfterHeader: string | null | undefined): number | undefined {
+  const value = retryAfterHeader?.trim() ?? "";
+  if (!/^\d{1,6}$/.test(value)) return undefined;
+  return Number(value) * 1000 || undefined;
 }
 
 function terminalBudgetMessage(taskId: string): string {
@@ -359,7 +373,11 @@ async function loginVinci(callbacks: OAuthLoginCallbacks): Promise<OAuthCredenti
 export default function (pi: ExtensionAPI) {
   let pendingResponseStatus: number | undefined;
   let pending402RetryAfterMs: number | undefined;
+  let pending429WaitMs: number | undefined;
   let retryDelayMs: number | undefined;
+  // When the gateway takes requests again after a 429. A point in time, not a duration: the core's own
+  // backoff (2, 4, 8 s) runs first and counts towards it.
+  let rateLimitedUntil: number | undefined;
   let affordableTokenLimit: number | undefined;
   let affordabilityRetryAttempted = false;
   let inFlightRetryCount = 0;
@@ -421,19 +439,25 @@ export default function (pi: ExtensionAPI) {
   pi.on("after_provider_response", (event, ctx) => {
     pendingResponseStatus = undefined;
     pending402RetryAfterMs = undefined;
+    pending429WaitMs = undefined;
     if (ctx.model?.provider !== "vinci") return;
     pendingResponseStatus = event.status;
     if (event.status >= 200 && event.status < 300) {
       retryDelayMs = undefined;
+      rateLimitedUntil = undefined;
       affordableTokenLimit = undefined;
       affordabilityRetryAttempted = false;
       inFlightRetryCount = 0;
       return;
     }
-    if (event.status !== 402) {
+    if (event.status !== 402 && event.status !== 429) {
       return;
     }
     const retryAfter = Object.entries(event.headers).find(([name]) => name.toLowerCase() === "retry-after")?.[1];
+    if (event.status === 429) {
+      pending429WaitMs = vinciRateLimitWaitMs(retryAfter);
+      return;
+    }
     pending402RetryAfterMs = vinciRetryAfterMs(undefined, retryAfter);
   });
 
@@ -472,8 +496,10 @@ export default function (pi: ExtensionAPI) {
     // A transport failure without a response must not inherit a previous call's status/header.
     pendingResponseStatus = undefined;
     pending402RetryAfterMs = undefined;
+    pending429WaitMs = undefined;
     if (ctx.model?.provider !== "vinci") {
       retryDelayMs = undefined;
+      rateLimitedUntil = undefined;
       affordableTokenLimit = undefined;
       return;
     }
@@ -484,6 +510,21 @@ export default function (pi: ExtensionAPI) {
       await sleep(delayMs, signal);
       // The provider SDK observes the aborted signal before issuing the HTTP request.
       if (signal?.aborted) return;
+    }
+    // Without a signal (a /compact between runs) Esc could not end the wait: send at once, as before, and
+    // keep the time for the next request that has one.
+    const waitSignal = ctx.signal;
+    if (rateLimitedUntil !== undefined && waitSignal) {
+      const waitMs = rateLimitedUntil - Date.now();
+      rateLimitedUntil = undefined;
+      if (waitMs > 0) {
+        const notice = `Vinci is busy. Trying again in ${Math.ceil(waitMs / 1000)} s.`;
+        if (ctx.hasUI) ctx.ui.notify(`${notice} Press Esc to stop.`, "info");
+        else console.error(notice); // a script would otherwise see nothing for minutes
+        // The clock can be set back meanwhile; never wait longer than the cap.
+        await sleep(Math.min(waitMs, MAX_RETRY_AFTER_MS), waitSignal);
+        if (waitSignal.aborted) return;
+      }
     }
     if (typeof event.payload !== "object" || event.payload === null) return;
     const original = event.payload as Record<string, unknown>;
@@ -602,13 +643,17 @@ export default function (pi: ExtensionAPI) {
     if (m.role !== "assistant") return;
     const responseStatus = pendingResponseStatus;
     const retryAfterMs = pending402RetryAfterMs;
+    const rateLimitWaitMs = pending429WaitMs;
     pendingResponseStatus = undefined;
     pending402RetryAfterMs = undefined;
+    pending429WaitMs = undefined;
     if (m.stopReason !== "error") return;
     if (m.provider !== "vinci" && ctx.model?.provider !== "vinci") return;
     retryDelayMs = undefined;
     affordableTokenLimit = undefined;
     const em = m.errorMessage ?? "";
+    const verifyEmail = responseStatus === 403 ? vinciEmailVerificationMessage(em) : undefined;
+    if (verifyEmail) return { message: { ...m, errorMessage: verifyEmail } };
     const inFlightBudgetExhausted = isInFlightBudgetExhausted(em);
     const terminalBilling = TERMINAL_BILLING_CODES.has(structuredBudgetCode(em) ?? "") ||
       (!inFlightBudgetExhausted && vinciAffordableTokenLimit(em) === undefined && VINCI_TERMINAL_BUDGET_ERROR.test(em));
@@ -654,6 +699,21 @@ export default function (pi: ExtensionAPI) {
     }
     const budgetMessage = vinciBudgetBlockedMessage(em, ctx.sessionManager.getSessionId());
     if (budgetMessage) return { message: { ...m, errorMessage: budgetMessage } };
+
+    // A 429 that names its wait. Only one the core retries by itself: an account limit stays final.
+    if (rateLimitWaitMs !== undefined && isRetryableAssistantError(m)) {
+      if (rateLimitWaitMs > MAX_RETRY_AFTER_MS) {
+        // Trying again sooner would only be refused again. No retryable wording in this text.
+        // Hours from 61 minutes on, also because the retry rule reads "429 minutes" as an HTTP status.
+        const minutes = Math.ceil(rateLimitWaitMs / 60_000);
+        const wait = minutes <= 60 ? `${minutes} minutes` : `${Math.ceil(minutes / 60)} hours`;
+        return {
+          message: { ...m, errorMessage: `Vinci takes no more requests from this account for about ${wait}.` },
+        };
+      }
+      rateLimitedUntil = Date.now() + rateLimitWaitMs;
+      return;
+    }
 
     // Make Pi's auto-compaction recognize vLLM's context-window errors so `/compact` can recover.
     if (em.includes("context_length_exceeded")) return;
