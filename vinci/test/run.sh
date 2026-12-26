@@ -844,6 +844,7 @@ run_group print-mode-liveness node --experimental-strip-types --input-type=modul
 run_group ui-state-integration node "${ROOT}/vinci/test/ui-state-integration.mjs"
 run_group vero-integration node "${ROOT}/vinci/test/vero-integration.mjs"
 run_group pairing-progress node "${ROOT}/vinci/test/pairing-progress.mjs"
+run_group pairing-recovery node "${ROOT}/vinci/test/pairing-recovery.mjs"
 run_group vero-presentation-sources node --test --test-reporter=tap "${ROOT}/vinci/test/vero-presentation-sources.test.mjs"
 run_group look-render node "${ROOT}/vinci/test/look-render.mjs"
 run_group launcher-presentation node "${ROOT}/vinci/test/launcher-presentation.mjs"

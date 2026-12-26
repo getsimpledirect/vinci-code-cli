@@ -766,7 +766,8 @@ or provider calls on malformed modes, valid text/JSON output, and an RPC state q
 Regressions: `test/vinci-hotkeys.test.ts`, `test/content-overlay.test.ts`, and
 `test/vinci-thinking-style.test.ts` in `packages/coding-agent`. The additive help foreground and
 single pairing-progress line are covered by `vinci/test/help-command.mjs` and
-`vinci/test/pairing-progress.mjs`.
+`vinci/test/pairing-progress.mjs`. A sign-in that survives a server error or a dropped connection, and
+the confirmation of the new key, are covered by `vinci/test/pairing-recovery.mjs` (OPS-164).
 
 ---
 
