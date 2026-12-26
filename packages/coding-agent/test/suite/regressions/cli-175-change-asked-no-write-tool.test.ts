@@ -29,6 +29,7 @@ describe("CLI-175: requests that ask for a change to the project", () => {
 		"Create src/b.ts with an empty class",
 		"Fix the test in src/a.ts and tell me what you changed.",
 		"Fix the bug in src/a.ts and explain it.",
+		"Fix the test in src/a.ts, no other changes.",
 		"Add a note to docs/usage.md",
 	])("asks: %s", (text) => expect(requestAsksForProjectChange(text)).toBe(true));
 
@@ -61,6 +62,7 @@ describe("CLI-175: requests that ask for a change to the project", () => {
 		// The order is taken back in other words.
 		"Fix the test in src/a.ts. No changes yet please.",
 		"Refactor the parser module. Leave everything as it is for now.",
+		"Fix the test in src/a.ts. No changes please.",
 		"Fix the test in src/a.ts. Just tell me what to change.",
 		"Fix the test in src/a.ts. Report findings only.",
 		"Fix the build. Tell me the steps.",

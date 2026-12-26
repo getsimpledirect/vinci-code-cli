@@ -480,7 +480,7 @@ const ABOUT_THE_ANSWER =
 	/\b(?:your\s+(?:\w+\s+)?(?:answer|reply|response|list|table|summary|overview|review|report|message)|(?:list|table|summary|overview|report)\s+of|in (?:the|this) chat|here)\b/i;
 // Any of these leaves room for a right ending without a change.
 const MAY_END_UNCHANGED =
-	/\b(?:read-only|if|unless|in case|(?:as|when|where) (?:needed|necessary)|suggest|propose|recommend|draft|dry[- ]run|findings only|only after|(?<!\band )(?:explain|tell me (?:what|how|the))|(?:show|give|print|output|return|send|reply with|answer with)\s+(?:me\s+)?(?:(?:the|a|an|your|only|just)\s+)*(?:diff|patch|fix|change|code|version|snippet)|as an?\s+(?:diff|patch)|(?:do not|don['’]?t|never|without)\s+(?:apply|sav|writ|edit(?:ing)?(?!\s+any\s+other)|modify(?:ing)?(?!\s+any\s+other)))/i;
+	/\b(?:read-only|if|unless|in case|(?:as|when|where) (?:needed|necessary)|suggest|propose|recommend|draft|dry[- ]run|findings only|only after|no (?:changes|edits) (?:yet|now|for now)|(?<!\band )(?:explain|tell me (?:what|how|the))|(?:show|give|print|output|return|send|reply with|answer with)\s+(?:me\s+)?(?:(?:the|a|an|your|only|just)\s+)*(?:diff|patch|fix|change|code|version|snippet)|as an?\s+(?:diff|patch)|(?:do not|don['’]?t|never|without)\s+(?:apply|sav|writ|edit(?:ing)?(?!\s+any\s+other)|modify(?:ing)?(?!\s+any\s+other)))/i;
 const ORDER_AS_QUESTION = /^\W*(?:please\s+)?(?:can|could|would|will)\s+you\b/i;
 
 /**
