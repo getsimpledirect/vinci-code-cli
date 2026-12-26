@@ -159,8 +159,7 @@ export function requestAsksForGitAction(request: string, git: LocalGitCommand): 
 /** True when the command stages files or makes a commit or a tag object. A dry run or an `--abort` does not. */
 export function makesCheckpoint(git: LocalGitCommand): boolean {
   if (isAdd(git) || git.subcommand === "commit") {
-    const { short, long } = stageArgs(git);
-    return !long.has("--dry-run") && !(isAdd(git) && short.includes("n"));
+    return !isDryRun(git, stageArgs(git));
   }
   if (!MORE_COMMITS.has(git.subcommand)) return false;
   const dashes = git.args.indexOf("--");
@@ -238,10 +237,10 @@ const COMMIT_VALUE_OPTIONS = new Set([
 
 const ADD_OPTIONS = [
   "--all", "--chmod", "--dry-run", "--edit", "--force", "--ignore-errors", "--ignore-missing", "--ignore-removal", "--intent-to-add", "--interactive",
-  "--no-all", "--no-ignore-removal", "--patch", "--pathspec-file-nul", "--pathspec-from-file", "--refresh", "--renormalize", "--sparse", "--update", "--verbose",
+  "--no-all", "--no-dry-run", "--no-ignore-removal", "--patch", "--pathspec-file-nul", "--pathspec-from-file", "--refresh", "--renormalize", "--sparse", "--update", "--verbose",
 ];
 const COMMIT_OPTIONS = [
-  ...COMMIT_VALUE_OPTIONS, "--all", "--allow-empty", "--allow-empty-message", "--amend", "--dry-run", "--edit", "--include", "--interactive", "--no-edit",
+  ...COMMIT_VALUE_OPTIONS, "--all", "--allow-empty", "--allow-empty-message", "--amend", "--dry-run", "--edit", "--include", "--interactive", "--no-dry-run", "--no-edit",
   "--no-verify", "--only", "--patch", "--pathspec-file-nul", "--pathspec-from-file", "--quiet", "--reset-author", "--signoff", "--status", "--verbose",
 ];
 
@@ -256,6 +255,11 @@ type StageArgs = { paths: string[]; short: string; long: Set<string> };
 
 function isAdd(git: LocalGitCommand): boolean {
   return git.subcommand === "add" || git.subcommand === "stage";
+}
+
+/** `--no-dry-run` takes a dry run back. Git goes by the last of them; here one anywhere makes it a real run. */
+function isDryRun(git: LocalGitCommand, { short, long }: StageArgs): boolean {
+  return (long.has("--dry-run") || (isAdd(git) && short.includes("n"))) && !long.has("--no-dry-run");
 }
 
 function stageArgs(git: LocalGitCommand): StageArgs {
@@ -392,10 +396,11 @@ function namesOneFile(path: string, directory: string | null): boolean {
  */
 export function secretsStagedBy(git: LocalGitCommand, cwd: string | null, isSecret: (path: string) => boolean, made: readonly string[] = []): StagedSecrets {
   const none: StagedSecrets = { files: [], unsure: false };
-  const { paths: given, short, long } = stageArgs(git);
+  const args = stageArgs(git);
+  const { paths: given, short, long } = args;
   const paths = given.flatMap(expandBraces);
   const add = isAdd(git);
-  if (add ? short.includes("n") || long.has("--dry-run") : git.subcommand !== "commit") return none;
+  if (add ? isDryRun(git, args) : git.subcommand !== "commit") return none;
   const update = add && (short.includes("u") || long.has("--update"));
   if (long.has("--pathspec-from-file")) return { files: [], unsure: true };
   if (paths.length === 0 && !update) return none;
