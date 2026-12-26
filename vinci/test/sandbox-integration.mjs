@@ -168,25 +168,39 @@ check("a signed cloud configuration scope preserves operational writes without a
   assert.equal(t1.status, "ok");
   assert.equal(t2.status, "ok");
   const signedRm = sbx.vinciSignOneTimeWriteGrant(rmCmd, home, [t1.target, t2.target]);
-  // Concurrent command with no grant gets zero extra access.
-  const [, concurrentErr] = await Promise.all([
-    homeBash(signedRm),
-    homeBash(`touch ${sq(join(thirdCache, "concurrent"))}`).then(() => null, (err) => err),
-  ]);
-  check(
-    "CLI-133: combined one-time grant deletes only the two approved fixtures, leaves Third intact, and denies concurrent sibling writes",
-    !existsSync(fixture) &&
-      !existsSync(siblingCache) &&
-      readFileSync(join(thirdCache, "keep.tmp"), "utf8") === "keep" &&
-      concurrentErr !== null &&
-      !existsSync(join(thirdCache, "concurrent")) &&
-      !sbx.vinciWritableRoots(home).includes(fixture) &&
-      !sbx.vinciWritableRoots(home).includes(siblingCache),
-  );
-  // Next command has no lingering access.
-  mkdirSync(fixture, { recursive: true });
-  await assert.rejects(homeBash(`touch ${sq(join(fixture, "after"))}`));
-  check("CLI-133: next command receives no lingering write access to the previously approved folder", !existsSync(join(fixture, "after")));
+  if (process.platform === "darwin") {
+    // Concurrent command with no grant gets zero extra access.
+    const [, concurrentErr] = await Promise.all([
+      homeBash(signedRm),
+      homeBash(`touch ${sq(join(thirdCache, "concurrent"))}`).then(() => null, (err) => err),
+    ]);
+    check(
+      "CLI-133: combined one-time grant deletes only the two approved fixtures, leaves Third intact, and denies concurrent sibling writes",
+      !existsSync(fixture) &&
+        !existsSync(siblingCache) &&
+        readFileSync(join(thirdCache, "keep.tmp"), "utf8") === "keep" &&
+        concurrentErr !== null &&
+        !existsSync(join(thirdCache, "concurrent")) &&
+        !sbx.vinciWritableRoots(home).includes(fixture) &&
+        !sbx.vinciWritableRoots(home).includes(siblingCache),
+    );
+    // Next command has no lingering access.
+    mkdirSync(fixture, { recursive: true });
+    await assert.rejects(homeBash(`touch ${sq(join(fixture, "after"))}`));
+    check("CLI-133: next command receives no lingering write access to the previously approved folder", !existsSync(join(fixture, "after")));
+  } else {
+    // Bubblewrap bind mounts cannot unlink the mounted target folder without exposing its parent directory.
+    let linuxErr;
+    await assert.rejects(homeBash(signedRm), (err) => { linuxErr = err; return true; });
+    check(
+      "CLI-133: Linux bubblewrap fails closed before launch when isolated one-time delete scope cannot be enforced",
+      linuxErr?.details?.sandboxDenied === true &&
+        linuxErr?.details?.sandboxDenialReason === "grant-invalid" &&
+        existsSync(fixture) &&
+        existsSync(siblingCache) &&
+        existsSync(thirdCache),
+    );
+  }
   // Replaying the consumed grant fails closed with grant-invalid and zero execution.
   let replayErr;
   await assert.rejects(homeBash(signedRm), (err) => { replayErr = err; return true; });
@@ -253,6 +267,8 @@ check("a signed cloud configuration scope preserves operational writes without a
   // Single-file grant in HOME writes only the granted file and leaves siblings denied.
   const homeSingle = join(home, "single-note.txt");
   const homeSiblingFile = join(home, "sibling-note.txt");
+  // Bubblewrap can only bind-mount an existing file; macOS Seatbelt allows creating a new literal target.
+  if (process.platform !== "darwin") writeFileSync(homeSingle, "before");
   sbx.vinciGrantWriteFile(home, homeSingle);
   await tools.createWriteToolDefinition(home).execute("cli133-single-write", { path: "single-note.txt", content: "only-one" });
   await assert.rejects(tools.createWriteToolDefinition(home).execute("cli133-sibling-write", { path: "sibling-note.txt", content: "nope" }), /scoped sandbox/);

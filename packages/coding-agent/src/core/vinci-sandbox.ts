@@ -800,7 +800,12 @@ function bwrapWrap(
 	shellPath?: string,
 	startupToken?: string,
 ): string {
-	const roots = [...vinciWritableRoots(cwd), ...toolConfigRoots, ...oneTimeWriteRoots];
+	if (oneTimeWriteRoots.length > 0 || oneTimeWriteFiles.length > 0) {
+		throw new VinciSandboxGrantError(
+			"Bubblewrap cannot enforce one-time delete/write access to isolated target paths without exposing their parent directory; nothing was started. Keep confinement enabled and use /allow-directory only for a deliberate session grant.",
+		);
+	}
+	const roots = [...vinciWritableRoots(cwd), ...toolConfigRoots];
 	// Bubblewrap mounts cannot deny the creation of a missing child while its parent is writable.
 	// Refuse that broad scope instead of silently losing independent startup/credential protection.
 	const missingProtection = vinciSensitiveNoWrite(cwd).find(
@@ -810,7 +815,7 @@ function bwrapWrap(
 		throw new Error(
 			`Bubblewrap cannot protect the absent sensitive path "${missingProtection}" under this write scope. Grant a narrower directory instead.`,
 		);
-	const files = [...scopedPaths(cwd, true), ...oneTimeWriteFiles];
+	const files = scopedPaths(cwd, true);
 	const missingFile = files.find((path) => !existsSync(path));
 	if (missingFile)
 		throw new Error(
