@@ -46,7 +46,7 @@ try {
     const result = spawnSync("bash", [launcher, ...args], {
       // An `undefined` override removes the variable from the launcher's environment.
       env: Object.fromEntries(Object.entries({
-        PATH: `${bin}:/usr/bin:/bin`,
+        PATH: `${bin}:${dirname(process.execPath)}:/usr/bin:/bin`,
         HOME: home,
         TMPDIR: tmpdir(),
         TERM: "xterm-256color",
