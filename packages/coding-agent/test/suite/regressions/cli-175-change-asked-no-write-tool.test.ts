@@ -26,6 +26,8 @@ describe("CLI-175: requests that ask for a change to the project", () => {
 		"Create a file notes.md with the open points",
 		"Add a test for the empty list",
 		"Delete `src/old.ts`.",
+		"Create src/b.ts with an empty class",
+		"Add a note to docs/usage.md",
 	])("asks: %s", (text) => expect(requestAsksForProjectChange(text)).toBe(true));
 
 	it.each([
@@ -35,6 +37,28 @@ describe("CLI-175: requests that ask for a change to the project", () => {
 		"Explain the update function in src/a.ts",
 		"Review the change in src/a.ts and list the bugs",
 		"Write a haiku about tests",
+		// The file is what the answer is about, not what gets written.
+		"Write a summary of README.md",
+		"Write a short review of src/a.ts.",
+		"Write a guide to src/a.ts",
+		"Generate a list of all exports in src/index.ts",
+		"Create a table of the functions in src/a.ts",
+		"Write a commit message for src/a.ts",
+		// The answer itself is to change.
+		"Add the file names to your answer",
+		"Add a section on tests to your answer",
+		"Update your list of files",
+		"Update the list of files",
+		"Update the summary of the tests here",
+		// A question about a change.
+		"Replace function: where is it defined?",
+		"Update handling in the parser module: how does it work?",
+		"Fix or rewrite the module: which do you advise?",
+		// Code pasted into the message.
+		"Fix the bug in this function:\n```js\nconst a = b +;\n```",
+		"Fix this function: function add(a, b) { return a - b }",
+		"Add up the lines in the files",
+		`Fix the test in src/a.ts. ${"word ".repeat(2000)}`,
 		"Write a function that reverses a string",
 		"Create a list of the files that call it",
 		"Update me on the open points",
@@ -131,6 +155,10 @@ describe("CLI-175: the recorded end state and the exit code", () => {
 	});
 	it("a question with the same tools stays DONE with exit 0", async () => {
 		const [state, , code] = await run("Which files call invoiceTotal?", LOOK, "src/print.mjs");
+		expect([state, code]).toEqual(["DONE", 0]);
+	});
+	it("a summary of a file with the same tools stays DONE with exit 0", async () => {
+		const [state, , code] = await run("Write a summary of README.md", LOOK, "The project adds up invoices.");
 		expect([state, code]).toEqual(["DONE", 0]);
 	});
 	it("a fix that was not needed, with a tool that can write, stays DONE with exit 0", async () => {
