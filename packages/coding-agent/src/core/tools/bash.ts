@@ -20,6 +20,7 @@ import type { ToolDefinition, ToolRenderResultOptions } from "../extensions/type
 import { vinciMaskEnabled, vinciMaskSecrets } from "../vinci-mask-secrets.ts";
 import {
 	type VinciSandboxDenialReason,
+	VinciSandboxGrantError,
 	type VinciSandboxInvocation,
 	vinciSandboxChildEnv,
 	vinciSandboxEnabled,
@@ -450,13 +451,24 @@ export function createBashToolDefinition(
 			_ctx?,
 		) {
 			const resolvedCommand = commandPrefix ? `${commandPrefix}\n${command}` : command;
-			const spawnContext = resolveSpawnContext(
-				resolvedCommand,
-				cwd,
-				spawnHook,
-				options?.operations ? undefined : options?.shellPath,
-				!options?.operations,
-			);
+			let spawnContext: BashSpawnContext;
+			try {
+				spawnContext = resolveSpawnContext(
+					resolvedCommand,
+					cwd,
+					spawnHook,
+					options?.operations ? undefined : options?.shellPath,
+					!options?.operations,
+				);
+			} catch (err) {
+				if (err instanceof VinciSandboxGrantError) {
+					throw new BashExecutionError(err.message, {
+						sandboxDenied: true,
+						sandboxDenialReason: err.reason,
+					});
+				}
+				throw err;
+			}
 			const output = new OutputAccumulator({ tempFilePrefix: "pi-bash" });
 			let acceptingOutput = true;
 			let updateTimer: NodeJS.Timeout | undefined;

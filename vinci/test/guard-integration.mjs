@@ -3603,6 +3603,225 @@ try {
   check("'pushing to origin' counts as checkpoint intent", guard.userAskedForGitCheckpoint("pushing this to origin please"));
   check("an unrelated request still does not authorize a checkpoint", !guard.userAskedForGitCheckpoint("fix the login bug"));
   control.clearVinciConfirmationGate();
+
+  // ── CLI-133: Combined one-time folder access for recursive deletes + HOME file-only save ──
+  {
+  const originalHome = process.env.HOME;
+  const originalVinciCode = process.env.VINCI_CODE;
+  const originalNoSandbox = process.env.VINCI_NO_SANDBOX;
+  const tempHome = join(runRoot, "cli133-home");
+  const cachesDir = join(tempHome, "Library", "Caches");
+  const fixtureDir = join(cachesDir, "Fixture");
+  const siblingDir = join(cachesDir, "Sibling");
+  const thirdDir = join(cachesDir, "Third");
+  const cloudDir = join(tempHome, "Library", "CloudStorage", "GoogleDrive-fixture", "Item");
+  const launchAgentsDir = join(tempHome, "Library", "LaunchAgents");
+  const linkToThird = join(cachesDir, "LinkToThird");
+  mkdirSync(fixtureDir, { recursive: true });
+  mkdirSync(siblingDir, { recursive: true });
+  mkdirSync(thirdDir, { recursive: true });
+  mkdirSync(cloudDir, { recursive: true });
+  mkdirSync(launchAgentsDir, { recursive: true });
+  symlinkSync(thirdDir, linkToThird);
+  const homeCtx = { ...ctx, cwd: tempHome };
+  const inProjectDir = join(workspace, "disposable");
+  mkdirSync(inProjectDir, { recursive: true });
+  try {
+    process.env.HOME = tempHome;
+    process.env.VINCI_CODE = "1";
+    delete process.env.VINCI_NO_SANDBOX;
+    for (const handler of handlers.session_start) await handler({}, homeCtx);
+    const realFixture = realpathSync.native(fixtureDir);
+    const realSibling = realpathSync.native(siblingDir);
+    const realThird = realpathSync.native(thirdDir);
+    const realHome = realpathSync.native(tempHome);
+    const twoTargetCmd = { command: `rm -rf ${fixtureDir} ${siblingDir}` };
+
+    // 1. Combined prompt defaults to Cancel, offers Show command + Allow once and delete (no permanent option).
+    const selBefore = selections.length;
+    nextSelection = ["Show command", "Cancel"];
+    const cancelled = await toolCall("bash", twoTargetCmd, homeCtx);
+    const firstPrompt = selections[selBefore];
+    const secondPrompt = selections[selBefore + 1];
+    check(
+      "CLI-133: two-target cache delete shows one combined Cancel-first prompt with no permanent option",
+      cancelled?.block === true &&
+        firstPrompt?.options?.[0] === "Cancel" &&
+        firstPrompt?.options?.includes("Show command") &&
+        firstPrompt?.options?.includes("Allow once and delete") &&
+        !firstPrompt?.options?.some((opt) => /always/i.test(opt)) &&
+        firstPrompt?.title?.includes("Fixture") &&
+        firstPrompt?.title?.includes("Sibling") &&
+        /for this command only/i.test(firstPrompt?.title ?? "") &&
+        /skips Trash/i.test(firstPrompt?.title ?? ""),
+    );
+    check(
+      "CLI-133: Show command reveals the command and re-prompts with Cancel and Allow once and delete",
+      secondPrompt?.options?.length === 2 &&
+        secondPrompt?.options?.[0] === "Cancel" &&
+        secondPrompt?.options?.[1] === "Allow once and delete" &&
+        secondPrompt?.title?.includes(fixtureDir),
+    );
+    check(
+      "CLI-133: cancelling creates zero session grants and zero command trust",
+      !toolDefinitions.vinciSandboxWriteGranted(tempHome, realFixture) &&
+        !toolDefinitions.vinciSandboxWriteGranted(tempHome, realSibling) &&
+        !guard.isTrusted(tempHome, twoTargetCmd.command),
+    );
+
+    // 2. Allow once and delete signs an invocation-only write grant without mutating session grants or trust.
+    const approvedTwo = { command: twoTargetCmd.command };
+    nextSelection = "Allow once and delete";
+    const allowRes = await toolCall("bash", approvedTwo, homeCtx);
+    const writeGrantMatch = approvedTwo.command.match(/^# vinci-write-grant:([a-f0-9]{32}):([A-Za-z0-9_-]+):([a-f0-9]{64})\n/);
+    check(
+      "CLI-133: Allow once and delete returns a signed one-time write grant without touching session grants or trust",
+      allowRes === undefined &&
+        writeGrantMatch !== null &&
+        approvedTwo.command.slice(writeGrantMatch[0].length) === twoTargetCmd.command &&
+        !toolDefinitions.vinciSandboxWriteGranted(tempHome, realFixture) &&
+        !toolDefinitions.vinciSandboxWriteGranted(tempHome, realSibling) &&
+        !toolDefinitions.vinciSandboxWriteGranted(tempHome, realThird) &&
+        !toolDefinitions.vinciSandboxWriteGranted(tempHome, realHome) &&
+        !guard.isTrusted(tempHome, twoTargetCmd.command),
+    );
+    // Resetting session permissions invalidates an unused signed grant immediately.
+    for (const handler of handlers.session_start) await handler({}, homeCtx);
+    assert.throws(
+      () => toolDefinitions.vinciSandboxPlan(approvedTwo.command, tempHome),
+      (err) => err instanceof toolDefinitions.VinciSandboxGrantError,
+      "CLI-133: session reset invalidates an unused one-time write grant",
+    );
+    pass++;
+    console.log("  ✓ CLI-133: session reset invalidates an unused one-time write grant");
+
+    // 3. Mixed targets (one already writable + one needing one-time write access).
+    const mixedCmd = { command: `rm -rf ${inProjectDir} ${fixtureDir}` };
+    const mixedSelBefore = selections.length;
+    nextSelection = "Allow once and delete";
+    const mixedRes = await toolCall("bash", mixedCmd, ctx);
+    const mixedPrompt = selections[mixedSelBefore];
+    const mixedGrant = mixedCmd.command.match(/^# vinci-write-grant:([a-f0-9]{32}):([A-Za-z0-9_-]+):([a-f0-9]{64})\n/);
+    const mixedPayload = mixedGrant ? JSON.parse(Buffer.from(mixedGrant[2], "base64url").toString("utf8")) : null;
+    check(
+      "CLI-133: mixed targets show both writable and missing entries and sign only the missing target",
+      mixedRes === undefined &&
+        /\(already writable\)/.test(mixedPrompt?.title ?? "") &&
+        /\(needs one-time write access\)/.test(mixedPrompt?.title ?? "") &&
+        mixedPayload?.targets?.length === 1 &&
+        mixedPayload.targets[0].path === realFixture,
+    );
+
+    // 4. Remembered command trust never becomes filesystem authority.
+    guard.addTrust(tempHome, twoTargetCmd.command);
+    const trustedSelBefore = selections.length;
+    nextSelection = "Cancel";
+    const trustedRes = await toolCall("bash", { command: twoTargetCmd.command }, homeCtx);
+    const trustedPrompt = selections[trustedSelBefore];
+    check(
+      "CLI-133: remembered command trust still asks solely for missing folder access and defaults to Cancel",
+      trustedRes?.block === true &&
+        /Missing folder access for approved deletion/.test(trustedPrompt?.title ?? "") &&
+        trustedPrompt?.options?.[0] === "Cancel" &&
+        !trustedPrompt?.options?.some((opt) => /always/i.test(opt)),
+    );
+    guard.clearTrust(tempHome);
+
+    // 5. Cloud/shared locations, protected ancestors, symlinks, and wildcards outside writable roots refuse before launch.
+    const selBlocked = selections.length;
+    const cloudRes = await toolCall("bash", { command: `rm -rf ${fixtureDir} ${cloudDir}` }, homeCtx);
+    check(
+      "CLI-133: mixed cache + cloud path refuses before prompting or launching",
+      cloudRes?.block === true &&
+        /cloud or shared/i.test(cloudRes.reason) &&
+        /sync status/i.test(cloudRes.reason) &&
+        selections.length === selBlocked,
+    );
+    const protectedRes = await toolCall("bash", { command: `rm -rf ${join(tempHome, "Library")}` }, homeCtx);
+    check(
+      "CLI-133: directory containing protected LaunchAgents refuses before launch",
+      protectedRes?.block === true && /protected/i.test(protectedRes.reason) && selections.length === selBlocked,
+    );
+    const symlinkRes = await toolCall("bash", { command: `rm -rf ${linkToThird}` }, homeCtx);
+    check(
+      "CLI-133: symlink delete target refuses before granting destination access",
+      symlinkRes?.block === true && /symlink/i.test(symlinkRes.reason) && selections.length === selBlocked,
+    );
+    const wildcardRes = await toolCall("bash", { command: `rm -rf ${cachesDir}/*` }, homeCtx);
+    check(
+      "CLI-133: wildcard delete outside writable roots refuses before launch",
+      wildcardRes?.block === true && /dynamic or wildcard/i.test(wildcardRes.reason) && selections.length === selBlocked,
+    );
+
+    // 6. Single-file save from HOME offers file-only access and never grants all of HOME.
+    const homeNote = join(tempHome, "notes.txt");
+    const homeOther = join(tempHome, "other.txt");
+    const homeWriteSel = selections.length;
+    nextSelection = "Yes, allow it";
+    const homeWriteRes = await toolCall("write", { path: "notes.txt", content: "note\n" }, homeCtx);
+    const homeWritePrompt = selections[homeWriteSel];
+    check(
+      "CLI-133: single-file save from HOME offers file-only access without granting HOME or siblings",
+      homeWriteRes === undefined &&
+        /one file/i.test(homeWritePrompt?.title ?? "") &&
+        toolDefinitions.vinciSandboxWriteGranted(tempHome, homeNote) &&
+        !toolDefinitions.vinciSandboxWriteGranted(tempHome, tempHome) &&
+        !toolDefinitions.vinciSandboxWriteGranted(tempHome, homeOther),
+    );
+    for (const handler of handlers.session_start) await handler({}, homeCtx);
+
+    // 7. tool_result uses structured sandboxDenied / sandboxDenialReason, never stderr alone.
+    const toolResultHandler = handlers.tool_result?.[0];
+    const startupNote = await toolResultHandler(
+      { toolName: "bash", isError: true, content: [{ type: "text", text: "exit 1" }], details: { sandboxDenied: true, sandboxDenialReason: "startup" } },
+      homeCtx,
+    );
+    const invalidGrantNote = await toolResultHandler(
+      { toolName: "bash", isError: true, content: [{ type: "text", text: "grant expired" }], details: { sandboxDenied: true, sandboxDenialReason: "grant-invalid" } },
+      homeCtx,
+    );
+    const policyNote = await toolResultHandler(
+      { toolName: "bash", isError: true, content: [{ type: "text", text: "Operation not permitted" }], details: { sandboxDenied: true, sandboxDenialReason: "policy" } },
+      homeCtx,
+    );
+    const hostPermNote = await toolResultHandler(
+      { toolName: "bash", isError: true, content: [{ type: "text", text: "rm: /x: Operation not permitted" }], details: { sandboxDenied: false } },
+      homeCtx,
+    );
+    check(
+      "CLI-133: tool_result distinguishes startup, invalid grant, policy denial, and host permission errors",
+      /failed to start.*did not start/i.test(startupNote?.content?.at(-1)?.text ?? "") &&
+        /grant could not be verified.*did not start/i.test(invalidGrantNote?.content?.at(-1)?.text ?? "") &&
+        /command started and the OS sandbox denied/i.test(policyNote?.content?.at(-1)?.text ?? "") &&
+        /host OS or application permissions.*Widening Vinci folder grants will not fix it/i.test(hostPermNote?.content?.at(-1)?.text ?? ""),
+    );
+
+    // 8. vinci-render categories match structured denial reasons distinctly.
+    const renderLoader = createJiti(import.meta.url, {
+      moduleCache: false,
+      tryNative: false,
+      alias: {
+        "@earendil-works/pi-coding-agent": resolve(here, "../../packages/coding-agent/dist/index.js"),
+        "@earendil-works/pi-tui": resolve(here, "../../packages/tui/dist/index.js"),
+      },
+    });
+    const renderMod = await renderLoader.import(resolve(here, "../extensions/vinci-render.ts"), { default: false });
+    check(
+      "CLI-133: vinci-render distinguishes sandbox startup failed, access grant invalidated, sandbox denied, and permission denied",
+      renderMod.bashFailureCategory({ details: { sandboxDenied: true, sandboxDenialReason: "startup" } }, "exit 71") === "sandbox startup failed" &&
+        renderMod.bashFailureCategory({ details: { sandboxDenied: true, sandboxDenialReason: "grant-invalid" } }, "invalid") === "access grant invalidated" &&
+        renderMod.bashFailureCategory({ details: { sandboxDenied: true, sandboxDenialReason: "policy" } }, "Operation not permitted") === "sandbox denied" &&
+        renderMod.bashFailureCategory({ details: { sandboxDenied: false } }, "rm: x: Operation not permitted") === "permission denied",
+    );
+  } finally {
+    if (originalHome === undefined) delete process.env.HOME;
+    else process.env.HOME = originalHome;
+    if (originalVinciCode === undefined) delete process.env.VINCI_CODE;
+    else process.env.VINCI_CODE = originalVinciCode;
+    if (originalNoSandbox === undefined) delete process.env.VINCI_NO_SANDBOX;
+    else process.env.VINCI_NO_SANDBOX = originalNoSandbox;
+  }
+  }
 } finally {
   if (originalVinciHome === undefined) delete process.env.VINCI_HOME;
   else process.env.VINCI_HOME = originalVinciHome;

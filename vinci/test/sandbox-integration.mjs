@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHmac } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmdirSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -148,4 +148,118 @@ const cloudCommand = `printf 'operational fixture' > ${sq(join(cloud, "active_co
 await assert.rejects(bash(cloudCommand));
 await bash(grant(cloudCommand, ["gcloud", "network"]));
 check("a signed cloud configuration scope preserves operational writes without a default root", readFileSync(join(cloud, "active_config"), "utf8") === "operational fixture" && !sbx.vinciWritableRoots(cwd).includes(cloud));
+
+// CLI-133: native one-time folder access grant verification (disposable fixtures only, zero real caches/cloud data).
+{
+  const caches = join(home, "Library", "Caches");
+  const fixture = join(caches, "Fixture");
+  const siblingCache = join(caches, "Sibling");
+  const thirdCache = join(caches, "Third");
+  mkdirSync(join(fixture, "nested"), { recursive: true });
+  mkdirSync(siblingCache, { recursive: true });
+  mkdirSync(thirdCache, { recursive: true });
+  writeFileSync(join(fixture, "nested", "a.tmp"), "a");
+  writeFileSync(join(siblingCache, "b.tmp"), "b");
+  writeFileSync(join(thirdCache, "keep.tmp"), "keep");
+  const homeBash = (command) => tools.createBashToolDefinition(home).execute("cli133-fixture", { command, timeout: 5 });
+  const rmCmd = `rm -rf ${sq(fixture)} ${sq(siblingCache)}`;
+  const t1 = sbx.vinciInspectOneTimeWriteTarget(home, fixture);
+  const t2 = sbx.vinciInspectOneTimeWriteTarget(home, siblingCache);
+  assert.equal(t1.status, "ok");
+  assert.equal(t2.status, "ok");
+  const signedRm = sbx.vinciSignOneTimeWriteGrant(rmCmd, home, [t1.target, t2.target]);
+  // Concurrent command with no grant gets zero extra access.
+  const [, concurrentErr] = await Promise.all([
+    homeBash(signedRm),
+    homeBash(`touch ${sq(join(thirdCache, "concurrent"))}`).then(() => null, (err) => err),
+  ]);
+  check(
+    "CLI-133: combined one-time grant deletes only the two approved fixtures, leaves Third intact, and denies concurrent sibling writes",
+    !existsSync(fixture) &&
+      !existsSync(siblingCache) &&
+      readFileSync(join(thirdCache, "keep.tmp"), "utf8") === "keep" &&
+      concurrentErr !== null &&
+      !existsSync(join(thirdCache, "concurrent")) &&
+      !sbx.vinciWritableRoots(home).includes(fixture) &&
+      !sbx.vinciWritableRoots(home).includes(siblingCache),
+  );
+  // Next command has no lingering access.
+  mkdirSync(fixture, { recursive: true });
+  await assert.rejects(homeBash(`touch ${sq(join(fixture, "after"))}`));
+  check("CLI-133: next command receives no lingering write access to the previously approved folder", !existsSync(join(fixture, "after")));
+  // Replaying the consumed grant fails closed with grant-invalid and zero execution.
+  let replayErr;
+  await assert.rejects(homeBash(signedRm), (err) => { replayErr = err; return true; });
+  check(
+    "CLI-133: replaying a consumed one-time write grant fails closed before launch",
+    replayErr?.details?.sandboxDenied === true && replayErr?.details?.sandboxDenialReason === "grant-invalid" && existsSync(fixture),
+  );
+  // Tampered command body fails closed.
+  const f3 = sbx.vinciInspectOneTimeWriteTarget(home, fixture);
+  assert.equal(f3.status, "ok");
+  const signedForFixture = sbx.vinciSignOneTimeWriteGrant(`rm -rf ${sq(fixture)}`, home, [f3.target]);
+  const tamperedHeader = signedForFixture.split("\n")[0];
+  let tamperErr;
+  await assert.rejects(homeBash(`${tamperedHeader}\nrm -rf ${sq(thirdCache)}`), (err) => { tamperErr = err; return true; });
+  check(
+    "CLI-133: tampered command with valid write-grant header fails closed and leaves Third intact",
+    tamperErr?.details?.sandboxDenied === true && tamperErr?.details?.sandboxDenialReason === "grant-invalid" && existsSync(thirdCache),
+  );
+  // Swapping an approved target with a symlink before launch fails closed without deleting the link destination.
+  const swapTarget = join(caches, "SwapTarget");
+  mkdirSync(swapTarget, { recursive: true });
+  const swapCheck = sbx.vinciInspectOneTimeWriteTarget(home, swapTarget);
+  assert.equal(swapCheck.status, "ok");
+  const signedSwap = sbx.vinciSignOneTimeWriteGrant(`rm -rf ${sq(swapTarget)}`, home, [swapCheck.target]);
+  rmdirSync(swapTarget);
+  symlinkSync(thirdCache, swapTarget);
+  let swapErr;
+  await assert.rejects(homeBash(signedSwap), (err) => { swapErr = err; return true; });
+  check(
+    "CLI-133: target swapped to a symlink after approval fails closed before launch",
+    swapErr?.details?.sandboxDenied === true && swapErr?.details?.sandboxDenialReason === "grant-invalid" && existsSync(thirdCache) && lstatSync(swapTarget).isSymbolicLink(),
+  );
+  // Session reset invalidates an unused signed grant.
+  const unusedCheck = sbx.vinciInspectOneTimeWriteTarget(home, fixture);
+  assert.equal(unusedCheck.status, "ok");
+  const unusedGrant = sbx.vinciSignOneTimeWriteGrant(`rm -rf ${sq(fixture)}`, home, [unusedCheck.target]);
+  sbx.vinciResetSandboxPermissions();
+  let resetErr;
+  await assert.rejects(homeBash(unusedGrant), (err) => { resetErr = err; return true; });
+  check(
+    "CLI-133: session reset invalidates an unused signed write grant before launch",
+    resetErr?.details?.sandboxDenied === true && resetErr?.details?.sandboxDenialReason === "grant-invalid" && existsSync(fixture),
+  );
+  // Host permission denial inside an approved folder (macOS Seatbelt: sandboxDenied === false).
+  if (process.platform === "darwin") {
+    const lockedDir = join(caches, "HostLocked");
+    mkdirSync(lockedDir, { recursive: true });
+    writeFileSync(join(lockedDir, "locked.txt"), "keep");
+    chmodSync(lockedDir, 0o555);
+    try {
+      const lockedCheck = sbx.vinciInspectOneTimeWriteTarget(home, lockedDir);
+      assert.equal(lockedCheck.status, "ok");
+      const lockedGrant = sbx.vinciSignOneTimeWriteGrant(`rm -f ${sq(join(lockedDir, "locked.txt"))}`, home, [lockedCheck.target]);
+      let hostErr;
+      await assert.rejects(homeBash(lockedGrant), (err) => { hostErr = err; return true; });
+      check(
+        "CLI-133: host permission error inside a granted folder reports sandboxDenied=false",
+        hostErr?.details?.sandboxDenied === false && existsSync(join(lockedDir, "locked.txt")),
+      );
+    } finally {
+      chmodSync(lockedDir, 0o755);
+    }
+  }
+  // Single-file grant in HOME writes only the granted file and leaves siblings denied.
+  const homeSingle = join(home, "single-note.txt");
+  const homeSiblingFile = join(home, "sibling-note.txt");
+  sbx.vinciGrantWriteFile(home, homeSingle);
+  await tools.createWriteToolDefinition(home).execute("cli133-single-write", { path: "single-note.txt", content: "only-one" });
+  await assert.rejects(tools.createWriteToolDefinition(home).execute("cli133-sibling-write", { path: "sibling-note.txt", content: "nope" }), /scoped sandbox/);
+  check(
+    "CLI-133: HOME single-file grant allows only that file and leaves siblings protected",
+    readFileSync(homeSingle, "utf8") === "only-one" && !existsSync(homeSiblingFile),
+  );
+  sbx.vinciResetSandboxPermissions();
+}
 console.log(`sandbox-integration: ${pass}/${pass} checks passed on ${process.platform}; Linux runtime evidence requires a Linux run.`);
