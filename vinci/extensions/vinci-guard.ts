@@ -16,11 +16,15 @@ import {
   type ExtensionAPI,
   type ExtensionContext,
   getAgentDir,
+  type VinciOneTimeWriteTarget,
   vinciGrantWriteDirectory,
   vinciGrantWriteFile,
+  vinciInspectOneTimeWriteTarget,
+  vinciIsCloudOrSharedPath,
   vinciResetSandboxPermissions,
   vinciSandboxWriteGranted,
   vinciSensitiveNoWrite,
+  vinciSignOneTimeWriteGrant,
   vinciWritableRoots,
 } from "@earendil-works/pi-coding-agent";
 import { recordVinciConfirmationGate, recordVinciDeclinedAction, sendVinciControl, vinciDeclinedNotice } from "./lib/control.ts";
@@ -2726,6 +2730,289 @@ export function isFalseGreenTestChange(path: string, proposedContent: string): b
   return false;
 }
 
+function formatDisplayTarget(target: string): string {
+  const home = resolve(homedir());
+  let realHome = home;
+  try {
+    realHome = realpathSync.native(home);
+  } catch {
+    /* keep resolved home */
+  }
+  let shown = target;
+  for (const prefix of [realHome, home]) {
+    if (shown === prefix) {
+      shown = "~";
+      break;
+    }
+    if (shown.startsWith(prefix + sep)) {
+      shown = `~/${shown.slice(prefix.length + 1)}`;
+      break;
+    }
+  }
+  return redactSecrets(shown);
+}
+
+function hasNonSequentialControlOp(command: string): boolean {
+  let quote: "'" | '"' | "`" | null = null;
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i];
+    if (quote) {
+      if (quote !== "'" && ch === "\\" && i + 1 < command.length) {
+        i++;
+      } else if (quote === '"' && (ch === "`" || (ch === "$" && command[i + 1] === "("))) {
+        return true;
+      } else if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === "\\") {
+      i++;
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === "`") {
+      if (ch === "`") return true;
+      quote = ch;
+      continue;
+    }
+    if (ch === "|") return true;
+    if (ch === "&") {
+      if (command[i + 1] === "&") {
+        i++;
+        continue;
+      }
+      return true;
+    }
+    if (ch === "(" || ch === ")") return true;
+    if (ch === "$" && command[i + 1] === "(") return true;
+  }
+  return false;
+}
+
+function expandLeadingHome(raw: string, allowHomeExpand: boolean): string | null {
+  if (raw === "~" || raw === "$HOME" || raw === "${HOME}") return allowHomeExpand ? homedir() : null;
+  if (raw.startsWith("~/")) return allowHomeExpand ? `${homedir()}${sep}${raw.slice(2)}` : null;
+  if (raw.startsWith("$HOME/")) return allowHomeExpand ? `${homedir()}${sep}${raw.slice(6)}` : null;
+  if (raw.startsWith("${HOME}/")) return allowHomeExpand ? `${homedir()}${sep}${raw.slice(8)}` : null;
+  if (raw.startsWith("~")) return null;
+  return raw;
+}
+
+function hasDynamicShellChars(expanded: string): boolean {
+  return /[$*?[\]{}`]/.test(expanded);
+}
+
+type RmTargetEntry = {
+  displayPath: string;
+  status: "writable" | "needs-grant" | "missing" | "cloud" | "protected" | "symlink" | "ambiguous";
+  target?: VinciOneTimeWriteTarget;
+  reason?: string;
+};
+
+type RmTargetAnalysis = {
+  targets: RmTargetEntry[];
+  ambiguousOutside?: string;
+  unresolvedDynamicTargets: string[];
+};
+
+function staticPrefixBeforeDynamic(raw: string, allowHomeExpand: boolean): string | null {
+  const expanded = expandLeadingHome(raw, allowHomeExpand);
+  if (expanded === null) return null;
+  const idx = expanded.search(/[$*?[\]{}`]/);
+  if (idx === -1) return expanded;
+  const prefix = expanded.slice(0, idx);
+  const lastSep = prefix.lastIndexOf(sep);
+  if (lastSep <= 0) return null;
+  return prefix.slice(0, lastSep);
+}
+
+function inspectRecursiveForceRmTargets(command: string, cwd: string): RmTargetAnalysis | null {
+  const invocations = recursiveForceRmTargets(command);
+  if (invocations.length === 0) return null;
+  const tokens = shellWriteTokens(command, 0);
+  if (!tokens.ok) {
+    return {
+      targets: [],
+      ambiguousOutside: "The delete command could not be parsed cleanly enough to grant folder access.",
+      unresolvedDynamicTargets: [],
+    };
+  }
+  const hasHomeOverride = tokens.commands.some((part) =>
+    part.words.some((word) => /^HOME=/.test(word)),
+  );
+  const allowHomeExpand = !hasHomeOverride;
+  const nonSequential =
+    hasNonSequentialControlOp(command) ||
+    tokens.commands.some(
+      (part) =>
+        part.nested.length > 0 ||
+        /^(?:if|then|elif|else|fi|for|while|until|case|esac|select|coproc|function|exec|eval)$/i.test(part.words[0] ?? ""),
+    );
+  const targets: RmTargetEntry[] = [];
+  const unresolvedDynamicTargets: string[] = [];
+  let effectiveCwd = consumerWritePath(cwd, cwd) ?? resolve(cwd);
+  let cwdAmbiguous = nonSequential;
+  let ambiguousOutside: string | undefined;
+
+  for (const part of tokens.commands) {
+    const words = unwrapExecutableWords(part.words);
+    if (words === null) {
+      cwdAmbiguous = true;
+      continue;
+    }
+    const head = (words[0]?.split("/").pop() ?? "").toLowerCase();
+    if (head === "cd") {
+      if (words.length !== 2 || words[1] === "-" || hasDynamicShellChars(expandLeadingHome(words[1], allowHomeExpand) ?? "$")) {
+        cwdAmbiguous = true;
+        continue;
+      }
+      const nextRaw = expandLeadingHome(words[1], allowHomeExpand);
+      if (!nextRaw) {
+        cwdAmbiguous = true;
+        continue;
+      }
+      const nextResolved = consumerWritePath(nextRaw, effectiveCwd);
+      if (!nextResolved) {
+        cwdAmbiguous = true;
+        continue;
+      }
+      effectiveCwd = nextResolved;
+      continue;
+    }
+    if (head !== "rm") continue;
+    const localInvocations: string[][] = [];
+    extractRmTargetsFromWords(part.words, localInvocations);
+    for (const rawTargets of localInvocations) {
+      for (const raw of rawTargets) {
+        if (!raw) continue;
+        const expanded = expandLeadingHome(raw, allowHomeExpand);
+        if (expanded === null || hasDynamicShellChars(expanded)) {
+          unresolvedDynamicTargets.push(formatDisplayTarget(raw));
+          const prefix = staticPrefixBeforeDynamic(raw, allowHomeExpand);
+          if (prefix) {
+            const absPrefix = isAbsolute(prefix) ? prefix : `${effectiveCwd}${sep}${prefix}`;
+            const check = vinciInspectOneTimeWriteTarget(cwd, absPrefix);
+            if (check.status === "cloud") {
+              targets.push({ displayPath: formatDisplayTarget(check.canonical), status: "cloud" });
+            } else if (check.status === "protected") {
+              targets.push({ displayPath: formatDisplayTarget(check.canonical), status: "protected" });
+            } else if (check.status === "symlink") {
+              targets.push({ displayPath: formatDisplayTarget(resolve(absPrefix)), status: "symlink" });
+            } else if (check.status === "ok" && !vinciSandboxWriteGranted(cwd, check.target.path)) {
+              ambiguousOutside = `Cannot grant folder access for dynamic or wildcard target "${formatDisplayTarget(raw)}". Name the exact folders or run a read-only preview first.`;
+            }
+          }
+          continue;
+        }
+        const candidate = isAbsolute(expanded) ? expanded : `${effectiveCwd}${sep}${expanded}`;
+        if (cwdAmbiguous && !isAbsolute(expanded)) {
+          unresolvedDynamicTargets.push(formatDisplayTarget(raw));
+          // Only fail closed when the relative path cannot be resolved safely inside cwd.
+          const fallbackCheck = vinciInspectOneTimeWriteTarget(cwd, `${cwd}${sep}${expanded}`);
+          if (fallbackCheck.status === "cloud" || fallbackCheck.status === "protected") {
+            targets.push({ displayPath: formatDisplayTarget(fallbackCheck.canonical), status: fallbackCheck.status });
+          } else if (fallbackCheck.status === "symlink") {
+            targets.push({ displayPath: formatDisplayTarget(resolve(`${cwd}${sep}${expanded}`)), status: "symlink" });
+          } else if (fallbackCheck.status === "ok" && !vinciSandboxWriteGranted(cwd, fallbackCheck.target.path)) {
+            ambiguousOutside = `Cannot safely verify the working directory for "${formatDisplayTarget(raw)}". Run the deletion as a separate direct command with explicit paths.`;
+          }
+          continue;
+        }
+        const check = vinciInspectOneTimeWriteTarget(cwd, candidate);
+        if (check.status === "missing") {
+          const lexical = resolve(candidate);
+          if (vinciIsCloudOrSharedPath(expanded) || vinciIsCloudOrSharedPath(lexical)) {
+            targets.push({ displayPath: formatDisplayTarget(lexical), status: "cloud" });
+          } else {
+            targets.push({
+              displayPath: formatDisplayTarget(lexical),
+              status: "missing",
+            });
+          }
+        } else if (check.status === "symlink") {
+          targets.push({ displayPath: formatDisplayTarget(resolve(candidate)), status: "symlink" });
+        } else if (check.status === "cloud") {
+          targets.push({ displayPath: formatDisplayTarget(check.canonical), status: "cloud" });
+        } else if (check.status === "protected") {
+          targets.push({ displayPath: formatDisplayTarget(check.canonical), status: "protected" });
+        } else if (check.status === "ambiguous") {
+          targets.push({ displayPath: formatDisplayTarget(resolve(candidate)), status: "ambiguous", reason: check.reason });
+        } else if (vinciSandboxWriteGranted(cwd, check.target.path)) {
+          targets.push({ displayPath: formatDisplayTarget(check.target.path), status: "writable", target: check.target });
+        } else {
+          targets.push({ displayPath: formatDisplayTarget(check.target.path), status: "needs-grant", target: check.target });
+        }
+      }
+    }
+  }
+  return { targets, ambiguousOutside, unresolvedDynamicTargets };
+}
+
+async function confirmRmWithFolderAccess(
+  ctx: ExtensionContext,
+  targets: RmTargetEntry[],
+  displayCommand: string,
+  alreadyTrusted: boolean,
+  extraDangerWhy?: string,
+): Promise<boolean> {
+  const grantTargets = targets.filter((entry) => entry.status === "needs-grant");
+  const allDirs = grantTargets.every((entry) => entry.target?.kind === "dir");
+  const allFiles = grantTargets.every((entry) => entry.target?.kind === "file");
+  const noun = allDirs
+    ? grantTargets.length === 1
+      ? "folder"
+      : `${grantTargets.length} folders`
+    : allFiles
+      ? grantTargets.length === 1
+        ? "file"
+        : `${grantTargets.length} files`
+      : grantTargets.length === 1
+        ? "item"
+        : `${grantTargets.length} items`;
+  const title = alreadyTrusted
+    ? "Missing folder access for approved deletion"
+    : allFiles
+      ? `Delete ${grantTargets.length === 1 ? "this file" : `these ${noun}`}?`
+      : `Delete ${grantTargets.length === 1 ? "this" : "these"} ${noun} and everything inside ${grantTargets.length === 1 ? "it" : "them"}?`;
+  const lines = targets.map((entry) => {
+    const tag =
+      entry.status === "writable"
+        ? " (already writable)"
+        : entry.status === "missing"
+          ? " (not found)"
+          : " (needs one-time write access)";
+    return `  ${entry.displayPath}${tag}`;
+  });
+  const intro = alreadyTrusted
+    ? "This exact command is already allowed in this project, but command approval does not grant folder access.\n\n"
+    : "";
+  const extra = extraDangerWhy ? `\nThis command also includes another risky action (${extraDangerWhy}).` : "";
+  const detail =
+    `${intro}${lines.join("\n")}\n\n` +
+    `Vinci needs write access to ${grantTargets.length === 1 ? "the marked item" : `the ${grantTargets.length} marked items`} for this command only. ` +
+    `This deletion skips Trash. Cloud and shared locations are excluded. Permanent approval is not offered.${extra}`;
+  const CANCEL = "Cancel";
+  const SHOW = "Show command";
+  const ALLOW = "Allow once and delete";
+  let shownCommand = false;
+  for (;;) {
+    const promptBody = shownCommand
+      ? `${title}\n\n${detail}\n\nCommand:\n  ${redactSecrets(displayCommand)}`
+      : `${title}\n\n${detail}`;
+    const options = shownCommand ? [CANCEL, ALLOW] : [CANCEL, SHOW, ALLOW];
+    const choice = await ctx.ui.select(promptBody, options, { vinciReviewContext: true });
+    if (choice === SHOW && !shownCommand) {
+      shownCommand = true;
+      continue;
+    }
+    if (choice === CANCEL) {
+      recordVinciDeclinedAction("deleting these items", redactSecrets(displayCommand));
+      return false;
+    }
+    return choice === ALLOW;
+  }
+}
+
 export default function (pi: ExtensionAPI) {
   let latestUserRequest = "";
   let gitCheckpointApproved = false;
@@ -2867,34 +3154,55 @@ export default function (pi: ExtensionAPI) {
     }
   });
 
-  // Diagnostic-only guidance. Permission text does not prove a sandbox denial or an outside-project
-  // write. Keep raw evidence first and unchanged; verification consumers must not depend on this hint.
+  // Structured sandbox evidence beats stderr heuristics; fall back cautiously when unavailable.
   pi.on("tool_result", async (event) => {
     if (event.toolName !== "bash" || !event.isError) return;
     if (process.env.VINCI_CODE !== "1" || process.env.VINCI_NO_SANDBOX === "1") return;
-    // Bash puts its output/error in the first block; later blocks may be another extension's advice.
-    const raw = event.content[0];
-    if (raw?.type !== "text") return;
-    const lines = raw.text.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
-    const diagnostics = lines.filter((line) => !/^Command exited with code \d+$/.test(line));
-    const startup = /^(?:bwrap:\s*(?:(?:loopback:\s*)?Failed to create NETLINK_ROUTE socket:|Creating new namespace failed:|Can't create network socket:|No permissions to create new namespace\b)|sandbox-exec:\s*sandbox_apply:)/i;
+    const details = event.details as { sandboxDenied?: unknown; sandboxDenialReason?: unknown } | undefined;
     let note: string;
-    if (diagnostics.length > 0 && diagnostics.every((line) => startup.test(line))) {
+    if (details?.sandboxDenied === true && details.sandboxDenialReason === "grant-invalid") {
       note =
-        "This output looks like an OS sandbox startup failure. If it came from the sandbox backend, " +
-        "the requested command may not have started; it is not evidence that the test itself failed. " +
-        "Ask the host/container administrator to check sandbox prerequisites, keeping the sandbox enabled.";
+        "The approved one-time folder access grant could not be verified before launch, so the command did not start. " +
+        "Inspect the target paths and request fresh approval inside Vinci; do not write a Terminal script to bypass Vinci.";
+    } else if (details?.sandboxDenied === true && details.sandboxDenialReason === "startup") {
+      note =
+        "The OS sandbox failed to start, so the requested command did not start; it is not evidence that the operation itself failed. " +
+        "Ask the host/container administrator to check sandbox prerequisites while keeping confinement enabled.";
+    } else if (details?.sandboxDenied === true && details.sandboxDenialReason === "policy") {
+      note =
+        "The command started and the OS sandbox denied an operation. Check which path or capability was missing " +
+        "(write scope, protected path, or network). Do not claim approval cannot help, and do not write a Terminal script to run denied destructive cleanup outside Vinci. " +
+        "If a destructive command ran, verify each target before proposing any further action.";
     } else {
-      const permission = /^(?:Error:\s*)?(?:EACCES\b|EPERM\b|EROFS\b|operation not permitted\b|permission denied\b|read-only file system\b)|^(?:connect|listen|bind)\s+(?:EACCES|EPERM)\b|^(?:cat|touch|mkdir|cp|mv|rm|rmdir|bash|sh|zsh|dash):.*(?:permission denied|operation not permitted|read-only file system)/i;
-      const denied = diagnostics.filter((line) => permission.test(line));
-      if (denied.length === 0) return;
-      // A shell prefix alone is not filesystem evidence: connect, /dev/tcp, and kill can fail too.
-      const filesystem = /read-only file system|\b(?:EACCES|EPERM|EROFS)\b.*,\s*(?:open|mkdir|scandir|readdir|unlink|rename|rmdir|chmod|stat|lstat)\b|^(?:cat|touch|mkdir|cp|mv|rm|rmdir):/i;
-      note = denied.some((line) => filesystem.test(line))
-        ? "The output reports a filesystem access denial. Check the reported path, its permissions, and mount policy. " +
-          "This text alone does not establish that Vinci caused the denial or that the command wrote outside the project."
-        : "The output contains a permission-related error. This text alone does not establish whether it came from " +
-          "filesystem access, network/IPC, application code, or sandbox setup. Inspect the original diagnostic before choosing a remedy.";
+      // Bash puts its output/error in the first block; later blocks may be another extension's advice.
+      const raw = event.content[0];
+      if (raw?.type !== "text") return;
+      const lines = raw.text.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+      const diagnostics = lines.filter((line) => !/^Command exited with code \d+$/.test(line));
+      const startup = /^(?:bwrap:\s*(?:(?:loopback:\s*)?Failed to create NETLINK_ROUTE socket:|Creating new namespace failed:|Can't create network socket:|No permissions to create new namespace\b)|sandbox-exec:\s*sandbox_apply:)/i;
+      if (diagnostics.length > 0 && diagnostics.every((line) => startup.test(line))) {
+        note =
+          "This output looks like an OS sandbox startup failure. If it came from the sandbox backend, " +
+          "the requested command may not have started; it is not evidence that the test itself failed. " +
+          "Ask the host/container administrator to check sandbox prerequisites, keeping the sandbox enabled.";
+      } else {
+        const permission = /^(?:Error:\s*)?(?:EACCES\b|EPERM\b|EROFS\b|operation not permitted\b|permission denied\b|read-only file system\b)|^(?:connect|listen|bind)\s+(?:EACCES|EPERM)\b|^(?:cat|touch|mkdir|cp|mv|rm|rmdir|bash|sh|zsh|dash):.*(?:permission denied|operation not permitted|read-only file system)/i;
+        const denied = diagnostics.filter((line) => permission.test(line));
+        if (denied.length === 0) return;
+        if (details?.sandboxDenied === false) {
+          note =
+            "The command started and the OS sandbox did not block it; this permission error came from the host OS or application permissions. " +
+            "Widening Vinci folder grants will not fix it. Verify each target before proposing any further action, and do not blindly retry a destructive command.";
+        } else {
+          // A shell prefix alone is not filesystem evidence: connect, /dev/tcp, and kill can fail too.
+          const filesystem = /read-only file system|\b(?:EACCES|EPERM|EROFS)\b.*,\s*(?:open|mkdir|scandir|readdir|unlink|rename|rmdir|chmod|stat|lstat)\b|^(?:cat|touch|mkdir|cp|mv|rm|rmdir):/i;
+          note = denied.some((line) => filesystem.test(line))
+            ? "The output reports a filesystem access denial. Check the reported path, its permissions, and mount policy. " +
+              "This text alone does not establish that Vinci caused the denial or that the command wrote outside the project."
+            : "The output contains a permission-related error. This text alone does not establish whether it came from " +
+              "filesystem access, network/IPC, application code, or sandbox setup. Inspect the original diagnostic before choosing a remedy.";
+        }
+      }
     }
     return {
       content: [...event.content, { type: "text", text: `\n\n[Vinci safety note: ${note} Do not blindly retry the same command.]` }],
@@ -2950,17 +3258,36 @@ export default function (pi: ExtensionAPI) {
       "finish here (a real limitation, not just a masked value): do NOT retry it blindly, and do NOT edit " +
       "files to work around it. Say plainly what's blocked and why, give the user the EXACT single command " +
       "to run in their own terminal, and say what output to expect — then continue with everything else " +
-      "you CAN do. One clean handoff of the irreducible step, not a struggle.",
+      "you CAN do. One clean handoff of the irreducible step, not a struggle. " +
+      "Never turn a denied or failed destructive operation into a Terminal script to run outside Vinci, " +
+      "and never claim cloud or synced files are safe to delete without verifying sync status, ownership, and intended effect. " +
+      "If a destructive command ran and failed, verify each target before proposing any further action.",
   }));
 
   pi.on("tool_call", async (event, ctx) => {
     // --- Shell commands: block catastrophic, confirm dangerous. ---
     if (event.toolName === "bash") {
       const pendingGrants: string[] = [];
+      let pendingOneTimeWriteTargets: VinciOneTimeWriteTarget[] = [];
       let pendingBuildNetworkGrant = false;
       // [vinci] #198, #199, #235: persist invocation-local grants only when the handler allows the call,
       // and confirm only after writing succeeds (warn on failure).
-      const commitPendingGrants = (): undefined => {
+      const commitPendingGrants = (): { block: true; reason: string } | undefined => {
+        if (pendingOneTimeWriteTargets.length > 0) {
+          try {
+            const currentCommand = String((event.input as { command?: unknown }).command ?? cmd);
+            (event.input as { command?: unknown }).command = vinciSignOneTimeWriteGrant(
+              currentCommand,
+              ctx.cwd,
+              pendingOneTimeWriteTargets,
+            );
+          } catch (error) {
+            return {
+              block: true,
+              reason: `Blocked — ${error instanceof Error ? error.message : String(error)}`,
+            };
+          }
+        }
         if (pendingGrants.length) {
           let savedAll = true;
           for (const command of pendingGrants) {
@@ -3463,12 +3790,89 @@ export default function (pi: ExtensionAPI) {
         // delete them, and there is no version of "the Governor authorized rm -rf" that a run should
         // infer for itself.
         if (!ctx.hasUI) return headlessGate(pi, "dangerous-command", "keep-blocking", why);
-        if (!(await confirmRisky(ctx, "Vinci — confirm a risky command", `This looks destructive (${why}):\n\n  ${displayCommand}\n\nRun it?`, displayCommand, pendingGrants))) {
-          ctx.ui.notify("Command blocked.", "info");
-          return { block: true, reason: "Blocked — the user declined the risky command. Do not retry it or achieve the same effect another way; do what they asked differently, or ask them." };
+        const rmAnalysis = isRecursiveForceRm(riskText) ? inspectRecursiveForceRmTargets(cmd, ctx.cwd) : null;
+        if (rmAnalysis) {
+          const cloudTargets = rmAnalysis.targets.filter((entry) => entry.status === "cloud");
+          if (cloudTargets.length > 0) {
+            return {
+              block: true,
+              reason:
+                `Blocked — nothing was started because cloud or shared locations are kept out of cache cleanup: ${cloudTargets.map((entry) => entry.displayPath).join(", ")}. ` +
+                "Handle them separately only after establishing sync status, ownership, and intended effect. Do not generate a Terminal script to delete them.",
+            };
+          }
+          const protectedTargets = rmAnalysis.targets.filter((entry) => entry.status === "protected");
+          if (protectedTargets.length > 0) {
+            return {
+              block: true,
+              reason:
+                `Blocked — nothing was started because this command targets or contains protected paths: ${protectedTargets.map((entry) => entry.displayPath).join(", ")}. ` +
+                "Choose narrower non-protected targets instead.",
+            };
+          }
+          const symlinkTargets = rmAnalysis.targets.filter((entry) => entry.status === "symlink");
+          if (symlinkTargets.length > 0) {
+            return {
+              block: true,
+              reason:
+                `Blocked — nothing was started because Vinci will not follow symlink delete targets to grant folder access: ${symlinkTargets.map((entry) => entry.displayPath).join(", ")}. ` +
+                "Inspect the link target explicitly before choosing what to delete.",
+            };
+          }
+          const ambiguousTargets = rmAnalysis.targets.filter((entry) => entry.status === "ambiguous");
+          if (ambiguousTargets.length > 0) {
+            return {
+              block: true,
+              reason:
+                `Blocked — nothing was started because these targets could not be verified safely: ${ambiguousTargets.map((entry) => `${entry.displayPath}${entry.reason ? ` (${entry.reason})` : ""}`).join(", ")}.`,
+            };
+          }
+          if (rmAnalysis.ambiguousOutside) {
+            return {
+              block: true,
+              reason: `Blocked — nothing was started. ${rmAnalysis.ambiguousOutside}`,
+            };
+          }
+          const needsGrant = rmAnalysis.targets.filter((entry) => entry.status === "needs-grant" && entry.target);
+          if (needsGrant.length > 0 && rmAnalysis.unresolvedDynamicTargets.length > 0) {
+            return {
+              block: true,
+              reason:
+                `Blocked — nothing was started because this command mixes folder-access targets with unresolved or dynamic targets (${rmAnalysis.unresolvedDynamicTargets.join(", ")}). ` +
+                "Run explicit targets as separate commands so every deletion is shown before approval.",
+            };
+          }
+          if (needsGrant.length > 0) {
+            const alreadyTrusted =
+              pendingGrants.includes(displayCommand.trim()) || isTrusted(ctx.cwd, displayCommand);
+            const ok = await confirmRmWithFolderAccess(
+              ctx,
+              rmAnalysis.targets,
+              displayCommand,
+              alreadyTrusted,
+              danger?.[1] ?? deliveryWhy ?? undefined,
+            );
+            if (!ok) {
+              ctx.ui.notify("Command cancelled — nothing was deleted.", "info");
+              return {
+                block: true,
+                reason:
+                  "Blocked — the user cancelled before execution; nothing ran and no folder access was granted. Do not retry or write a Terminal script to run this deletion outside Vinci.",
+              };
+            }
+            pendingOneTimeWriteTargets = needsGrant.map((entry) => entry.target!);
+            confirmedClasses.add("dangerous");
+            if (!hasMultipleGuardClasses) return commitPendingGrants();
+          }
         }
-        confirmedClasses.add("dangerous");
-        if (!hasMultipleGuardClasses) return commitPendingGrants();
+        if (!confirmedClasses.has("dangerous")) {
+          if (!(await confirmRisky(ctx, "Vinci — confirm a risky command", `This looks destructive (${why}):\n\n  ${displayCommand}\n\nRun it?`, displayCommand, pendingGrants))) {
+            ctx.ui.notify("Command blocked.", "info");
+            return { block: true, reason: "Blocked — the user declined the risky command. Do not retry it or achieve the same effect another way; do what they asked differently, or ask them." };
+          }
+          confirmedClasses.add("dangerous");
+          if (!hasMultipleGuardClasses) return commitPendingGrants();
+        }
       }
 
       // Consequential — reaches the real world / changes your whole computer. Confirm with tailored wording.
@@ -3731,17 +4135,50 @@ export default function (pi: ExtensionAPI) {
         if (!ctx.hasUI)
           return headlessGate(pi, "outside-project-write", "keep-blocking", `change a file outside the project folder (${abs})`);
         const directory = dirname(abs);
-        const ok = await confirmSafely(
-          ctx,
-          "Vinci — work outside this project?",
-          `Vinci wants to change:\n\n  ${abs}\n\nAllow writes in this directory and its descendants for this session?\n\n  ${directory}\n\nIt's working in ${ctx.cwd}. Other directories will still ask. Startup and credential files remain protected; granting HOME includes your personal files.`,
-          abs,
-        );
-        if (!ok) {
-          ctx.ui.notify("Change blocked.", "info");
-          return { block: true, reason: "Blocked — you declined changes outside the project folder." };
+        const broadParent = [
+          sep,
+          consumerWritePath(homedir(), ctx.cwd),
+          consumerWritePath("/Volumes", ctx.cwd),
+          consumerWritePath("/tmp", ctx.cwd),
+          consumerWritePath("/private/tmp", ctx.cwd),
+        ].includes(directory);
+        if (broadParent) {
+          if (
+            process.platform === "linux" &&
+            process.env.VINCI_NO_SANDBOX !== "1" &&
+            !existsSync(abs)
+          ) {
+            return {
+              block: true,
+              reason:
+                `Blocked — Bubblewrap cannot grant file-only access to a new file (${formatDisplayTarget(abs)}) before it exists, and Vinci will not grant all of ${formatDisplayTarget(directory)} for a single file. ` +
+                "Use a project directory or create the empty file first, then retry.",
+            };
+          }
+          const ok = await confirmSafely(
+            ctx,
+            "Vinci — allow editing this one file?",
+            `Vinci wants to change:\n\n  ${abs}\n\nAllow writes to this exact file for this session?\n\nOther files in ${directory} will stay protected.`,
+            abs,
+          );
+          if (!ok) {
+            ctx.ui.notify("Change blocked.", "info");
+            return { block: true, reason: "Blocked — you declined changes outside the project folder." };
+          }
+          vinciGrantWriteFile(ctx.cwd, abs);
+        } else {
+          const ok = await confirmSafely(
+            ctx,
+            "Vinci — work outside this project?",
+            `Vinci wants to change:\n\n  ${abs}\n\nAllow writes in this directory and its descendants for this session?\n\n  ${directory}\n\nIt's working in ${ctx.cwd}. Other directories will still ask. Startup and credential files remain protected; granting HOME includes your personal files.`,
+            abs,
+          );
+          if (!ok) {
+            ctx.ui.notify("Change blocked.", "info");
+            return { block: true, reason: "Blocked — you declined changes outside the project folder." };
+          }
+          vinciGrantWriteDirectory(ctx.cwd, directory);
         }
-        vinciGrantWriteDirectory(ctx.cwd, directory);
       }
 
       const resolvedPolicyPath = abs === projectRoot || abs.startsWith(projectRoot + sep) ? relative(projectRoot, abs) : abs;

@@ -347,14 +347,20 @@ export {
 // [vinci] display-only secret masking, exported so the vinci-render extension can mask expanded tool output.
 export { vinciMaskEnabled, vinciMaskSecrets } from "./core/vinci-mask-secrets.ts";
 export {
+	type VinciOneTimeWriteTarget,
+	type VinciOneTimeWriteTargetCheck,
 	type VinciSandboxDenialReason,
+	VinciSandboxGrantError,
 	type VinciSandboxInvocation,
 	vinciGrantWriteDirectory,
 	vinciGrantWriteFile,
+	vinciInspectOneTimeWriteTarget,
+	vinciIsCloudOrSharedPath,
 	vinciResetSandboxPermissions,
 	vinciSandboxPlan,
 	vinciSandboxWriteGranted,
 	vinciSensitiveNoWrite,
+	vinciSignOneTimeWriteGrant,
 	vinciWritableRoots,
 } from "./core/vinci-sandbox.ts";
 // Main entry point

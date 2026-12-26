@@ -387,13 +387,19 @@ export function bashIntent(command: string): string {
 
 /** Why a guard paused a tool call, in a few words, for the collapsed row; undefined when not guard/sandbox-refused. */
 function guardFailureCategory(result: unknown, text: string): string | undefined {
-  const details = (result as { details?: { vinciBlocked?: unknown; sandboxDenied?: unknown } } | undefined)?.details;
+  const details = (
+    result as { details?: { vinciBlocked?: unknown; sandboxDenied?: unknown; sandboxDenialReason?: unknown } } | undefined
+  )?.details;
   if (details?.vinciBlocked === true) {
     // The interactive row replaces a guard's reason with "Vinci paused this action before it ran. (<category>)".
     const tagged = /^Vinci paused this action before it ran\. \(([^)]+)\)$/.exec(text.trim());
     return tagged?.[1] ?? vinciBlockCategory(text) ?? "paused by guard";
   }
-  if (details?.sandboxDenied === true) return "sandbox denied";
+  if (details?.sandboxDenied === true) {
+    if (details.sandboxDenialReason === "startup") return "sandbox startup failed";
+    if (details.sandboxDenialReason === "grant-invalid") return "access grant invalidated";
+    return "sandbox denied";
+  }
   return undefined;
 }
 

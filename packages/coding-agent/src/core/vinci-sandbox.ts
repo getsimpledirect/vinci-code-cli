@@ -44,7 +44,23 @@ import { normalizePath, resolvePath } from "../utils/paths.ts";
 import { getShellConfig, killProcessTree } from "../utils/shell.ts";
 import { getSandboxRecoveryGuidance } from "./sandbox-guidance.ts";
 
-export type VinciSandboxDenialReason = "policy" | "startup";
+export type VinciSandboxDenialReason = "policy" | "startup" | "grant-invalid";
+
+export class VinciSandboxGrantError extends Error {
+	readonly reason: VinciSandboxDenialReason = "grant-invalid";
+
+	constructor(message: string) {
+		super(message);
+		this.name = "VinciSandboxGrantError";
+	}
+}
+
+export interface VinciOneTimeWriteTarget {
+	path: string;
+	dev: number;
+	ino: number;
+	kind: "dir" | "file";
+}
 
 export interface VinciSandboxInvocation {
 	command: string;
@@ -63,11 +79,256 @@ export function vinciSandboxEnabled(): boolean {
 }
 
 const SECURITY_GRANT = /^# vinci-security-grant:([a-f0-9]{32}):([a-z,]+):([a-f0-9]{64})\n/;
+const WRITE_GRANT_PREFIX = "# vinci-write-grant:";
+const WRITE_GRANT = /^# vinci-write-grant:([a-f0-9]{32}):([A-Za-z0-9_-]+):([a-f0-9]{64})\n/;
 const consumedSecurityGrants = new Set<string>();
 const directoryGrants = new Map<string, Set<string>>();
 const fileGrants = new Map<string, Set<string>>();
 const configuredPathCache = new Map<string, string[]>();
 let privateTemp: string | undefined;
+
+const CLOUD_OR_SHARED_SEGMENT =
+	/(?:^|\/)(?:Google Drive|My Drive|iCloud Drive|OneDrive(?:\s*-\s*[^/]+)?|Dropbox(?:\s*\([^/]+\))?)(?:\/|$)/i;
+const MACOS_CLOUD_CONTAINER = /(?:^|\/)Library\/(?:CloudStorage|Mobile Documents)(?:\/|$)/i;
+
+/** True when a path lies inside a cloud-sync or shared/external volume whose sync state cannot be established locally. */
+export function vinciIsCloudOrSharedPath(path: string): boolean {
+	const normalized = path.replaceAll("\\", "/");
+	return (
+		/^\/Volumes(?:\/|$)/i.test(normalized) ||
+		MACOS_CLOUD_CONTAINER.test(normalized) ||
+		CLOUD_OR_SHARED_SEGMENT.test(normalized)
+	);
+}
+
+function isForbiddenGrantRoot(canonical: string): boolean {
+	return [
+		sep,
+		realOrSelf(homedir()),
+		realOrSelf("/Volumes"),
+		realOrSelf(tmpdir()),
+		realOrSelf("/tmp"),
+		realOrSelf("/private/tmp"),
+	].includes(canonical);
+}
+
+function pathIntersectsProtected(cwd: string, canonical: string, kind: "dir" | "file"): boolean {
+	if (
+		vinciSensitiveNoWrite(cwd).some(
+			(protectedPath) =>
+				canonical === protectedPath ||
+				canonical.startsWith(protectedPath + sep) ||
+				protectedPath.startsWith(canonical + sep),
+		)
+	) {
+		return true;
+	}
+	return kind === "dir" && vinciProtectedAncestorPaths(cwd).includes(canonical);
+}
+
+export type VinciOneTimeWriteTargetCheck =
+	| { status: "ok"; target: VinciOneTimeWriteTarget }
+	| { status: "missing" }
+	| { status: "symlink" }
+	| { status: "cloud"; canonical: string }
+	| { status: "protected"; canonical: string }
+	| { status: "ambiguous"; reason: string };
+
+function stripTrailingSeparators(path: string): string {
+	let trimmed = path;
+	while (trimmed.length > 1 && trimmed.endsWith(sep)) trimmed = trimmed.slice(0, -1);
+	return trimmed;
+}
+
+/** Reject any symlink component on the path (except macOS root-owned /var, /tmp, /etc aliases). */
+function hasDisallowedSymlinkComponent(trimmedAbsolute: string): boolean {
+	const parts = trimmedAbsolute.split(sep).filter(Boolean);
+	let current: string = sep;
+	for (let i = 0; i < parts.length; i++) {
+		const part = parts[i];
+		current = join(current, part);
+		if (process.platform === "darwin" && i === 0 && (part === "var" || part === "tmp" || part === "etc")) {
+			continue;
+		}
+		if (lstatSync(current).isSymbolicLink()) return true;
+	}
+	return false;
+}
+
+/** Inspect and fingerprint a literal path for a single-invocation write grant without granting anything. */
+export function vinciInspectOneTimeWriteTarget(cwd: string, path: string): VinciOneTimeWriteTargetCheck {
+	if (!path || path.includes("\0") || path.includes("\n") || path.includes("\r")) {
+		return { status: "ambiguous", reason: "target path contains unsupported characters" };
+	}
+	const unresolved = stripTrailingSeparators(unresolvedAbsolute(path));
+	if (unresolved.split(sep).includes("..")) {
+		return { status: "ambiguous", reason: "target path contains '..'" };
+	}
+	let lst: ReturnType<typeof lstatSync>;
+	try {
+		lst = lstatSync(unresolved);
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return { status: "missing" };
+		return { status: "ambiguous", reason: "target metadata could not be read" };
+	}
+	try {
+		if (lst.isSymbolicLink() || hasDisallowedSymlinkComponent(unresolved)) return { status: "symlink" };
+	} catch {
+		return { status: "ambiguous", reason: "target parent metadata could not be read" };
+	}
+	const canonical = canonicalWritePath(unresolved);
+	if (!canonical) return { status: "ambiguous", reason: "target path could not be resolved" };
+	const kind = lst.isDirectory() ? "dir" : lst.isFile() ? "file" : null;
+	if (!kind) return { status: "ambiguous", reason: "target is not a regular file or directory" };
+	if (vinciIsCloudOrSharedPath(unresolved) || vinciIsCloudOrSharedPath(canonical)) {
+		return { status: "cloud", canonical };
+	}
+	if (isForbiddenGrantRoot(canonical) || pathIntersectsProtected(cwd, canonical, kind)) {
+		return { status: "protected", canonical };
+	}
+	return { status: "ok", target: { path: canonical, dev: lst.dev, ino: lst.ino, kind } };
+}
+
+function validateOneTimeWriteTarget(cwd: string, target: unknown): VinciOneTimeWriteTarget {
+	if (
+		!target ||
+		typeof target !== "object" ||
+		typeof (target as VinciOneTimeWriteTarget).path !== "string" ||
+		typeof (target as VinciOneTimeWriteTarget).dev !== "number" ||
+		typeof (target as VinciOneTimeWriteTarget).ino !== "number" ||
+		((target as VinciOneTimeWriteTarget).kind !== "dir" && (target as VinciOneTimeWriteTarget).kind !== "file")
+	) {
+		throw new VinciSandboxGrantError(
+			"The one-time folder access grant contained an invalid target entry; nothing was started.",
+		);
+	}
+	const entry = target as VinciOneTimeWriteTarget;
+	if (!isAbsolute(entry.path) || /[\0\r\n]/.test(entry.path)) {
+		throw new VinciSandboxGrantError(
+			"The one-time folder access grant contained an invalid target path; nothing was started.",
+		);
+	}
+	const current = canonicalWritePath(entry.path);
+	if (!current || current !== entry.path) {
+		throw new VinciSandboxGrantError(
+			"An approved target path changed or resolved through a new link before launch; nothing was started.",
+		);
+	}
+	if (vinciIsCloudOrSharedPath(current)) {
+		throw new VinciSandboxGrantError(
+			"Cloud or shared locations cannot use a one-time cache cleanup grant; nothing was started.",
+		);
+	}
+	if (isForbiddenGrantRoot(current) || pathIntersectsProtected(cwd, current, entry.kind)) {
+		throw new VinciSandboxGrantError("An approved target is or contains a protected path; nothing was started.");
+	}
+	let lst: ReturnType<typeof lstatSync>;
+	try {
+		lst = lstatSync(current);
+	} catch {
+		throw new VinciSandboxGrantError(
+			"An approved target disappeared or became unreadable before launch; nothing was started.",
+		);
+	}
+	if (lst.isSymbolicLink()) {
+		throw new VinciSandboxGrantError("An approved target became a symlink before launch; nothing was started.");
+	}
+	const kindMatch = entry.kind === "dir" ? lst.isDirectory() : lst.isFile();
+	if (!kindMatch || lst.dev !== entry.dev || lst.ino !== entry.ino) {
+		throw new VinciSandboxGrantError("An approved target changed on disk after approval; nothing was started.");
+	}
+	return { path: current, dev: lst.dev, ino: lst.ino, kind: entry.kind };
+}
+
+/** Bind a single-use invocation-only write grant to cwd, fingerprinted targets, and exact command text. */
+export function vinciSignOneTimeWriteGrant(
+	command: string,
+	cwd: string,
+	targets: readonly VinciOneTimeWriteTarget[],
+): string {
+	if (targets.length === 0 || targets.length > 32) {
+		throw new VinciSandboxGrantError("One-time folder access grants require 1 to 32 targets.");
+	}
+	const realCwd = realOrSelf(cwd);
+	const validated = targets.map((target) => validateOneTimeWriteTarget(realCwd, target));
+	const sorted = [...validated].sort((a, b) => a.path.localeCompare(b.path));
+	const payloadB64 = Buffer.from(JSON.stringify({ cwd: realCwd, targets: sorted }), "utf8").toString("base64url");
+	process.env.VINCI_SECURITY_NONCE ??= randomBytes(32).toString("hex");
+	const grantId = randomBytes(16).toString("hex");
+	const signature = createHmac("sha256", process.env.VINCI_SECURITY_NONCE)
+		.update(`${realCwd}\0${grantId}\0write\0${payloadB64}\0${command}`)
+		.digest("hex");
+	return `# vinci-write-grant:${grantId}:${payloadB64}:${signature}\n${command}`;
+}
+
+function unwrapWriteGrant(
+	command: string,
+	cwd: string,
+): { command: string; oneTimeWriteRoots: string[]; oneTimeWriteFiles: string[] } {
+	if (!command.startsWith(WRITE_GRANT_PREFIX)) {
+		return { command, oneTimeWriteRoots: [], oneTimeWriteFiles: [] };
+	}
+	const match = command.match(WRITE_GRANT);
+	if (!match) {
+		throw new VinciSandboxGrantError("The one-time folder access grant is malformed; nothing was started.");
+	}
+	const nonce = process.env.VINCI_SECURITY_NONCE;
+	if (!nonce) {
+		throw new VinciSandboxGrantError(
+			"The one-time folder access grant has no active session key; nothing was started.",
+		);
+	}
+	const grantId = match[1];
+	const payloadB64 = match[2];
+	const afterWriteGrant = command.slice(match[0].length);
+	if (consumedSecurityGrants.has(grantId)) {
+		throw new VinciSandboxGrantError(
+			"The one-time folder access grant was already used or revoked; nothing was started.",
+		);
+	}
+	const realCwd = realOrSelf(cwd);
+	const expected = createHmac("sha256", nonce)
+		.update(`${realCwd}\0${grantId}\0write\0${payloadB64}\0${afterWriteGrant}`)
+		.digest("hex");
+	const supplied = Buffer.from(match[3], "hex");
+	if (supplied.length !== expected.length / 2 || !timingSafeEqual(supplied, Buffer.from(expected, "hex"))) {
+		throw new VinciSandboxGrantError(
+			"The one-time folder access grant did not match this command or working directory; nothing was started.",
+		);
+	}
+	// Mark single-use immediately on receipt so a failed validation can never be replayed.
+	consumedSecurityGrants.add(grantId);
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(Buffer.from(payloadB64, "base64url").toString("utf8"));
+	} catch {
+		throw new VinciSandboxGrantError(
+			"The one-time folder access grant payload could not be parsed; nothing was started.",
+		);
+	}
+	if (
+		!parsed ||
+		typeof parsed !== "object" ||
+		(parsed as { cwd?: unknown }).cwd !== realCwd ||
+		!Array.isArray((parsed as { targets?: unknown }).targets)
+	) {
+		throw new VinciSandboxGrantError(
+			"The one-time folder access grant no longer matches this working directory; nothing was started.",
+		);
+	}
+	const rawTargets = (parsed as { targets: unknown[] }).targets;
+	if (rawTargets.length === 0 || rawTargets.length > 32) {
+		throw new VinciSandboxGrantError(
+			"The one-time folder access grant target count is invalid; nothing was started.",
+		);
+	}
+	const validated = rawTargets.map((entry) => validateOneTimeWriteTarget(realCwd, entry));
+	return {
+		command: afterWriteGrant,
+		oneTimeWriteRoots: validated.filter((entry) => entry.kind === "dir").map((entry) => entry.path),
+		oneTimeWriteFiles: validated.filter((entry) => entry.kind === "file").map((entry) => entry.path),
+	};
+}
 
 function unwrapSecurityGrant(
 	command: string,
@@ -490,12 +751,16 @@ function seatbeltProfile(
 	networkAllowed: boolean,
 	sensitiveReadAllowed: boolean,
 	toolConfigRoots: string[],
+	oneTimeWriteRoots: string[],
+	oneTimeWriteFiles: string[],
 	denialMarker?: string,
 ): string {
 	const esc = (p: string) => p.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
 	const tag = denialMarker ? ` (with message "${esc(denialMarker)}")` : "";
 	const tagArg = denialMarker ? `(with message "${esc(denialMarker)}") ` : "";
-	const roots = [...vinciWritableRoots(cwd), ...toolConfigRoots].map((r) => `(subpath "${esc(r)}")`).join(" ");
+	const roots = [...vinciWritableRoots(cwd), ...toolConfigRoots, ...oneTimeWriteRoots]
+		.map((r) => `(subpath "${esc(r)}")`)
+		.join(" ");
 	// Re-deny the credential dirs LAST so they win even if a writable root (e.g. $HOME as cwd) covers them.
 	const sensitive = vinciSensitiveNoWrite(cwd)
 		.map((r) => `(subpath "${esc(r)}")`)
@@ -507,9 +772,7 @@ function seatbeltProfile(
 	const sensitiveReads = vinciSensitiveNoRead(cwd)
 		.map((r) => `(subpath "${esc(r)}")`)
 		.join(" ");
-	const files = scopedPaths(cwd, true)
-		.map((path) => `(literal "${esc(path)}")`)
-		.join(" ");
+	const files = [...scopedPaths(cwd, true), ...oneTimeWriteFiles].map((path) => `(literal "${esc(path)}")`).join(" ");
 	return [
 		"(version 1)",
 		"(allow default)", // reads, exec, network stay allowed
@@ -561,9 +824,16 @@ function bwrapWrap(
 	networkAllowed: boolean,
 	sensitiveReadAllowed: boolean,
 	toolConfigRoots: string[],
+	oneTimeWriteRoots: string[],
+	oneTimeWriteFiles: string[],
 	shellPath?: string,
 	startupToken?: string,
 ): string {
+	if (oneTimeWriteRoots.length > 0 || oneTimeWriteFiles.length > 0) {
+		throw new VinciSandboxGrantError(
+			"Bubblewrap cannot enforce one-time delete/write access to isolated target paths without exposing their parent directory; nothing was started. Keep confinement enabled and use /allow-directory only for a deliberate session grant.",
+		);
+	}
 	const roots = [...vinciWritableRoots(cwd), ...toolConfigRoots];
 	// Bubblewrap mounts cannot deny the creation of a missing child while its parent is writable.
 	// Refuse that broad scope instead of silently losing independent startup/credential protection.
@@ -620,14 +890,15 @@ export function vinciSandboxPlan(
 	options: VinciSandboxPlanOptions = {},
 ): VinciSandboxInvocation {
 	if (!vinciSandboxEnabled()) return { command };
-	const granted = unwrapSecurityGrant(command, cwd);
+	const writeGrant = unwrapWriteGrant(command, cwd);
+	const granted = unwrapSecurityGrant(writeGrant.command, cwd);
 	const toolConfigRoots = granted.toolConfigRoots.filter((path) => canonicalWritePath(path) === path);
 	const startupToken = options.trackStartup ? randomBytes(16).toString("hex") : undefined;
 
 	if (process.platform === "darwin" && existsSync(SEATBELT)) {
 		const denialMarker = options.trackDenials ? `vinci-deny-${randomBytes(16).toString("hex")}` : undefined;
 		return {
-			command: `${SEATBELT} -p ${sq(seatbeltProfile(cwd, granted.networkAllowed, granted.sensitiveReadAllowed, toolConfigRoots, denialMarker))} ${shellInvocation(granted.command, shellPath, startupToken)}`,
+			command: `${SEATBELT} -p ${sq(seatbeltProfile(cwd, granted.networkAllowed, granted.sensitiveReadAllowed, toolConfigRoots, writeGrant.oneTimeWriteRoots, writeGrant.oneTimeWriteFiles, denialMarker))} ${shellInvocation(granted.command, shellPath, startupToken)}`,
 			backend: "seatbelt",
 			denialMarker,
 			startupToken,
@@ -644,6 +915,8 @@ export function vinciSandboxPlan(
 					granted.networkAllowed,
 					granted.sensitiveReadAllowed,
 					toolConfigRoots,
+					writeGrant.oneTimeWriteRoots,
+					writeGrant.oneTimeWriteFiles,
 					shellPath,
 					startupToken,
 				),
