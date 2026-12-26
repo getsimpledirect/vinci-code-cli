@@ -424,7 +424,7 @@ try {
   }
 
   // The peel ONLY ever adds a rejection: an ordinary bare `npx` of a non-cloud tool is unchanged.
-  for (const ordinary of ["npx tsx script.ts", "npx create-react-app my-app"]) {
+  for (const ordinary of ["npx create-vite my-app", "npx create-react-app my-app"]) {
     const result = await headlessCall("bash", { command: ordinary });
     check(
       `PROCEED: an ordinary runner invocation is unaffected by the peel — ${ordinary}`,
@@ -434,7 +434,8 @@ try {
 
   // Path-qualified package-manager binaries still work through the ordinary one-command network
   // confirmation path, but the governed profile cannot silently grant network access to them.
-  for (const unpinned of ["./node_modules/.bin/npx tsx script.ts", "/usr/local/bin/npm install"]) {
+  // `npx tsx script.ts` runs a project file, so it is held as well (CLI-152).
+  for (const unpinned of ["npx tsx script.ts", "./node_modules/.bin/npx create-vite my-app", "/usr/local/bin/npm install"]) {
     const result = await headlessCall("bash", { command: unpinned });
     check(
       `an unpinned runner ESCALATES instead of receiving network-toolchain — ${unpinned}`,
