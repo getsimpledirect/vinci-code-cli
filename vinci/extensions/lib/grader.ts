@@ -465,3 +465,39 @@ export async function gradeChanges(ctx: ExtensionContext, taskOverride?: string)
 	if (!text) return null;
 	return { text, verdict: parseGraderVerdict(text) };
 }
+
+// CLI-175: a plain order to change files of the project. Every part is narrow on purpose: see the function below.
+const FILE_NAME = String.raw`(?:[\w@.-]+/)*[\w@-][\w@.-]*\.[a-z][a-z0-9]{0,5}\b`;
+const ORDER_START = String.raw`^\W*(?:(?:please|now|then|and|but|just|first|also|(?:can|could|would|will)\s+you)[\s,]+)*`;
+// "Fix the …", "Delete src/old.ts". Not "fix this …": that is often code pasted into the message.
+const CHANGE_THING = String.raw`(?:fix|repair|refactor|patch|edit|modify|change|update|delete|remove|rename|replace|revert)\s+(?:(?:the|a|an|my|our|all|every|each|both)\b(?=.*(?:${FILE_NAME}|\b(?:bugs?|tests?|files?|code(?:base)?|functions?|methods?|class(?:es)?|modules?|configs?|dependenc(?:y|ies)|imports?|endpoints?|scripts?|components?|build|lint(?:er)?|readme|repo(?:sitory)?|project)\b))|${FILE_NAME})`;
+const ADD_THING = String.raw`(?:add|insert|append)\s+(?:the|a|an)\b(?=.*(?:\b(?:to|in|into)\s+(?:the\s+)?(?:file\s+)?${FILE_NAME}|\b(?:tests?|endpoints?|dependenc(?:y|ies))\b))`;
+// These verbs also mean "answer me": they count only when the file is what gets written ("Create a file notes.md
+// with …"), not what the answer is about ("Write a summary of README.md").
+const WRITE_FILE = String.raw`(?:write|create|implement|rewrite|generate|build)\s+(?:(?:a|an|the|new|empty|file|script|called|named)\s+)*${FILE_NAME}(?=\s*(?:$|[.,;:!]|(?:with|that|which|containing|exporting|from|and|so)\b))`;
+const PROJECT_ORDER = new RegExp(`${ORDER_START}(?:${CHANGE_THING}|${ADD_THING}|${WRITE_FILE})`, "i");
+const ABOUT_THE_ANSWER =
+	/\b(?:your\s+(?:\w+\s+)?(?:answer|reply|response|list|table|summary|overview|review|report|message)|(?:list|table|summary|overview|report)\s+of|in (?:the|this) chat|here)\b/i;
+// Any of these leaves room for a right ending without a change.
+const MAY_END_UNCHANGED =
+	/\b(?:read-only|if|unless|in case|(?:as|when|where) (?:needed|necessary)|suggest|propose|recommend|draft|dry[- ]run|(?:show|give|print|output|return|send|reply with|answer with)\s+(?:me\s+)?(?:(?:the|a|an|your|only|just)\s+)*(?:diff|patch|fix|change|code|version|snippet)|as an?\s+(?:diff|patch)|(?:do not|don['’]?t|never|without)\s+(?:apply|sav|writ|edit(?:ing)?(?!\s+any\s+other)|modify(?:ing)?(?!\s+any\s+other)))/i;
+const ORDER_AS_QUESTION = /^\W*(?:please\s+)?(?:can|could|would|will)\s+you\b/i;
+
+/**
+ * CLI-175: true only when the message plainly orders a change to files of the project. It decides that a run
+ * without any tool that can write is not "done". A miss keeps the old ending; a false hit would stop a finished
+ * answer. So when unsure, false: long messages, pasted code, a question, a job whose result is the answer itself.
+ */
+export function requestAsksForProjectChange(text: string): boolean {
+	if (text.length > 8000 || /```|~~~/.test(text)) return false;
+	const prose = text
+		.replace(/^\s*>.*$/gm, " ")
+		.replace(/"(?:\\.|[^"\\\n])*"|“[^”\n]*”|(?<!\w)'(?:\\.|[^'\\\n])*'(?!\w)/g, " ")
+		.replace(/`/g, "");
+	if (MAY_END_UNCHANGED.test(prose)) return false;
+	if ([...PLAIN_NO_EDIT, ...MORE_NO_EDIT].some((pattern) => pattern.test(prose))) return false;
+	// A dot inside a file name does not end a sentence.
+	const clauses = prose.split(/(?<=[.;:!?])\s+|\n+/);
+	if (clauses.some((clause) => clause.trim().endsWith("?") && !ORDER_AS_QUESTION.test(clause))) return false;
+	return clauses.some((clause) => PROJECT_ORDER.test(clause) && !ABOUT_THE_ANSWER.test(clause));
+}
