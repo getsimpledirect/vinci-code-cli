@@ -5374,3 +5374,200 @@ process.stdout.write("  task outcome: an unresolved refused write stays blocked 
   stateModule.resetVinciVerificationState();
 }
 process.stdout.write("  task outcome: a success sentence is never mistaken for a failure, whatever the path says (#215)\n");
+
+// ── [CLI-126] read-only `git status` after a passing direct check must not mark it stale ─────────
+{
+  const writeTrackedValue = (directory, value) => {
+    writeFileSync(join(directory, "tracked.ts"), `export const value = ${value};\n`);
+  };
+  const emitBashWithCwd = async (command, output, cwd, options = {}) => {
+    const toolCallId = options.toolCallId;
+    const callEvent = {
+      type: "tool_call",
+      toolName: "bash",
+      input: { command },
+      ...(toolCallId ? { toolCallId } : {}),
+    };
+    const resultEvent = {
+      ...result("bash", { command }, output, options.isError ?? false),
+      ...(toolCallId ? { toolCallId } : {}),
+    };
+    await emitWithContext("tool_call", callEvent, {
+      ...context,
+      cwd,
+      sessionManager: {
+        getBranch: () => [],
+        getSessionId: () => options.sessionId ?? "cli-126-session",
+      },
+    });
+    if (options.betweenCallAndResult) options.betweenCallAndResult();
+    if (options.skipResult) return;
+    await emitWithCwd("tool_result", resultEvent, cwd);
+  };
+  const runCli126Case = async (name, fn) => {
+    const digestDir = createDigestRepository(`cli-126-${name}`);
+    globalThis.__testGitStatusResult = "real";
+    globalThis.__testGitDiffReal = true;
+    sent.length = 0;
+    try {
+      await emitWithCwd("session_start", { type: "session_start" }, digestDir);
+      await fn(digestDir);
+    } finally {
+      delete globalThis.__testGitStatusResult;
+      delete globalThis.__testGitDiffReal;
+      sent.length = 0;
+      rmSync(digestDir, { recursive: true, force: true });
+    }
+  };
+
+  // Case 1 (CLI-126 repro): bash edit -> passing npm test -> read-only git status -> message_end.
+  await runCli126Case("readonly-after-pass", async (digestDir) => {
+    await emitWithCwd(
+      "input",
+      { type: "input", text: "fix tracked.ts", source: "interactive", streamingBehavior: false },
+      digestDir,
+    );
+    writeTrackedValue(digestDir, 2);
+    await emitBashWithCwd("sed -i 's/value = 1/value = 2/' tracked.ts", "", digestDir, { toolCallId: "cli126-edit" });
+    await emitBashWithCwd("npm test", "18 tests passed\n", digestDir, { toolCallId: "cli126-test" });
+    assert.equal(stateModule.getVinciVerificationState().status, "passed");
+    await emitBashWithCwd("git status", "modified: tracked.ts\n", digestDir, { toolCallId: "cli126-status" });
+    const ended = await emitWithCwd(
+      "message_end",
+      { type: "message_end", message: assistant("Updated tracked.ts and npm test passed.") },
+      digestDir,
+    );
+    await emitWithCwd("turn_end", { type: "turn_end" }, digestDir);
+    assert.equal(
+      stateModule.getVinciVerificationState().status,
+      "passed",
+      "CLI-126: read-only git status after passing npm test must keep the check passed",
+    );
+    if (ended?.message) {
+      assert.doesNotMatch(
+        ended.message.content.map((part) => part.text ?? "").join("\n"),
+        /haven.t confirmed it works yet/i,
+        "CLI-126: closing summary must not say it hasn't confirmed it works yet after npm test passed",
+      );
+    }
+    assert.equal(
+      sent.filter((item) => item.message?.customType === "vinci-verification-recovery").length,
+      0,
+      "CLI-126: must not enqueue a rerun_check recovery follow-up after a passing check and git status",
+    );
+  });
+
+  // Case 2 (safety): a tracked edit AFTER npm test passes still stales the check.
+  await runCli126Case("edit-after-pass", async (digestDir) => {
+    await emitWithCwd(
+      "input",
+      { type: "input", text: "fix tracked.ts", source: "interactive", streamingBehavior: false },
+      digestDir,
+    );
+    writeTrackedValue(digestDir, 2);
+    await emitBashWithCwd("sed -i 's/value = 1/value = 2/' tracked.ts", "", digestDir, { toolCallId: "cli126-e1" });
+    await emitBashWithCwd("npm test", "18 tests passed\n", digestDir, { toolCallId: "cli126-t1" });
+    const revBefore = stateModule.getVinciVerificationState().mutationRevision;
+    writeTrackedValue(digestDir, 3);
+    await emitBashWithCwd("sed -i 's/value = 2/value = 3/' tracked.ts", "", digestDir, { toolCallId: "cli126-e2" });
+    await emitWithCwd("message_end", { type: "message_end", message: assistant("All done.") }, digestDir);
+    assert.equal(stateModule.getVinciVerificationState().status, "stale", "CLI-126: edit after npm test must stale the check");
+    assert.equal(stateModule.getVinciVerificationState().mutationRevision, revBefore + 1);
+  });
+
+  // Case 3 (safety): a check that mutates a tracked file during execution still stales itself.
+  await runCli126Case("self-mutating-check", async (digestDir) => {
+    await emitWithCwd(
+      "input",
+      { type: "input", text: "fix tracked.ts", source: "interactive", streamingBehavior: false },
+      digestDir,
+    );
+    writeTrackedValue(digestDir, 2);
+    await emitBashWithCwd("sed -i 's/value = 1/value = 2/' tracked.ts", "", digestDir, { toolCallId: "cli126-sm-e" });
+    const revBefore = stateModule.getVinciVerificationState().mutationRevision;
+    await emitBashWithCwd("npm test", "18 tests passed\n", digestDir, {
+      toolCallId: "cli126-sm-t",
+      betweenCallAndResult: () => writeTrackedValue(digestDir, 3),
+    });
+    await emitWithCwd("message_end", { type: "message_end", message: assistant("All done.") }, digestDir);
+    assert.equal(stateModule.getVinciVerificationState().status, "stale", "CLI-126: check mutating tracked.ts during run must stale");
+    assert.equal(stateModule.getVinciVerificationState().mutationRevision, revBefore + 1);
+  });
+
+  // Case 4 (control): edit tool -> passing npm test -> git status stays passed.
+  await runCli126Case("tool-edit-readonly-after-pass", async (digestDir) => {
+    await emitWithCwd(
+      "input",
+      { type: "input", text: "fix tracked.ts", source: "interactive", streamingBehavior: false },
+      digestDir,
+    );
+    writeTrackedValue(digestDir, 2);
+    await emitWithCwd("tool_result", result("edit", { path: "tracked.ts", edits: [] }, "Successfully replaced 1 block(s) in tracked.ts."), digestDir);
+    await emitBashWithCwd("npm test", "18 tests passed\n", digestDir, { toolCallId: "cli126-te-t" });
+    await emitBashWithCwd("git status", "modified: tracked.ts\n", digestDir, { toolCallId: "cli126-te-s" });
+    await emitWithCwd("message_end", { type: "message_end", message: assistant("All done.") }, digestDir);
+    await emitWithCwd("turn_end", { type: "turn_end" }, digestDir);
+    assert.equal(stateModule.getVinciVerificationState().status, "passed");
+    assert.equal(sent.filter((item) => item.message?.customType === "vinci-verification-recovery").length, 0);
+  });
+
+  // Case 5 (rerun_check): bash edit -> passing rerun_check -> git status stays passed.
+  await runCli126Case("rerun-check-readonly-after-pass", async (digestDir) => {
+    stateModule.recordVinciMutation("", true);
+    stateModule.recordVinciVerification("npm run check", true, "12 passing");
+    await emitWithCwd(
+      "input",
+      { type: "input", text: "continue", source: "interactive", streamingBehavior: false },
+      digestDir,
+    );
+    writeTrackedValue(digestDir, 2);
+    await emitBashWithCwd("sed -i 's/value = 1/value = 2/' tracked.ts", "", digestDir, { toolCallId: "cli126-rc-e" });
+    await handlers["tool:rerun_check"][0]("cli126-rc", {}, undefined, undefined, { ...context, cwd: digestDir });
+    assert.equal(stateModule.getVinciVerificationState().status, "passed");
+    await emitBashWithCwd("git status", "modified: tracked.ts\n", digestDir, { toolCallId: "cli126-rc-s" });
+    await emitWithCwd("message_end", { type: "message_end", message: assistant("Check passed.") }, digestDir);
+    await emitWithCwd("turn_end", { type: "turn_end" }, digestDir);
+    assert.equal(stateModule.getVinciVerificationState().status, "passed");
+    assert.equal(sent.filter((item) => item.message?.customType === "vinci-verification-recovery").length, 0);
+  });
+
+  // Case 6 (safety): failed npm test does not apply its pre-check digest.
+  await runCli126Case("failed-check-no-refresh", async (digestDir) => {
+    await emitWithCwd(
+      "input",
+      { type: "input", text: "fix tracked.ts", source: "interactive", streamingBehavior: false },
+      digestDir,
+    );
+    writeTrackedValue(digestDir, 2);
+    const revBefore = stateModule.getVinciVerificationState().mutationRevision;
+    await emitBashWithCwd("npm test", "1 failing\n", digestDir, { toolCallId: "cli126-fail-t", isError: true });
+    await emitWithCwd("message_end", { type: "message_end", message: assistant("Tests failed.") }, digestDir);
+    assert.notEqual(stateModule.getVinciVerificationState().status, "passed");
+    assert.equal(stateModule.getVinciVerificationState().mutationRevision, revBefore + 1);
+  });
+
+  // Case 7 (safety): withdrawn tool_call discards its captured pre-check digest.
+  await runCli126Case("withdrawn-call-discards-digest", async (digestDir) => {
+    await emitWithCwd(
+      "input",
+      { type: "input", text: "fix tracked.ts", source: "interactive", streamingBehavior: false },
+      digestDir,
+    );
+    writeTrackedValue(digestDir, 2);
+    const revBefore = stateModule.getVinciVerificationState().mutationRevision;
+    await emitBashWithCwd("npm test", "18 tests passed\n", digestDir, {
+      toolCallId: "cli126-wd-t",
+      sessionId: "cli-126-wd",
+      betweenCallAndResult: () => {
+        assert.equal(
+          verification.undoVinciVerificationToolCall("cli126-wd-t", "npm test", "cli-126-wd"),
+          true,
+        );
+      },
+    });
+    await emitWithCwd("message_end", { type: "message_end", message: assistant("Done.") }, digestDir);
+    assert.equal(stateModule.getVinciVerificationState().status, "stale");
+    assert.equal(stateModule.getVinciVerificationState().mutationRevision, revBefore + 1);
+  });
+}
+process.stdout.write("  verification state: read-only git status after passing check stays passed (CLI-126)\n");

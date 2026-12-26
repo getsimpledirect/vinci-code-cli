@@ -2322,6 +2322,13 @@ export default function (pi: ExtensionAPI) {
   let sandboxStartupOutput = "";
   let sandboxStartupRevision = -1;
   let turnMutationBaseline: WorkingTreeMutationBaseline | null = null;
+  type PendingCheckDigest = {
+    cwd: string;
+    command: string;
+    baselineMutationRevision: number;
+    digest: WorkingTreeDigest;
+  };
+  const pendingCheckDigests = new Map<string, PendingCheckDigest>();
   let deviationCheckedThisTurn = false;
   let mutatingBashThisTurn = false;
   // Changed and untracked paths when the user's prompt arrived; null outside a git repository.
@@ -2387,12 +2394,61 @@ export default function (pi: ExtensionAPI) {
     mutatingBashThisTurn = false;
     sandboxStartupOutput = "";
     adHocHarnessRevision = -1;
+    pendingCheckDigests.clear();
     const mutationRevision = getVinciVerificationState().mutationRevision;
     turnMutationBaseline = {
       cwd,
       digest: await captureWorkingTreeDigest(pi, cwd),
       mutationRevision,
       deviationMutationRevision: mutationRevision,
+    };
+  };
+  const capturePreCheckDigest = async (
+    cwd: string,
+    command: string,
+  ): Promise<PendingCheckDigest | undefined> => {
+    const baseline = turnMutationBaseline;
+    const stateNow = getVinciVerificationState();
+    if (
+      !baseline ||
+      baseline.cwd !== cwd ||
+      !baseline.digest ||
+      stateNow.variant !== "normal" ||
+      stateNow.mutationRevision > baseline.mutationRevision
+    ) {
+      return undefined;
+    }
+    const digest = await captureWorkingTreeDigest(pi, cwd);
+    if (!digest || turnMutationBaseline !== baseline) return undefined;
+    return {
+      cwd,
+      command,
+      baselineMutationRevision: baseline.mutationRevision,
+      digest,
+    };
+  };
+  const applyPassedPreCheckDigest = (
+    preCheck: PendingCheckDigest | undefined,
+    cwd: string,
+    command: string,
+  ) => {
+    const stateNow = getVinciVerificationState();
+    if (
+      !preCheck ||
+      preCheck.cwd !== cwd ||
+      preCheck.command !== command ||
+      !turnMutationBaseline ||
+      turnMutationBaseline.cwd !== cwd ||
+      turnMutationBaseline.mutationRevision !== preCheck.baselineMutationRevision ||
+      stateNow.variant !== "normal" ||
+      stateNow.status !== "passed" ||
+      stateNow.mutationRevision > turnMutationBaseline.mutationRevision
+    ) {
+      return;
+    }
+    turnMutationBaseline = {
+      ...turnMutationBaseline,
+      digest: preCheck.digest,
     };
   };
   const reconcileTurnMutationDigest = async (cwd: string) => {
@@ -2531,6 +2587,7 @@ export default function (pi: ExtensionAPI) {
     clearVerificationWorking();
     setVinciVerificationDisabledForSession(false);
     turnMutationBaseline = null;
+    pendingCheckDigests.clear();
     deviationCheckedThisTurn = false;
     mutatingBashThisTurn = false;
     adHocHarnessRevision = -1;
@@ -2641,6 +2698,7 @@ export default function (pi: ExtensionAPI) {
       const { directory } = workingDirectoryCommand(command);
       const target = directory?.value ?? "";
       const runDir = state.commandCwd ?? (target ? (target.startsWith("/") ? target : join(ctx.cwd, target)) : ctx.cwd);
+      const preCheck = await capturePreCheckDigest(ctx.cwd, command);
       const result = await pi.exec(invocation.executable, invocation.args, {
         cwd: runDir,
         signal,
@@ -2698,6 +2756,7 @@ export default function (pi: ExtensionAPI) {
           true,
           commandExecutionCwd(command, runDir),
         );
+        if (passed) applyPassedPreCheckDigest(preCheck, ctx.cwd, command);
       }
       persistVerificationState();
       return {
@@ -2747,10 +2806,16 @@ export default function (pi: ExtensionAPI) {
     toolCallUndoGlobal[TOOL_CALL_UNDO_KEY] = undefined;
     if (event.toolName !== "bash") return;
     const command = String((event.input as { command?: unknown }).command ?? "").trim();
+    const rawToolCallId = (event as { toolCallId?: unknown }).toolCallId;
+    const checkDigestKey =
+      typeof rawToolCallId === "string" && rawToolCallId.length > 0
+        ? `id:${rawToolCallId}`
+        : `cmd:${command}`;
     const mutatingBashBefore = mutatingBashThisTurn;
     const filesTouchedBefore = filesTouchedInSession;
     const stateBefore = getVinciVerificationState();
     const memoBefore = snapshotVinciRequiredCheckMemo();
+    let preCheck: PendingCheckDigest | undefined;
     const keepUndo = (recorded: boolean) => {
       let sessionId: string | undefined;
       try {
@@ -2769,6 +2834,9 @@ export default function (pi: ExtensionAPI) {
           if (recorded && !isDeepStrictEqual(parseVinciVerificationState(stateBefore), { ...stateBefore })) return false;
           mutatingBashThisTurn = mutatingBashBefore;
           filesTouchedInSession = filesTouchedBefore;
+          if (preCheck && pendingCheckDigests.get(checkDigestKey) === preCheck) {
+            pendingCheckDigests.delete(checkDigestKey);
+          }
           if (!recorded) return true;
           restoreVinciVerificationStateWithMemo(stateBefore, memoBefore);
           persistVerificationState();
@@ -2782,6 +2850,10 @@ export default function (pi: ExtensionAPI) {
       if (!isDirectVerificationCommand(command) || !turnMutationBaseline?.digest) filesTouchedInSession = true;
     }
     const checkClass = classifyVerificationCommand(command);
+    if (checkClass && isDirectVerificationCommand(command)) {
+      preCheck = await capturePreCheckDigest(ctx.cwd, command);
+      if (preCheck) pendingCheckDigests.set(checkDigestKey, preCheck);
+    }
     if (checkClass !== "behavioral") return keepUndo(false);
     recordVinciVerificationAttempt(command, checkClass);
     persistVerificationState();
@@ -2811,6 +2883,13 @@ export default function (pi: ExtensionAPI) {
     if (event.toolName !== "bash") return;
 
     const command = String(event.input.command ?? "").trim();
+    const rawToolCallId = (event as { toolCallId?: unknown }).toolCallId;
+    const checkDigestKey =
+      typeof rawToolCallId === "string" && rawToolCallId.length > 0
+        ? `id:${rawToolCallId}`
+        : `cmd:${command}`;
+    const preCheck = pendingCheckDigests.get(checkDigestKey);
+    pendingCheckDigests.delete(checkDigestKey);
     // The bash tool's raw output is its first block; later blocks may be guard-added guidance.
     // Keep read-only commands eligible: the same startup failure also prevents inspecting a diff.
     sandboxStartupOutput = event.isError ? sandboxStartupFailure(textContent(event.content.slice(0, 1))) : "";
@@ -3017,6 +3096,9 @@ export default function (pi: ExtensionAPI) {
     }
     const evidenceGap = evidenceGapSummary();
     if (!failed && evidenceGap) recordVinciEvidenceGap(evidenceGap);
+    if (!failed && !executionError && !unprovable) {
+      applyPassedPreCheckDigest(preCheck, ctx.cwd, command);
+    }
     persistVerificationState();
     if (autoDiff) {
       return {
