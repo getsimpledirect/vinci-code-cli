@@ -58,7 +58,7 @@
 		"jiti": "2.7.0",
 		"minimatch": "11.0.10",
 		"proper-lockfile": "4.1.2",
-		"semver": "7.8.0",
+		"semver": "7.8.6",
 		"typebox": "1.1.38",
 		"undici": "8.12.3",
 		"yaml": "2.9.0"
