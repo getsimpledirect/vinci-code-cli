@@ -3050,6 +3050,9 @@ export class AgentSession {
 			return this.agent.hasQueuedMessages();
 		} catch (error) {
 			const errorMessage = maskedError(error instanceof Error ? error.message : "compaction failed");
+			// [vinci] CLI-156: nothing was compacted, so no automatic "continue": each one would be a paid turn
+			// that ends in the same failure.
+			this._vinciThresholdCompacted = false;
 			if (started) {
 				this._emit({
 					type: "compaction_end",

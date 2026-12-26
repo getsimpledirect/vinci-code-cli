@@ -958,7 +958,7 @@ run_group coding-agent-cli-units node "${VITEST_CLI}" \
   "test/args.test.ts" "test/list-models.test.ts" "test/vinci-grader.test.ts" \
   "test/vinci-auth-ui.test.ts" "test/vinci-auth-guidance.test.ts" "test/vinci-recovery-guidance.test.ts" \
   "test/vinci-signin-link-safety.test.ts" "test/vinci-look.test.ts" \
-  "test/assistant-message.test.ts"
+  "test/assistant-message.test.ts" "test/suite/vinci-compaction-summary-guard.test.ts"
 # Remaining integrations drive the REAL modules directly (Node 23+ strips TS types at load).
 if node -e 'const [a,b]=process.versions.node.split(".").map(Number); process.exit(a>=23?0:1)'; then
   # bashIntent: the real "what it's doing" labels shown next to each shell command.

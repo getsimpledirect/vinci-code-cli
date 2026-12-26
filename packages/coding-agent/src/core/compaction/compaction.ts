@@ -21,8 +21,10 @@ import {
 	extractFileOpsFromMessage,
 	type FileOperations,
 	formatFileOperations,
+	isUsableSummary,
 	SUMMARIZATION_SYSTEM_PROMPT,
 	serializeConversation,
+	UNUSABLE_SUMMARY_MESSAGE,
 } from "./utils.ts";
 
 // ============================================================================
@@ -630,6 +632,7 @@ export async function generateSummary(
 		.map((c) => c.text)
 		.join("\n");
 
+	if (!isUsableSummary(response, textContent)) throw new Error(UNUSABLE_SUMMARY_MESSAGE);
 	return textContent;
 }
 
@@ -890,8 +893,11 @@ async function generateTurnPrefixSummary(
 		throw new Error(`Turn prefix summarization failed: ${response.errorMessage || "Unknown error"}`);
 	}
 
-	return response.content
+	const textContent = response.content
 		.filter((c): c is { type: "text"; text: string } => c.type === "text")
 		.map((c) => c.text)
 		.join("\n");
+
+	if (!isUsableSummary(response, textContent)) throw new Error(UNUSABLE_SUMMARY_MESSAGE);
+	return textContent;
 }

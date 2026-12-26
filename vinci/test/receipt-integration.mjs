@@ -231,7 +231,7 @@ try {
   compactionFaux.setResponses([
     (_context, options) => {
       compactionOptions = options;
-      return fauxAssistantMessage("Compaction summary.", { responseId: "compaction-wiring-response" });
+      return fauxAssistantMessage("## Goal\nCompaction summary.", { responseId: "compaction-wiring-response" });
     },
   ]);
   await compaction.generateSummary(
