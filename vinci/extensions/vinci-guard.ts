@@ -518,7 +518,7 @@ function gitDiscardWhy(words: string[], cwd?: string, isOwn?: (path: string) => 
       : (dashes === -1 ? paths.length > 1 : dashes < rest.length - 1) ||
         paths.some((path) => ONLY_A_PATH.test(path) || (cwd !== undefined && existsSync(resolve(cwd, path)))));
   if (action === "reset" && has("", "--hard")) return "git reset --hard — discards uncommitted work";
-  if (action === "clean" && !has("n", "--dry-run")) {
+  if (action === "clean" && (!has("n", "--dry-run") || has("", "--no-dry-run"))) {
     const forced = has("f", "--force") || has("i", "--interactive") || words.some((word) => /^clean\.requireForce=(?:false|0|no|off)$/i.test(word));
     return forced ? "git clean -f — deletes untracked files" : null;
   }
@@ -2641,14 +2641,34 @@ export function isSensitiveReadPath(path: string): boolean {
   );
 }
 
+/** Every variable at once, as each language writes it. `process.env.PORT` and `ENV["PORT"]` are one of them.
+ *  The lengths are limited so that a very long command is still read quickly. */
+const WHOLE_ENVIRONMENT: Array<[RegExp, RegExp]> = [
+  [/^(?:node|nodejs|bun|deno|tsx|ts-node)$/, /\b(?:process|Bun)\.env\b(?!\s*(?:\?\.|\.|\[))|\{[^{}]{0,200}\benv\b[^{}]{0,200}\}\s*=\s*(?:globalThis\.)?process\b(?!\s*\.)|\bprocess\s*\[\s*["'`]env["'`]\s*\](?!\s*(?:\?\.|\.|\[))|\bDeno\.env\.toObject\b/],
+  [/^python[\d.]*$/, /(?<!["']\s*(?:not\s+)?in\s+(?:os\.)?)(?<!\bimport\s+(?:\w+\s*,\s*)*)\benvironb?\b(?!\s*(?:\[|\.\s*(?:get|setdefault|pop|update)\b))/],
+  [/^ruby[\d.]*$/, /\bENV\b(?!\s*(?:\[|\.\s*(?:fetch|key\?|has_key\?|include\?|delete)))/],
+  [/^perl[\d.]*$/, /%(?:\{\s*)?(?:main::|::)?ENV\b/],
+  [/^php[\d.]*$/, /\bgetenv\s*\(\s*\)|\$_ENV\b(?!\s*\[)|\bphpinfo\b/],
+  [/^[gmn]?awk$/, /\bENVIRON\b(?!\s*\[)(?<!["']\s*in\s+ENVIRON)/],
+];
+/** Hands the variables to a program it starts, which is no print: `spawn("npm", ["test"], { env: { ...process.env } })`. */
+const HANDS_ON_ENVIRONMENT = /\b(?:env\s*:\s*(?:\{\s*\.\.\.\s*)?process\.env|env\s*=\s*(?:\{\s*\*\*\s*|dict\(\s*)?os\.environ(?:\.copy\(\))?)\b/g;
+const STARTS_A_PROGRAM = /\b(?:spawn|exec|execFile|fork)(?:Sync)?\s*\(|\b(?:run|Popen|call|check_call|check_output)\s*\(/;
+
+function readsWholeEnvironment(name: string, args: readonly string[]): boolean {
+  if (args.some((word) => /^\/proc\/[^/]+\/environ$/.test(word))) return true;
+  const pattern = WHOLE_ENVIRONMENT.find(([program]) => program.test(name))?.[1];
+  return pattern !== undefined && args.some((word) => pattern.test(STARTS_A_PROGRAM.test(word) ? word.replace(HANDS_ON_ENVIRONMENT, "") : word));
+}
+
 /** Prints every variable: `env`, `printenv`, `set` or `export -p` with nothing to run. `set -e` and
  *  `env NODE_ENV=test npm test` print none (CLI-153). */
 function printsEnvironment(input: string[]): boolean {
   const words = input.slice(Math.max(0, input.findIndex((word) => !/^[A-Za-z_]\w*=/.test(word))));
   const name = (words[0]?.split("/").pop() ?? "").toLowerCase();
   if (name === "printenv") return true;
-  // The whole environment from code: `node -p process.env`, not `process.env.PORT`.
-  if (/^(?:node|python[\d.]*)$/.test(name)) return words.slice(1).some((word) => /\b(?:process\.env|os\.environ)[\s);]*$/.test(word));
+  if (readsWholeEnvironment(name, words.slice(1))) return true;
+  if (name === "xargs") return printsEnvironment(xargsTrailingCommand(words) ?? []);
   if (name === "set") return words.length === 1;
   if (/^(?:export|declare|typeset)$/.test(name)) return words.slice(1).every((word) => /^-[px]+$/.test(word));
   const runner = RUNS_THE_REST.get(name);
