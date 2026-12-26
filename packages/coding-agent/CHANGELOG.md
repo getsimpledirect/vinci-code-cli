@@ -25,6 +25,7 @@
 
 ### Fixed
 
+- Fixed a run that was asked for a change but had no tool that can write (such as `--tools read,grep,find,ls`) being recorded as `DONE` with exit code 0. It is now `BLOCKED` with exit code 3 and the reason "No files were changed, though the request asked for a change." The rule covers plain requests only; one with wording such as "if needed", "read-only" or "show me the patch" ends as before (CLI-175).
 - Fixed the advisor tool sending another provider's key, and the text under review, to Vinci's gateway when that provider's model has the id `auto`, as OpenRouter's does. A key now goes only to the provider it belongs to; the advisor reviews with the customer's own model instead (CLI-155).
 - Fixed several secret formats and positions the masker missed: more vendor tokens, `curl -u`, `mysql -p`, `--password value`, `Cookie` headers, URL passwords containing `@` or `/`, and passwords that contain a word such as "Todo". The interactive view also hides the start of a known key while an answer is still streaming.
 - Fixed the `.git` question being skipped by other spellings of the same command, a split-task review of "not correct" being read as a pass, and "I've fixed it" being shown with no correction when no file was changed. The note appears only in a git repository, and only while no file has or may have changed in the session.

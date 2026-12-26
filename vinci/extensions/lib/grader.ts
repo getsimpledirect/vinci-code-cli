@@ -465,3 +465,35 @@ export async function gradeChanges(ctx: ExtensionContext, taskOverride?: string)
 	if (!text) return null;
 	return { text, verdict: parseGraderVerdict(text) };
 }
+
+// CLI-175: verbs that change something that exists, and verbs that also mean "answer me in the chat"
+// ("write a haiku", "create a list"). The second kind counts only when it names a file.
+const CHANGE_VERB = String.raw`(?:fix|repair|refactor|patch|edit|modify|change|update|delete|remove|rename|replace|revert|add|insert|append|bump|migrate)`;
+const PRODUCE_VERB = String.raw`(?:write|create|implement|rewrite|generate|build|convert)`;
+const FILE_NAME = String.raw`(?:[\w@.-]+/)*[\w@-][\w@.-]*\.[a-z][a-z0-9]{0,5}\b`;
+const PROJECT_THING = String.raw`\b(?:bugs?|tests?|files?|code(?:base)?|functions?|methods?|class(?:es)?|modules?|configs?|dependenc(?:y|ies)|imports?|types?|endpoints?|scripts?|components?|build|lint(?:er)?|readme|repo(?:sitory)?|project)\b`;
+const CHANGE_START = String.raw`^\W*(?:(?:please|now|then|and|but|just|first|also|(?:can|could|would|will)\s+you)[\s,]+)*`;
+const CHANGE_IN_PROJECT = new RegExp(`${CHANGE_START}${CHANGE_VERB}\\b(?=.*(?:${FILE_NAME}|${PROJECT_THING}))`, "i");
+const PRODUCE_IN_FILE = new RegExp(`${CHANGE_START}${PRODUCE_VERB}\\b(?=.*${FILE_NAME})`, "i");
+// Any of these leaves room for a right ending without a change, so the rule stays quiet.
+const MAY_END_UNCHANGED =
+	/\b(?:read-only|if|unless|in case|(?:as|when|where) (?:needed|necessary)|suggest|propose|recommend|draft|dry[- ]run|(?:show|give|print|output|return|send|reply with|answer with)\s+(?:me\s+)?(?:(?:the|a|an|your|only|just)\s+)*(?:diff|patch|fix|change|code|version|snippet)|as an?\s+(?:diff|patch)|(?:do not|don['’]?t|never|without)\s+(?:apply|sav|writ|edit(?:ing)?(?!\s+any\s+other)|modify(?:ing)?(?!\s+any\s+other)))/i;
+
+/**
+ * CLI-175: true only when the message plainly asks for a change to files of the project. It decides that a run
+ * without any tool that can write is not "done", so a miss keeps the old ending and a false hit would stop a
+ * finished run: when unsure, false.
+ */
+export function requestAsksForProjectChange(text: string): boolean {
+	const prose = text
+		.replace(/```[\s\S]*?(?:```|$)|~~~[\s\S]*?(?:~~~|$)/g, " ")
+		.replace(/^\s*>.*$/gm, " ")
+		.replace(/"(?:\\.|[^"\\\n])*"|“[^”\n]*”|(?<!\w)'(?:\\.|[^'\\\n])*'(?!\w)/g, " ")
+		.replace(/`/g, "");
+	if (MAY_END_UNCHANGED.test(prose)) return false;
+	if ([...PLAIN_NO_EDIT, ...MORE_NO_EDIT].some((pattern) => pattern.test(prose))) return false;
+	// A dot inside a file name does not end a sentence.
+	return prose
+		.split(/(?<=[.;:!?])\s+|\n+/)
+		.some((clause) => CHANGE_IN_PROJECT.test(clause) || PRODUCE_IN_FILE.test(clause));
+}

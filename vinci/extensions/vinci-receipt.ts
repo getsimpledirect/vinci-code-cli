@@ -21,6 +21,7 @@ import { vinciVerificationDisabled } from "./lib/verification-control.ts";
 import { WRAP_UP_TIMEOUT_SENTENCE } from "./lib/vinci-gateway-timeout.ts";
 import { renderSecretPlaceholder } from "./lib/secret-placeholders.ts";
 import { getVinciCrewStatus } from "./lib/crew-status.ts";
+import { currentRequestText, requestAsksForProjectChange } from "./lib/grader.ts";
 import { VINCI_BILLING_URL } from "./vinci-links.ts";
 import { closeCompletedQaAllowance } from "./lib/qa-allowance.ts";
 import { vinciCarriesOperations, type VinciRequiredOperation } from "./lib/required-operations.ts";
@@ -40,6 +41,8 @@ import {
   isVinciFalseCompletionReport,
   remoteVerdictTaskState,
   VINCI_ASK_HOLDING_REASON,
+  VINCI_NO_CHANGE_REASON,
+  vinciToolsCannotWrite,
   vinciFinalMessageAsksUser,
   vinciToolTextReportsFailure,
   type VinciTaskOutcome,
@@ -649,6 +652,14 @@ export default function (pi: ExtensionAPI) {
       effectivePriorOperations = priorOperations;
       turnTreeBaseline = treeBaseline;
     }
+    // CLI-175: a run that was asked for a change and has no tool that can write cannot be done.
+    let changeWasImpossible = false;
+    try {
+      changeWasImpossible = !navigatedAway && vinciToolsCannotWrite(pi.getActiveTools()) &&
+        requestAsksForProjectChange(currentRequestText(ctx) ?? "");
+    } catch {
+      // The tool list is not available: keep the ordinary classification.
+    }
     let outcome = buildVinciTaskOutcome({
       taskId: ctx.sessionManager.getSessionId(),
       messages: runMessages,
@@ -660,6 +671,7 @@ export default function (pi: ExtensionAPI) {
       cwd: ctx.cwd,
       exhaustedRetryTries: event.exhaustedRetryTries,
       retryCancelled: event.retryCancelled,
+      changeWasImpossible,
     });
     // [#199] An outcome may never claim "no changes" while the SESSION's own tree delta says
     // otherwise. The outcome is rebuilt per turn but the run persists only the LAST one: a
@@ -688,7 +700,7 @@ export default function (pi: ExtensionAPI) {
           // [#215 review] A WAITING outcome reaches here too now (a zero-change run holding for the
           // user), and it must not keep a reason that ignores the files this veto just added —
           // the note is appended so the state's own meaning survives alongside the correction.
-          ...(outcome.state === "WAITING"
+          ...(outcome.state === "WAITING" || outcome.reason === VINCI_NO_CHANGE_REASON
             ? {
                 reason: `${outcome.reason}${/[.!?]$/.test(outcome.reason.trim()) ? "" : "."} ${SESSION_DELTA_NOTE}`,
               }
@@ -748,7 +760,7 @@ export default function (pi: ExtensionAPI) {
     // the exit code answers a script, so it takes whichever of local and remote is more
     // conservative: a remote pass can never report success on a run whose own check failed (#22
     // laundering, #127 exit contract), and a remote block still blocks a locally-clean run.
-    const localState = classifyVinciLocalTaskState(runMessages, outcome.changedFiles, getVinciVerificationState(), outcome.requiredOperations ?? [], event.exhaustedRetryTries, event.retryCancelled).state;
+    const localState = classifyVinciLocalTaskState(runMessages, outcome.changedFiles, getVinciVerificationState(), outcome.requiredOperations ?? [], event.exhaustedRetryTries, event.retryCancelled, changeWasImpossible).state;
     const blocks = (state: string) => state === "BLOCKED" || state === "WAITING";
     if (blocks(outcome.state) || blocks(localState)) {
       ctx.declareHeadlessExitHint?.(3);
