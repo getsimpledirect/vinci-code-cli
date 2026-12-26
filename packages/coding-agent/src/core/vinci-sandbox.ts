@@ -87,7 +87,8 @@ const fileGrants = new Map<string, Set<string>>();
 const configuredPathCache = new Map<string, string[]>();
 let privateTemp: string | undefined;
 
-const CLOUD_OR_SHARED_SEGMENT = /(?:^|\/)(?:Google Drive|My Drive|OneDrive|Dropbox)(?:\/|$)/i;
+const CLOUD_OR_SHARED_SEGMENT =
+	/(?:^|\/)(?:Google Drive|My Drive|iCloud Drive|OneDrive(?:\s*-\s*[^/]+)?|Dropbox(?:\s*\([^/]+\))?)(?:\/|$)/i;
 const MACOS_CLOUD_CONTAINER = /(?:^|\/)Library\/(?:CloudStorage|Mobile Documents)(?:\/|$)/i;
 
 /** True when a path lies inside a cloud-sync or shared/external volume whose sync state cannot be established locally. */
@@ -133,12 +134,36 @@ export type VinciOneTimeWriteTargetCheck =
 	| { status: "protected"; canonical: string }
 	| { status: "ambiguous"; reason: string };
 
+function stripTrailingSeparators(path: string): string {
+	let trimmed = path;
+	while (trimmed.length > 1 && trimmed.endsWith(sep)) trimmed = trimmed.slice(0, -1);
+	return trimmed;
+}
+
+/** Reject any symlink component on the path (except macOS root-owned /var, /tmp, /etc aliases). */
+function hasDisallowedSymlinkComponent(trimmedAbsolute: string): boolean {
+	const parts = trimmedAbsolute.split(sep).filter(Boolean);
+	let current: string = sep;
+	for (let i = 0; i < parts.length; i++) {
+		const part = parts[i];
+		current = join(current, part);
+		if (process.platform === "darwin" && i === 0 && (part === "var" || part === "tmp" || part === "etc")) {
+			continue;
+		}
+		if (lstatSync(current).isSymbolicLink()) return true;
+	}
+	return false;
+}
+
 /** Inspect and fingerprint a literal path for a single-invocation write grant without granting anything. */
 export function vinciInspectOneTimeWriteTarget(cwd: string, path: string): VinciOneTimeWriteTargetCheck {
 	if (!path || path.includes("\0") || path.includes("\n") || path.includes("\r")) {
 		return { status: "ambiguous", reason: "target path contains unsupported characters" };
 	}
-	const unresolved = unresolvedAbsolute(path);
+	const unresolved = stripTrailingSeparators(unresolvedAbsolute(path));
+	if (unresolved.split(sep).includes("..")) {
+		return { status: "ambiguous", reason: "target path contains '..'" };
+	}
 	let lst: ReturnType<typeof lstatSync>;
 	try {
 		lst = lstatSync(unresolved);
@@ -146,7 +171,11 @@ export function vinciInspectOneTimeWriteTarget(cwd: string, path: string): Vinci
 		if ((error as NodeJS.ErrnoException).code === "ENOENT") return { status: "missing" };
 		return { status: "ambiguous", reason: "target metadata could not be read" };
 	}
-	if (lst.isSymbolicLink()) return { status: "symlink" };
+	try {
+		if (lst.isSymbolicLink() || hasDisallowedSymlinkComponent(unresolved)) return { status: "symlink" };
+	} catch {
+		return { status: "ambiguous", reason: "target parent metadata could not be read" };
+	}
 	const canonical = canonicalWritePath(unresolved);
 	if (!canonical) return { status: "ambiguous", reason: "target path could not be resolved" };
 	const kind = lst.isDirectory() ? "dir" : lst.isFile() ? "file" : null;

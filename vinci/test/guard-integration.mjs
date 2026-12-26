@@ -3747,16 +3747,62 @@ try {
       "CLI-133: symlink delete target refuses before granting destination access",
       symlinkRes?.block === true && /symlink/i.test(symlinkRes.reason) && selections.length === selBlocked,
     );
+    const symlinkSlashRes = await toolCall("bash", { command: `rm -rf ${linkToThird}/` }, homeCtx);
+    mkdirSync(join(thirdDir, "Child"), { recursive: true });
+    const symlinkAncestorRes = await toolCall("bash", { command: `rm -rf ${join(linkToThird, "Child")}` }, homeCtx);
+    check(
+      "CLI-133: trailing-slash symlink and symlink-ancestor targets refuse before granting destination access",
+      symlinkSlashRes?.block === true &&
+        /symlink/i.test(symlinkSlashRes.reason) &&
+        symlinkAncestorRes?.block === true &&
+        /symlink/i.test(symlinkAncestorRes.reason) &&
+        selections.length === selBlocked,
+    );
+    const mixedDynamicRes = await toolCall("bash", { command: `rm -rf ${fixtureDir} *.txt` }, ctx);
+    check(
+      "CLI-133: mixed folder-access and dynamic glob target refuses before prompting or launching",
+      mixedDynamicRes?.block === true &&
+        /unresolved or dynamic/i.test(mixedDynamicRes.reason) &&
+        /\*\.txt/.test(mixedDynamicRes.reason) &&
+        selections.length === selBlocked,
+    );
+    const oneDriveDir = join(tempHome, "OneDrive - Company", "Docs");
+    mkdirSync(oneDriveDir, { recursive: true });
+    const oneDriveRes = await toolCall("bash", { command: `rm -rf ${oneDriveDir}` }, homeCtx);
+    check(
+      "CLI-133: OneDrive - Company path is excluded as a cloud or shared location",
+      oneDriveRes?.block === true && /cloud or shared/i.test(oneDriveRes.reason) && selections.length === selBlocked,
+    );
     const wildcardRes = await toolCall("bash", { command: `rm -rf ${cachesDir}/*` }, homeCtx);
     check(
       "CLI-133: wildcard delete outside writable roots refuses before launch",
       wildcardRes?.block === true && /dynamic or wildcard/i.test(wildcardRes.reason) && selections.length === selBlocked,
     );
 
+    // 5b. Declining a later guard class leaves no one-time write grant signed.
+    const multiClassCmd = { command: `rm -rf ${fixtureDir} && npx prisma migrate dev --name cli133_fixture` };
+    nextSelection = ["Allow once and delete", "No, don't"];
+    const multiDeclined = await toolCall("bash", multiClassCmd, homeCtx);
+    check(
+      "CLI-133: cancelling at a later guard class signs no one-time write grant",
+      multiDeclined?.block === true && !multiClassCmd.command.startsWith("# vinci-write-grant:"),
+    );
+
     // 6. Single-file save from HOME offers file-only access and never grants all of HOME.
     const homeNote = join(tempHome, "notes.txt");
     const homeOther = join(tempHome, "other.txt");
     const homeWriteSel = selections.length;
+    if (process.platform === "linux") {
+      const linuxNewRes = await toolCall("write", { path: "notes.txt", content: "note\n" }, homeCtx);
+      check(
+        "CLI-133: Linux refuses a new HOME single-file grant before recording a broken session grant",
+        linuxNewRes?.block === true &&
+          /Bubblewrap cannot grant file-only access to a new file/i.test(linuxNewRes.reason) &&
+          !toolDefinitions.vinciSandboxWriteGranted(tempHome, homeNote) &&
+          selections.length === homeWriteSel,
+      );
+      writeFileSync(homeNote, "before\n");
+    }
     nextSelection = "Yes, allow it";
     const homeWriteRes = await toolCall("write", { path: "notes.txt", content: "note\n" }, homeCtx);
     const homeWritePrompt = selections[homeWriteSel];

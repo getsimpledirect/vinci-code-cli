@@ -2791,9 +2791,9 @@ function hasNonSequentialControlOp(command: string): boolean {
 
 function expandLeadingHome(raw: string, allowHomeExpand: boolean): string | null {
   if (raw === "~" || raw === "$HOME" || raw === "${HOME}") return allowHomeExpand ? homedir() : null;
-  if (raw.startsWith("~/")) return allowHomeExpand ? join(homedir(), raw.slice(2)) : null;
-  if (raw.startsWith("$HOME/")) return allowHomeExpand ? join(homedir(), raw.slice(6)) : null;
-  if (raw.startsWith("${HOME}/")) return allowHomeExpand ? join(homedir(), raw.slice(8)) : null;
+  if (raw.startsWith("~/")) return allowHomeExpand ? `${homedir()}${sep}${raw.slice(2)}` : null;
+  if (raw.startsWith("$HOME/")) return allowHomeExpand ? `${homedir()}${sep}${raw.slice(6)}` : null;
+  if (raw.startsWith("${HOME}/")) return allowHomeExpand ? `${homedir()}${sep}${raw.slice(8)}` : null;
   if (raw.startsWith("~")) return null;
   return raw;
 }
@@ -2812,6 +2812,7 @@ type RmTargetEntry = {
 type RmTargetAnalysis = {
   targets: RmTargetEntry[];
   ambiguousOutside?: string;
+  unresolvedDynamicTargets: string[];
 };
 
 function staticPrefixBeforeDynamic(raw: string, allowHomeExpand: boolean): string | null {
@@ -2830,7 +2831,11 @@ function inspectRecursiveForceRmTargets(command: string, cwd: string): RmTargetA
   if (invocations.length === 0) return null;
   const tokens = shellWriteTokens(command, 0);
   if (!tokens.ok) {
-    return { targets: [], ambiguousOutside: "The delete command could not be parsed cleanly enough to grant folder access." };
+    return {
+      targets: [],
+      ambiguousOutside: "The delete command could not be parsed cleanly enough to grant folder access.",
+      unresolvedDynamicTargets: [],
+    };
   }
   const hasHomeOverride = tokens.commands.some((part) =>
     part.words.some((word) => /^HOME=/.test(word)),
@@ -2844,6 +2849,7 @@ function inspectRecursiveForceRmTargets(command: string, cwd: string): RmTargetA
         /^(?:if|then|elif|else|fi|for|while|until|case|esac|select|coproc|function|exec|eval)$/i.test(part.words[0] ?? ""),
     );
   const targets: RmTargetEntry[] = [];
+  const unresolvedDynamicTargets: string[] = [];
   let effectiveCwd = consumerWritePath(cwd, cwd) ?? resolve(cwd);
   let cwdAmbiguous = nonSequential;
   let ambiguousOutside: string | undefined;
@@ -2881,6 +2887,7 @@ function inspectRecursiveForceRmTargets(command: string, cwd: string): RmTargetA
         if (!raw) continue;
         const expanded = expandLeadingHome(raw, allowHomeExpand);
         if (expanded === null || hasDynamicShellChars(expanded)) {
+          unresolvedDynamicTargets.push(formatDisplayTarget(raw));
           const prefix = staticPrefixBeforeDynamic(raw, allowHomeExpand);
           if (prefix) {
             const absPrefix = isAbsolute(prefix) ? prefix : `${effectiveCwd}${sep}${prefix}`;
@@ -2889,6 +2896,8 @@ function inspectRecursiveForceRmTargets(command: string, cwd: string): RmTargetA
               targets.push({ displayPath: formatDisplayTarget(check.canonical), status: "cloud" });
             } else if (check.status === "protected") {
               targets.push({ displayPath: formatDisplayTarget(check.canonical), status: "protected" });
+            } else if (check.status === "symlink") {
+              targets.push({ displayPath: formatDisplayTarget(resolve(absPrefix)), status: "symlink" });
             } else if (check.status === "ok" && !vinciSandboxWriteGranted(cwd, check.target.path)) {
               ambiguousOutside = `Cannot grant folder access for dynamic or wildcard target "${formatDisplayTarget(raw)}". Name the exact folders or run a read-only preview first.`;
             }
@@ -2897,10 +2906,13 @@ function inspectRecursiveForceRmTargets(command: string, cwd: string): RmTargetA
         }
         const candidate = isAbsolute(expanded) ? expanded : `${effectiveCwd}${sep}${expanded}`;
         if (cwdAmbiguous && !isAbsolute(expanded)) {
+          unresolvedDynamicTargets.push(formatDisplayTarget(raw));
           // Only fail closed when the relative path cannot be resolved safely inside cwd.
           const fallbackCheck = vinciInspectOneTimeWriteTarget(cwd, `${cwd}${sep}${expanded}`);
           if (fallbackCheck.status === "cloud" || fallbackCheck.status === "protected") {
             targets.push({ displayPath: formatDisplayTarget(fallbackCheck.canonical), status: fallbackCheck.status });
+          } else if (fallbackCheck.status === "symlink") {
+            targets.push({ displayPath: formatDisplayTarget(resolve(`${cwd}${sep}${expanded}`)), status: "symlink" });
           } else if (fallbackCheck.status === "ok" && !vinciSandboxWriteGranted(cwd, fallbackCheck.target.path)) {
             ambiguousOutside = `Cannot safely verify the working directory for "${formatDisplayTarget(raw)}". Run the deletion as a separate direct command with explicit paths.`;
           }
@@ -2933,7 +2945,7 @@ function inspectRecursiveForceRmTargets(command: string, cwd: string): RmTargetA
       }
     }
   }
-  return { targets, ambiguousOutside };
+  return { targets, ambiguousOutside, unresolvedDynamicTargets };
 }
 
 async function confirmRmWithFolderAccess(
@@ -3822,6 +3834,14 @@ export default function (pi: ExtensionAPI) {
             };
           }
           const needsGrant = rmAnalysis.targets.filter((entry) => entry.status === "needs-grant" && entry.target);
+          if (needsGrant.length > 0 && rmAnalysis.unresolvedDynamicTargets.length > 0) {
+            return {
+              block: true,
+              reason:
+                `Blocked — nothing was started because this command mixes folder-access targets with unresolved or dynamic targets (${rmAnalysis.unresolvedDynamicTargets.join(", ")}). ` +
+                "Run explicit targets as separate commands so every deletion is shown before approval.",
+            };
+          }
           if (needsGrant.length > 0) {
             const alreadyTrusted =
               pendingGrants.includes(displayCommand.trim()) || isTrusted(ctx.cwd, displayCommand);
@@ -4123,6 +4143,18 @@ export default function (pi: ExtensionAPI) {
           consumerWritePath("/private/tmp", ctx.cwd),
         ].includes(directory);
         if (broadParent) {
+          if (
+            process.platform === "linux" &&
+            process.env.VINCI_NO_SANDBOX !== "1" &&
+            !existsSync(abs)
+          ) {
+            return {
+              block: true,
+              reason:
+                `Blocked — Bubblewrap cannot grant file-only access to a new file (${formatDisplayTarget(abs)}) before it exists, and Vinci will not grant all of ${formatDisplayTarget(directory)} for a single file. ` +
+                "Use a project directory or create the empty file first, then retry.",
+            };
+          }
           const ok = await confirmSafely(
             ctx,
             "Vinci — allow editing this one file?",

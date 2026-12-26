@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHmac } from "node:crypto";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmdirSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmdirSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -236,6 +236,42 @@ check("a signed cloud configuration scope preserves operational writes without a
   // Session reset invalidates an unused signed grant.
   const unusedCheck = sbx.vinciInspectOneTimeWriteTarget(home, fixture);
   assert.equal(unusedCheck.status, "ok");
+  // Wrong-cwd grant fails closed before launch.
+  const wrongCwdGrant = sbx.vinciSignOneTimeWriteGrant(`rm -rf ${sq(fixture)}`, cwd, [unusedCheck.target]);
+  let wrongCwdErr;
+  await assert.rejects(homeBash(wrongCwdGrant), (err) => { wrongCwdErr = err; return true; });
+  check(
+    "CLI-133: one-time write grant signed for another cwd fails closed before launch",
+    wrongCwdErr?.details?.sandboxDenied === true && wrongCwdErr?.details?.sandboxDenialReason === "grant-invalid" && existsSync(fixture),
+  );
+  // Directory and regular-file inode replacements fail closed before launch.
+  const replaceDir = join(caches, "ReplaceDir");
+  mkdirSync(replaceDir, { recursive: true });
+  const replaceDirCheck = sbx.vinciInspectOneTimeWriteTarget(home, replaceDir);
+  assert.equal(replaceDirCheck.status, "ok");
+  const replaceDirGrant = sbx.vinciSignOneTimeWriteGrant(`rm -rf ${sq(replaceDir)}`, home, [replaceDirCheck.target]);
+  rmdirSync(replaceDir);
+  mkdirSync(replaceDir, { recursive: true });
+  let replaceDirErr;
+  await assert.rejects(homeBash(replaceDirGrant), (err) => { replaceDirErr = err; return true; });
+  const replaceFile = join(caches, "replace-file.tmp");
+  writeFileSync(replaceFile, "old");
+  const replaceFileCheck = sbx.vinciInspectOneTimeWriteTarget(home, replaceFile);
+  assert.equal(replaceFileCheck.status, "ok");
+  const replaceFileGrant = sbx.vinciSignOneTimeWriteGrant(`rm -f ${sq(replaceFile)}`, home, [replaceFileCheck.target]);
+  unlinkSync(replaceFile);
+  writeFileSync(replaceFile, "new");
+  let replaceFileErr;
+  await assert.rejects(homeBash(replaceFileGrant), (err) => { replaceFileErr = err; return true; });
+  check(
+    "CLI-133: replaced directory and regular-file inodes fail closed before launch",
+    replaceDirErr?.details?.sandboxDenied === true &&
+      replaceDirErr?.details?.sandboxDenialReason === "grant-invalid" &&
+      existsSync(replaceDir) &&
+      replaceFileErr?.details?.sandboxDenied === true &&
+      replaceFileErr?.details?.sandboxDenialReason === "grant-invalid" &&
+      readFileSync(replaceFile, "utf8") === "new",
+  );
   const unusedGrant = sbx.vinciSignOneTimeWriteGrant(`rm -rf ${sq(fixture)}`, home, [unusedCheck.target]);
   sbx.vinciResetSandboxPermissions();
   let resetErr;
