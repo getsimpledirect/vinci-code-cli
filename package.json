@@ -72,12 +72,13 @@
 			"zod": "4.6.6"
 		},
 		"execa": {
-			"cross-spawn": "6.0.10"
+			"cross-spawn": "6.0.10",
+			"semver": "5.7.3"
 		},
 		"node-forge": "$node-forge",
 		"rimraf": "6.1.2",
 		"source-map-js": "1.2.2",
-		"vite": "8.1.6",
+		"vite": "8.1.7",
 		"vitest": "4.1.12",
 		"gaxios": {
 			"rimraf": "6.1.2"
