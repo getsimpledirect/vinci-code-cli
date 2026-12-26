@@ -353,7 +353,10 @@ function afterRunner(words: readonly string[], start: number, runner: { valued: 
 function unwrapExecutableWords(input: string[]): string[] | null {
   let words = input;
   for (let depth = 0; depth < 8; depth += 1) {
-    while (/^[A-Za-z_]\w*=/.test(words[0] ?? "")) words = words.slice(1);
+    // One cut for all of them: a cut for each copies the whole list every time.
+    let assignments = 0;
+    while (/^[A-Za-z_]\w*=/.test(words[assignments] ?? "")) assignments++;
+    if (assignments > 0) words = words.slice(assignments);
     const executable = words[0]?.split("/").pop();
     const runsTheRest = RUNS_THE_REST.get(executable ?? "");
     if (runsTheRest) {
