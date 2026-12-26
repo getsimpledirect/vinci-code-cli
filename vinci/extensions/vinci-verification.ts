@@ -2325,10 +2325,11 @@ export default function (pi: ExtensionAPI) {
   type PendingCheckDigest = {
     cwd: string;
     command: string;
-    baselineMutationRevision: number;
+    baseline: WorkingTreeMutationBaseline;
     digest: WorkingTreeDigest;
   };
-  const pendingCheckDigests = new Map<string, PendingCheckDigest>();
+  // `null` marks a key that had overlapping in-flight calls so neither can apply the other's digest.
+  const pendingCheckDigests = new Map<string, PendingCheckDigest | null>();
   let deviationCheckedThisTurn = false;
   let mutatingBashThisTurn = false;
   // Changed and untracked paths when the user's prompt arrived; null outside a git repository.
@@ -2403,9 +2404,33 @@ export default function (pi: ExtensionAPI) {
       deviationMutationRevision: mutationRevision,
     };
   };
+  const hasContentSignature = (digest: WorkingTreeDigest): boolean => {
+    for (const entry of digest.tracked) {
+      if (entry.startsWith("\u0000content:")) return true;
+    }
+    return false;
+  };
+  const resolveGitTopLevel = async (cwd: string): Promise<string | null> => {
+    try {
+      const rootResult = await pi.exec("git", ["rev-parse", "--show-toplevel"], {
+        cwd,
+        timeout: WORKING_TREE_DIGEST_TIMEOUT_MS,
+      });
+      if (rootResult.code !== 0 || rootResult.killed || !rootResult.stdout.trim()) return null;
+      return realpathSync(rootResult.stdout.trim());
+    } catch {
+      return null;
+    }
+  };
+  const sameGitWorktree = async (cwdA: string, cwdB: string): Promise<boolean> => {
+    if (cwdA === cwdB) return true;
+    const [rootA, rootB] = await Promise.all([resolveGitTopLevel(cwdA), resolveGitTopLevel(cwdB)]);
+    return rootA !== null && rootA === rootB;
+  };
   const capturePreCheckDigest = async (
     cwd: string,
     command: string,
+    checkCwd = cwd,
   ): Promise<PendingCheckDigest | undefined> => {
     const baseline = turnMutationBaseline;
     const stateNow = getVinciVerificationState();
@@ -2418,12 +2443,15 @@ export default function (pi: ExtensionAPI) {
     ) {
       return undefined;
     }
+    if (!(await sameGitWorktree(cwd, checkCwd))) return undefined;
     const digest = await captureWorkingTreeDigest(pi, cwd);
-    if (!digest || turnMutationBaseline !== baseline) return undefined;
+    if (!digest || !hasContentSignature(digest) || turnMutationBaseline !== baseline) {
+      return undefined;
+    }
     return {
       cwd,
       command,
-      baselineMutationRevision: baseline.mutationRevision,
+      baseline,
       digest,
     };
   };
@@ -2437,9 +2465,8 @@ export default function (pi: ExtensionAPI) {
       !preCheck ||
       preCheck.cwd !== cwd ||
       preCheck.command !== command ||
-      !turnMutationBaseline ||
+      turnMutationBaseline !== preCheck.baseline ||
       turnMutationBaseline.cwd !== cwd ||
-      turnMutationBaseline.mutationRevision !== preCheck.baselineMutationRevision ||
       stateNow.variant !== "normal" ||
       stateNow.status !== "passed" ||
       stateNow.mutationRevision > turnMutationBaseline.mutationRevision
@@ -2698,7 +2725,7 @@ export default function (pi: ExtensionAPI) {
       const { directory } = workingDirectoryCommand(command);
       const target = directory?.value ?? "";
       const runDir = state.commandCwd ?? (target ? (target.startsWith("/") ? target : join(ctx.cwd, target)) : ctx.cwd);
-      const preCheck = await capturePreCheckDigest(ctx.cwd, command);
+      const preCheck = await capturePreCheckDigest(ctx.cwd, command, runDir);
       const result = await pi.exec(invocation.executable, invocation.args, {
         cwd: runDir,
         signal,
@@ -2851,8 +2878,21 @@ export default function (pi: ExtensionAPI) {
     }
     const checkClass = classifyVerificationCommand(command);
     if (checkClass && isDirectVerificationCommand(command)) {
-      preCheck = await capturePreCheckDigest(ctx.cwd, command);
-      if (preCheck) pendingCheckDigests.set(checkDigestKey, preCheck);
+      if (pendingCheckDigests.has(checkDigestKey)) {
+        pendingCheckDigests.set(checkDigestKey, null);
+      } else {
+        const captured = await capturePreCheckDigest(
+          ctx.cwd,
+          command,
+          commandExecutionCwd(command, ctx.cwd),
+        );
+        if (pendingCheckDigests.has(checkDigestKey)) {
+          pendingCheckDigests.set(checkDigestKey, null);
+        } else if (captured) {
+          preCheck = captured;
+          pendingCheckDigests.set(checkDigestKey, captured);
+        }
+      }
     }
     if (checkClass !== "behavioral") return keepUndo(false);
     recordVinciVerificationAttempt(command, checkClass);
@@ -2888,8 +2928,9 @@ export default function (pi: ExtensionAPI) {
       typeof rawToolCallId === "string" && rawToolCallId.length > 0
         ? `id:${rawToolCallId}`
         : `cmd:${command}`;
-    const preCheck = pendingCheckDigests.get(checkDigestKey);
+    const pendingDigestEntry = pendingCheckDigests.get(checkDigestKey);
     pendingCheckDigests.delete(checkDigestKey);
+    const preCheck = pendingDigestEntry ?? undefined;
     // The bash tool's raw output is its first block; later blocks may be guard-added guidance.
     // Keep read-only commands eligible: the same startup failure also prevents inspecting a diff.
     sandboxStartupOutput = event.isError ? sandboxStartupFailure(textContent(event.content.slice(0, 1))) : "";
