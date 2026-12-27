@@ -163,7 +163,10 @@ describe("CLI-157: commands a shell gets in another way", () => {
 		expect(await run("for [ in a; do cat .env; done")).toMatchObject({ ran: false, asked: [CREDENTIALS] });
 		const loops = Array.from({ length: 1500 }, (_, at) => `for v${at} in a; do ls $v${at}; done`).join("; ");
 		const start = performance.now();
-		expect(await run(`${loops}; for f in a.ts .env; do cat $f; done`)).toMatchObject({ ran: false, asked: [CREDENTIALS] });
+		expect(await run(`${loops}; for f in a.ts .env; do cat $f; done`)).toMatchObject({
+			ran: false,
+			asked: [CREDENTIALS],
+		});
 		expect(performance.now() - start).toBeLessThan(2000);
 	});
 
