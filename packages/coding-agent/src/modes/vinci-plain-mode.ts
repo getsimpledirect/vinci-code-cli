@@ -19,6 +19,7 @@ import type { AgentSession } from "../core/agent-session.ts";
 import type { AgentSessionRuntime } from "../core/agent-session-runtime.ts";
 import { noOpUIContext } from "../core/extensions/runner.ts";
 import { FooterDataProvider } from "../core/footer-data-provider.ts";
+import { vinciMaskEnabled, vinciMaskSecrets } from "../core/vinci-mask-secrets.ts";
 import { VinciPlainStreamHold } from "../core/vinci-stream-mask.ts";
 import { vinciStripControlText } from "../utils/ansi.ts";
 import { openBrowser } from "../utils/open-browser.ts";
@@ -517,7 +518,9 @@ export async function runVinciPlainMode(runtime: AgentSessionRuntime, options: P
 				try {
 					await current.compact();
 				} catch (error) {
-					lines.write(`Error - ${vinciStripControlText(error instanceof Error ? error.message : String(error))}`);
+					// The reason can quote a provider's answer, and with it a key.
+					const reason = vinciStripControlText(error instanceof Error ? error.message : String(error));
+					lines.write(`Error - ${vinciMaskEnabled() ? vinciMaskSecrets(reason) : reason}`);
 				}
 			} else if (input === "/commands" || input === "/help") {
 				lines.write(["Available slash commands:", ...formatPlainSlashCommands(current)].join("\n"));
