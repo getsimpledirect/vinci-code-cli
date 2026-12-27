@@ -30,6 +30,8 @@ const lockJsonFiles = [];
 // https://github.com/advisories/GHSA-cf2h-pxjq-68xw
 // https://github.com/advisories/GHSA-c859-jr93-m5j4
 // https://github.com/advisories/GHSA-37g9-w4hg-h9qr
+// https://github.com/advisories/GHSA-p4f5-76q4-ffq7
+// https://github.com/advisories/GHSA-rfgr-cjwv-66j6
 const securityVersions = {
 	"cross-spawn": { 6: "6.0.10", 7: "7.1.2" },
 	glob: { 14: "14.0.7" },
@@ -40,7 +42,8 @@ const securityVersions = {
 	undici: { 6: "6.29.1", 7: "7.30.1", 8: "8.12.2" },
 	zod: { 4: "4.6.6" },
 	"source-map-js": { 1: "1.2.2" },
-	vite: { 8: "8.1.6" },
+	semver: { 5: "5.7.3", 7: "7.8.6" },
+	vite: { 8: "8.1.7" },
 	vitest: { 4: "4.1.12" },
 	"@vitest/mocker": { 4: "4.1.12" },
 	"@vitest/coverage-v8": { 4: "4.1.12" },
