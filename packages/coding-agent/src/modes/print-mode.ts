@@ -473,6 +473,8 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntime, options: Pr
 		await session.bindExtensions({
 			mode: mode === "json" ? "json" : "print",
 			headlessNotify: (message, type = "info") => {
+				// [vinci] CLI-160: a named wait of up to five minutes is no silent provider.
+				prestreamWatchdog?.activity();
 				const safe = vinciMaskEnabled() ? vinciMaskSecrets(message) : message;
 				process.stderr.write(`[${type}] ${safe}\n`);
 			},

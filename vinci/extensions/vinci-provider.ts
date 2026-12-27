@@ -29,6 +29,8 @@ const VINCI_TERMINAL_BUDGET_ERROR =
   /budget[_ -]?exhausted|insufficient[_ -]?quota|out of credits?|credit is used up|free allowance is used up|per-request spending limit/i;
 const SAFE_TASK_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 const MAX_RETRY_AFTER_MS = 300_000;
+// Print mode stops a run after three minutes without a sign of life, so a wait says that it goes on.
+const WAIT_NOTICE_EVERY_MS = 60_000;
 const MAX_IN_FLIGHT_RETRIES = 3;
 const MAX_TOTAL_402_RETRIES = 10;
 const CONTINUE_SMALLER_STEPS =
@@ -518,12 +520,17 @@ export default function (pi: ExtensionAPI) {
       const waitMs = rateLimitedUntil - Date.now();
       rateLimitedUntil = undefined;
       if (waitMs > 0) {
-        const notice = `Vinci is busy. Trying again in ${Math.ceil(waitMs / 1000)} s.`;
-        if (ctx.hasUI) ctx.ui.notify(`${notice} Press Esc to stop.`, "info");
-        else console.error(notice); // a script would otherwise see nothing for minutes
         // The clock can be set back meanwhile; never wait longer than the cap.
-        await sleep(Math.min(waitMs, MAX_RETRY_AFTER_MS), waitSignal);
-        if (waitSignal.aborted) return;
+        let left = Math.min(waitMs, MAX_RETRY_AFTER_MS);
+        while (left > 0) {
+          const notice = `Vinci is busy. Trying again in ${Math.ceil(left / 1000)} s.`;
+          // Without a screen print mode writes it to stderr, and each notice counts as activity there.
+          ctx.ui.notify(ctx.hasUI ? `${notice} Press Esc to stop.` : notice, "info");
+          const step = ctx.hasUI ? left : Math.min(left, WAIT_NOTICE_EVERY_MS);
+          await sleep(step, waitSignal);
+          if (waitSignal.aborted) return;
+          left -= step;
+        }
       }
     }
     if (typeof event.payload !== "object" || event.payload === null) return;

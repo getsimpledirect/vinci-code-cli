@@ -199,21 +199,36 @@ test("W6 other providers, a success and a later failure without a reply don't in
   assert.equal(next.sent, true, "W6 a dropped connection is not a 429");
 }));
 
-test("W7 without a screen it waits just the same and says so on stderr", () => withClock(async (clock) => {
-  const lines = [];
-  const real = console.error;
-  console.error = (line) => lines.push(line);
+test("W7 without a screen it waits just the same and says every minute that it goes on", () => withClock(async (clock) => {
   const f = fixture({ hasUI: false });
-  await f.respond(429, { "retry-after": "20" });
+  await f.respond(429, { "retry-after": "240" });
   await f.fail(BUSY);
   const next = start(f);
-  await clock.advance(19_999);
+  for (const _ of [1, 2, 3]) await clock.advance(60_000);
+  await clock.advance(59_999);
+  assert.equal(next.sent, false, "W7 must not send before 240 s");
+  await clock.advance(1);
+  assert.equal(next.sent, true, "W7 must send at 240 s");
+  assert.deepEqual(f.notes, [240, 180, 120, 60].map((left) => `Vinci is busy. Trying again in ${left} s.`));
+
+  await f.respond(429, { "retry-after": "20" });
+  await f.fail(BUSY);
+  const short = start(f);
+  await clock.advance(20_000);
+  assert.equal(short.sent, true);
+  assert.equal(f.notes.length, 5, "W7 a short wait is named once");
+}));
+
+test("W7b with a screen a long wait is named once", () => withClock(async (clock) => {
+  const f = fixture();
+  await f.respond(429, { "retry-after": "240" });
+  await f.fail(BUSY);
+  const next = start(f);
+  await clock.advance(239_999);
   assert.equal(next.sent, false);
   await clock.advance(1);
-  console.error = real;
   assert.equal(next.sent, true);
-  assert.deepEqual(f.notes, []);
-  assert.deepEqual(lines, ["Vinci is busy. Trying again in 20 s."]);
+  assert.deepEqual(f.notes, ["Vinci is busy. Trying again in 240 s. Press Esc to stop."]);
 }));
 
 test("W8 no wait is ever named with a number the retry rule reads as a status", () => withClock(async () => {
