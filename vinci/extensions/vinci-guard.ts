@@ -2676,13 +2676,27 @@ function readsWholeEnvironment(name: string, args: readonly string[]): boolean {
   });
 }
 
+/** `docker compose config` prints the project with the values of its .env and env_file filled in. */
+function printsComposeSettings(name: string, words: readonly string[]): boolean {
+  let at = 0;
+  if (/^(?:docker|podman)$/.test(name)) {
+    at = 1;
+    while (words[at]?.startsWith("-")) at += /^(?:-[cHl]|--(?:context|host|config|log-level|connection|url))$/.test(words[at]) ? 2 : 1;
+    if (words[at] !== "compose") return false;
+  } else if (!/^(?:docker|podman)-compose$/.test(name)) return false;
+  at++;
+  while (words[at]?.startsWith("-")) at += /^(?:-[fp]|--(?:file|project-name|project-directory|profile|env-file|ansi|progress|parallel))$/.test(words[at]) ? 2 : 1;
+  // These print names or nothing.
+  return /^(?:config|convert)$/.test(words[at] ?? "") && !words.slice(at + 1).some((word) => /^(?:-q|--(?:quiet|services|images|volumes|networks|models|profiles|hash(?:=.*)?|help))$/.test(word));
+}
+
 /** Prints every variable: `env`, `printenv`, `set` or `export -p` with nothing to run. `set -e` and
  *  `env NODE_ENV=test npm test` print none (CLI-153). */
 function printsEnvironment(input: string[]): boolean {
   const words = input.slice(Math.max(0, input.findIndex((word) => !/^[A-Za-z_]\w*=/.test(word))));
   const name = (words[0]?.split("/").pop() ?? "").toLowerCase();
   if (name === "printenv") return true;
-  if (readsWholeEnvironment(name, words.slice(1))) return true;
+  if (readsWholeEnvironment(name, words.slice(1)) || printsComposeSettings(name, words)) return true;
   if (name === "xargs") return printsEnvironment(xargsTrailingCommand(words) ?? []);
   if (name === "find") return (parseFindDestructive(words)?.execPayloads ?? []).some(printsEnvironment);
   // The inputs come after the command: `parallel env ::: a` runs `env a`.

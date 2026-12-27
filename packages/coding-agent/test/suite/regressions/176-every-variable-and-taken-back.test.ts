@@ -89,6 +89,10 @@ describe("CLI-176", () => {
 		"Rscript -e 'Sys.getenv()'",
 		"pwsh -c 'gci env:'",
 		"pwsh -Command 'Get-ChildItem Env:* | Format-Table'",
+		"docker compose config",
+		"docker compose -f compose.yml --profile dev config --format json",
+		"docker-compose config",
+		"docker --context a compose convert",
 	])("asks before every variable is printed: %s", async (command) => {
 		expect(await run(command)).toMatchObject({ ran: false, asked: [CREDENTIALS] });
 		expect(await run(command, "Yes, allow it")).toMatchObject({ ran: true, asked: [CREDENTIALS] });
@@ -126,6 +130,12 @@ describe("CLI-176", () => {
 		"find . -name '*.ts' -exec env {} \\;",
 		"parallel env ::: a",
 		"find . -name '*.ts' -exec node --check {} \\;",
+		"docker compose config --services",
+		"docker compose config -q",
+		"docker compose up config",
+		"docker compose -f config up",
+		"docker compose ps",
+		"docker config ls",
 	])("runs with no question: %s", async (command) => {
 		expect(await run(command)).toEqual({ ran: true, asked: [], reason: "" });
 	});
