@@ -116,6 +116,66 @@ describe("CLI-156: only a usable summary replaces the conversation", () => {
 		expect(s.internals._vinciThresholdCompacted).toBe(true);
 	});
 
+	/** One prompt through the public loop. Request 1 fills the window, request 2 is the summary, the rest are short answers. */
+	async function promptLoop(onSummary: (harness: Harness) => "stored" | "stopped", cancel = false) {
+		const harness = await createHarness({
+			settings: { compaction: { keepRecentTokens: 1 } },
+			extensionFactories: cancel ? [(pi) => pi.on("session_before_compact", () => ({ cancel: true }))] : undefined,
+		});
+		harnesses.push(harness);
+		const window = harness.getModel().contextWindow;
+		const requests: string[] = [];
+		harness.session.agent.streamFn = (used) => {
+			const kind = requests.length === 0 ? "answer" : harness.session.isCompacting ? "summary" : "continue";
+			requests.push(kind);
+			const stream = createAssistantMessageEventStream();
+			const base = { api: used.api, provider: used.provider, model: used.id };
+			queueMicrotask(() => {
+				if (kind === "summary" && onSummary(harness) === "stopped") {
+					const message = {
+						...fauxAssistantMessage(""),
+						...base,
+						stopReason: "aborted" as const,
+						usage: usage(0),
+					};
+					stream.push({ type: "error", reason: "aborted", error: message });
+					return;
+				}
+				const text = kind === "summary" ? USABLE[0][1] : "done";
+				const message = {
+					...fauxAssistantMessage(text),
+					...base,
+					usage: usage(kind === "answer" ? window - 1 : 10),
+				};
+				stream.push({ type: "done", reason: "stop", message });
+			});
+			return stream;
+		};
+		await harness.session.prompt("run the python script");
+		return { requests, ends: harness.eventsOfType("compaction_end") };
+	}
+
+	it("Esc during the automatic summary: no paid request goes out after it", async () => {
+		const { requests, ends } = await promptLoop((harness) => {
+			harness.session.abortCompaction();
+			return "stopped";
+		});
+		expect(requests).toEqual(["answer", "summary"]);
+		expect(ends.map((end) => [end.reason, end.aborted])).toEqual([["threshold", true]]);
+	});
+
+	it("an extension that cancels the shortening: no paid request goes out after it", async () => {
+		const { requests, ends } = await promptLoop(() => "stored", true);
+		expect(requests).toEqual(["answer"]);
+		expect(ends.map((end) => [end.reason, end.aborted])).toEqual([["threshold", true]]);
+	});
+
+	it("control: a good automatic summary is followed by exactly one request", async () => {
+		const { requests, ends } = await promptLoop(() => "stored");
+		expect(requests).toEqual(["answer", "summary", "continue"]);
+		expect(ends.map((end) => [end.reason, end.aborted])).toEqual([["threshold", false]]);
+	});
+
 	it("a branch summary is checked too, but not when the user's own format replaced ours", async () => {
 		const s = await session(NOT_A_SUMMARY[0][1]);
 		const options = {

@@ -2881,9 +2881,6 @@ export class AgentSession {
 			contextTokens = directContextTokens;
 		}
 		if (shouldCompact(contextTokens, contextWindow, settings)) {
-			// [vinci] Flag a threshold compaction so _runAgentPrompt can auto-continue the turn (the
-			// turn ends here and Pi normally waits for the user to type "continue"). VINCI_CODE only.
-			if (process.env.VINCI_CODE === "1") this._vinciThresholdCompacted = true;
 			return await this._runAutoCompaction("threshold", false);
 		}
 		return false;
@@ -2902,6 +2899,9 @@ export class AgentSession {
 			settings.keepRecentTokens = Math.min(settings.keepRecentTokens, Math.floor(this.model.contextWindow * 0.3));
 		}
 		let started = false;
+		// [vinci] CLI-156: set again only once a summary is stored, so no other way out (Esc, an extension's
+		// cancel, a missing key, an error) can leave an automatic, paid "continue" behind.
+		if (reason === "threshold") this._vinciThresholdCompacted = false;
 
 		try {
 			if (!this.model) {
@@ -3007,6 +3007,9 @@ export class AgentSession {
 			}
 
 			this.sessionManager.appendCompaction(summary, firstKeptEntryId, tokensBefore, details, fromExtension);
+			// [vinci] Flag a threshold compaction so _runAgentPrompt can auto-continue the turn (the
+			// turn ends here and Pi normally waits for the user to type "continue"). VINCI_CODE only.
+			if (reason === "threshold" && process.env.VINCI_CODE === "1") this._vinciThresholdCompacted = true;
 			const newEntries = this.sessionManager.getEntries();
 			const sessionContext = this.sessionManager.buildSessionContext();
 			this.agent.state.messages = sessionContext.messages;
