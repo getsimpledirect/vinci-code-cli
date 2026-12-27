@@ -527,12 +527,12 @@ function gitDiscardWhy(words: string[], cwd?: string, isOwn?: (path: string) => 
   if (action === "checkout" && files && !own) return "git checkout of files — discards their changes";
   if (action === "switch" && (has("f", "--force") || has("", "--discard-changes"))) return "git switch -f — discards changes";
   // `--staged` alone only takes files out of the next commit; the files themselves stay as they are.
-  if (action === "restore" && files && !own && (!has("S", "--staged") || has("W", "--worktree"))) {
+  if (action === "restore" && files && !own && (!has("S", "--staged") || has("", "--no-staged") || has("W", "--worktree"))) {
     return "git restore of files — discards their changes";
   }
   if (action === "stash" && /^(?:drop|clear)$/.test(rest[0] ?? "")) return `git stash ${rest[0]} — deletes saved changes`;
   if (action === "stash" && rest[0] === "pop") return "git stash pop — removes the saved copy of your changes";
-  if (action === "rm" && has("f", "--force") && !has("", "--cached")) return "git rm -f — deletes files with their changes";
+  if (action === "rm" && has("f", "--force") && (!has("", "--cached") || has("", "--no-cached"))) return "git rm -f — deletes files with their changes";
   if (action === "branch" && (/[DMC]/.test(letters) || has("f", "--force"))) return "git branch with force — can lose commits";
   if (action === "worktree" && rest[0] === "remove" && has("f", "--force")) return "git worktree remove --force — deletes its changes";
   return null;
@@ -2645,12 +2645,15 @@ export function isSensitiveReadPath(path: string): boolean {
 /** Every variable at once, as each language writes it. `process.env.PORT` and `ENV["PORT"]` are one of them.
  *  The lengths are limited so that a very long command is still read quickly. */
 const WHOLE_ENVIRONMENT: Array<[RegExp, RegExp]> = [
-  [/^(?:node|nodejs|bun|deno|tsx|ts-node)$/, /\b(?:process|Bun)\.env\b(?!\s*(?:\?\.|\.|\[))|\{[^{}]{0,200}\benv\b[^{}]{0,200}\}\s*=\s*(?:globalThis\.)?process\b(?!\s*\.)|\bprocess\s*\[\s*["'`]env["'`]\s*\](?!\s*(?:\?\.|\.|\[))|\bDeno\.env\.toObject\b/],
+  [/^(?:node|nodejs|bun|deno|tsx|ts-node)$/, /\b(?:process|Bun)(?:\?\.|\.)env\b(?!\s*(?:\?\.|\.|\[))|\bimport\(\s*["'`](?:node:)?process["'`]\s*\)[^;]{0,200}\.env\b(?!\s*(?:\?\.|\.|\[))|\{[^{}]{0,200}\benv\b[^{}]{0,200}\}\s*=\s*(?:globalThis\.)?process\b(?!\s*\.)|\bprocess\s*\[\s*["'`]env["'`]\s*\](?!\s*(?:\?\.|\.|\[))|\bDeno\.env\.toObject\b/],
   [/^python[\d.]*$/, /(?<!["']\s*(?:not\s+)?in\s+(?:os\.)?)(?<!\bimport\s+(?:\w+\s*,\s*)*)\benvironb?\b(?!\s*(?:\[|\.\s*(?:get|setdefault|pop|update)\b))/],
   [/^ruby[\d.]*$/, /\bENV\b(?!\s*(?:\[|\.\s*(?:fetch|key\?|has_key\?|include\?|delete)))/],
   [/^perl[\d.]*$/, /%(?:\{\s*)?(?:main::|::)?ENV\b/],
-  [/^php[\d.]*$/, /\bgetenv\s*\(\s*\)|\$_ENV\b(?!\s*\[)|\bphpinfo\b/],
+  [/^php[\d.]*$/, /\bgetenv\s*\(\s*\)|\$_(?:ENV|SERVER)\b(?!\s*\[)|\bphpinfo\b/],
   [/^[gmn]?awk$/, /\bENVIRON\b(?!\s*\[)(?<!["']\s*in\s+ENVIRON)/],
+  [/^[gj]?jq$/, /\$ENV\b(?!\s*[.[])|(?<![.\w$-])env\b(?!\s*[.:[(\w-])(?<![{,]\s*env(?=\s*[,}]))/],
+  [/^rscript$/, /\bSys\.getenv\s*\(\s*\)/],
+  [/^(?:pwsh|powershell)$/, /\b(?:gci|dir|ls|gi|get-childitem|get-item)\s+(?:-(?:literal)?path\s+)?env:[\\/]?\*?(?![\w*?\\/])/i],
 ];
 /** Hands the variables to a program it starts, which is no print: `spawn("npm", ["test"], { env: { ...process.env } })`. */
 const HANDS_ON_ENVIRONMENT = /\b(?:env\s*:\s*(?:\{\s*\.\.\.\s*)?process\.env|env\s*=\s*(?:\{\s*\*\*\s*|dict\(\s*)?os\.environ(?:\.copy\(\))?)\b/g;
@@ -2659,7 +2662,18 @@ const STARTS_A_PROGRAM = /\b(?:spawn|exec|execFile|fork)(?:Sync)?\s*\(|\b(?:run|
 function readsWholeEnvironment(name: string, args: readonly string[]): boolean {
   if (args.some((word) => /^\/proc\/[^/]+\/environ$/.test(word))) return true;
   const pattern = WHOLE_ENVIRONMENT.find(([program]) => program.test(name))?.[1];
-  return pattern !== undefined && args.some((word) => pattern.test(STARTS_A_PROGRAM.test(word) ? word.replace(HANDS_ON_ENVIRONMENT, "") : word));
+  if (pattern === undefined) return false;
+  return args.some((word, at) => {
+    if (/^[gj]?jq$/.test(name)) {
+      // `--arg env prod` names a variable, and a plain text in the filter is no code.
+      if (/^--(?:arg|argjson|slurpfile|rawfile)$/.test(args[at - 1] ?? "")) return false;
+      return pattern.test(word.replace(/"[^"\\]*"/g, '""'));
+    }
+    // `from os import environ as e`: from there on, `e` is the whole environment.
+    const renamed = /^python/.test(name) ? /\benvironb?\s+as\s+(\w+)/.exec(word) : null;
+    if (renamed && pattern.test(word.slice(renamed.index + renamed[0].length).replace(new RegExp(`\\b${renamed[1]}\\b`, "g"), "environ"))) return true;
+    return pattern.test(STARTS_A_PROGRAM.test(word) ? word.replace(HANDS_ON_ENVIRONMENT, "") : word);
+  });
 }
 
 /** Prints every variable: `env`, `printenv`, `set` or `export -p` with nothing to run. `set -e` and
@@ -2670,6 +2684,9 @@ function printsEnvironment(input: string[]): boolean {
   if (name === "printenv") return true;
   if (readsWholeEnvironment(name, words.slice(1))) return true;
   if (name === "xargs") return printsEnvironment(xargsTrailingCommand(words) ?? []);
+  if (name === "find") return (parseFindDestructive(words)?.execPayloads ?? []).some(printsEnvironment);
+  // The inputs come after the command: `parallel env ::: a` runs `env a`.
+  if (name === "parallel") return parallelLines(words).some((line) => printsEnvironment([...shellWords(line), "$PIPED"]));
   if (name === "set") return words.length === 1;
   if (/^(?:export|declare|typeset)$/.test(name)) return words.slice(1).every((word) => /^-[px]+$/.test(word));
   const runner = RUNS_THE_REST.get(name);

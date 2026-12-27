@@ -30,6 +30,7 @@
 - Stricter command checks for commands that throw work away or read credentials. `set -e; npm test`, `git clean -fn` and `cat .env.example` no longer ask (CLI-153).
 - Stricter command checks cover more ways of writing a command (CLI-157).
 - Stricter command checks for credentials files (CLI-158).
+- Stricter command checks, follow-up (CLI-176).
 - Fixed a refusal being stored in place of the conversation when Vinci Code shortened a long session: a reply without a single title is no longer taken for a summary, and the conversation stays as it was. The automatic, paid "continue" after shortening is no longer sent when the shortening failed or was stopped with Esc (CLI-156).
 - Fixed Vinci Code giving up after 14 seconds when Vinci is busy and names a longer wait: it now waits as long as the reply says, up to five minutes, and Esc ends the wait. With `vinci -p` it says once a minute that it still waits. A longer wait is named and not tried again. An account without a verified email now gets one line with the address instead of the raw reply (CLI-159, CLI-160).
 - Fixed a run that was asked for a change but had no tool that can write (such as `--tools read,grep,find,ls`) being recorded as `DONE` with exit code 0. It is now `BLOCKED` with exit code 3 and the reason "No files were changed, though the request asked for a change." The rule covers plain requests only; one with wording such as "if needed", "read-only" or "show me the patch" ends as before (CLI-175).
