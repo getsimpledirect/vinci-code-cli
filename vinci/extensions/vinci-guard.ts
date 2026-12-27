@@ -2663,15 +2663,16 @@ function readsWholeEnvironment(name: string, args: readonly string[]): boolean {
   if (args.some((word) => /^\/proc\/[^/]+\/environ$/.test(word))) return true;
   const pattern = WHOLE_ENVIRONMENT.find(([program]) => program.test(name))?.[1];
   if (pattern === undefined) return false;
+  if (/^(?:pwsh|powershell)$/.test(name)) return pattern.test(args.join(" "));
   return args.some((word, at) => {
     if (/^[gj]?jq$/.test(name)) {
       // `--arg env prod` names a variable, and a plain text in the filter is no code.
       if (/^--(?:arg|argjson|slurpfile|rawfile)$/.test(args[at - 1] ?? "")) return false;
-      return pattern.test(word.replace(/"[^"\\]*"/g, '""'));
+      return pattern.test(word.replace(/"(?:[^"\\]|\\[\s\S])*(?:"|$)/g, (text) => (text.includes("\\(") ? text : '""')));
     }
     // `from os import environ as e`: from there on, `e` is the whole environment.
     const renamed = /^python/.test(name) ? /\benvironb?\s+as\s+(\w+)/.exec(word) : null;
-    if (renamed && pattern.test(word.slice(renamed.index + renamed[0].length).replace(new RegExp(`\\b${renamed[1]}\\b`, "g"), "environ"))) return true;
+    if (renamed && new RegExp(`(?<!["']\\s*(?:not\\s+)?in\\s+)\\b${renamed[1]}\\b(?!\\s*(?:\\[|\\.\\s*(?:get|setdefault|pop|update)\\b))`).test(word.slice(renamed.index + renamed[0].length))) return true;
     return pattern.test(STARTS_A_PROGRAM.test(word) ? word.replace(HANDS_ON_ENVIRONMENT, "") : word);
   });
 }

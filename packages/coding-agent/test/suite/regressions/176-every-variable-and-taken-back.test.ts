@@ -93,6 +93,9 @@ describe("CLI-176", () => {
 		"docker compose -f compose.yml --profile dev config --format json",
 		"docker-compose config",
 		"docker --context a compose convert",
+		"pwsh -Command Get-ChildItem Env:",
+		"pwsh -NoProfile -c gci env:",
+		'jq -r \'"\\(.a): " + (env|tostring) + "x"\' a.json',
 	])("asks before every variable is printed: %s", async (command) => {
 		expect(await run(command)).toMatchObject({ ran: false, asked: [CREDENTIALS] });
 		expect(await run(command, "Yes, allow it")).toMatchObject({ ran: true, asked: [CREDENTIALS] });
@@ -136,6 +139,9 @@ describe("CLI-176", () => {
 		"docker compose -f config up",
 		"docker compose ps",
 		"docker config ls",
+		"pwsh -c gci env:PORT",
+		"python3 -c 'from os import environ as e;print(\"A\" in e)'",
+		"jq -r '\"\\(.a): \" + .env' a.json",
 	])("runs with no question: %s", async (command) => {
 		expect(await run(command)).toEqual({ ran: true, asked: [], reason: "" });
 	});
@@ -145,6 +151,8 @@ describe("CLI-176", () => {
 		["node", `node -e '${'import("process");'.repeat(6000)}'`],
 		["python", `python3 -c 'import os${" ".repeat(60_000)}; x = "environ as${" ".repeat(60_000)}"'`],
 		["jq", `jq '{${" ".repeat(60_000)}env,${"env,".repeat(12_000)}a}' a.json`],
+		["python, a new name", `python3 -c 'from os import environ as e; import ${"e,".repeat(60_000)}e'`],
+		["jq, one long text", `jq '"${'\\\\"'.repeat(30_000)}"' a.json`],
 	])("reads very long code quickly: %s", async (_name, command) => {
 		const started = Date.now();
 		expect((await run(command, "Yes, allow it")).ran).toBe(true);
