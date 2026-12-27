@@ -62,14 +62,6 @@ export type VinciTaskState = "DONE" | "DONE_UNVERIFIED" | "WAITING" | "BLOCKED";
 /** Reachable from two adjacent arms (verification off with nothing recorded; verification on with
  *  doc-only paths). Single-sourced so a mutation cannot silently target one copy. */
 const VINCI_DOC_ONLY_REASON = "Documentation change applied; no project check was required.";
-/** CLI-175: a change was asked for and this run had no tool that can write. */
-export const VINCI_NO_CHANGE_REASON = "No files were changed, though the request asked for a change.";
-// CLI-175: tools that only look, search or ask. A tool not named here may be able to write.
-const CANNOT_WRITE = new Set(["read", "grep", "find", "ls", "todo", "web_search", "web_fetch", "web_answer", "library_docs", "ask_user"]);
-/** True when none of the run's tools can write. A run without any tools cannot write either. */
-export function vinciToolsCannotWrite(tools: readonly string[]): boolean {
-  return tools.every((tool) => CANNOT_WRITE.has(tool));
-}
 export const VINCI_ASK_HOLDING_REASON = "The final reply asks for your go-ahead — the work is holding for your answer.";
 
 /**
@@ -229,8 +221,6 @@ type BuildOutcomeInput = {
   exhaustedRetryTries?: number;
   // Set by the session on the terminal agent_end when new input cancelled a pending auto-retry.
   retryCancelled?: VinciRetryCancelled;
-  // CLI-175: the request asks for a change to the project and no tool of this run can write.
-  changeWasImpossible?: boolean;
 };
 
 type TaskOutcomeStore = {
@@ -556,7 +546,6 @@ export function classifyVinciLocalTaskState(
   // Total tries when auto-retries ran out on a retryable error (see BuildOutcomeInput).
   exhaustedRetryTries?: number,
   retryCancelled?: VinciRetryCancelled,
-  changeWasImpossible = false,
 ): TaskClassification {
   if (verification.variant === "terminal-unverifiable") {
     return { state: "BLOCKED", reason: verification.summary };
@@ -719,10 +708,6 @@ export function classifyVinciLocalTaskState(
     return { state: "WAITING", reason: VINCI_ASK_HOLDING_REASON };
   }
   const attemptedWrite = attemptedFileChange(messages);
-  // CLI-175: the closing text can be honest ("I have no tool to edit") while a script reads DONE and exit 0.
-  if (changeWasImpossible && changedFiles.length === 0 && !attemptedWrite && !answeredQuestion) {
-    return { state: "BLOCKED", reason: VINCI_NO_CHANGE_REASON };
-  }
   return {
     state: "DONE",
     reason: verification.status === "passed"
@@ -773,11 +758,10 @@ export function classifyVinciTaskState(
   requiredOperations = vinciRequiredOperations(messages),
   exhaustedRetryTries?: number,
   retryCancelled?: VinciRetryCancelled,
-  changeWasImpossible = false,
 ): TaskClassification {
   const remoteVerdict = requiredOperations.length ? undefined : currentRemoteVerdict(verification);
   if (remoteVerdict && !isAcceptancePassStatus(remoteVerdict.status)) return remoteVerdictOutcome(remoteVerdict);
-  const local = classifyVinciLocalTaskState(messages, changedFiles, verification, requiredOperations, exhaustedRetryTries, retryCancelled, changeWasImpossible);
+  const local = classifyVinciLocalTaskState(messages, changedFiles, verification, requiredOperations, exhaustedRetryTries, retryCancelled);
   // A remote pass agrees with verified work but cannot report the interrupted summary, nor finish a cut task.
   return remoteVerdict && !local.wrapUpInterrupted && !local.cutOff ? remoteVerdictOutcome(remoteVerdict) : local;
 }
@@ -792,7 +776,7 @@ export function buildVinciTaskOutcome(input: BuildOutcomeInput): VinciTaskOutcom
     shellWriteRedirectToolCallIds.get(input.taskId),
     compoundCheckStops.get(input.taskId),
   );
-  const classified = classifyVinciTaskState(input.messages, changedFiles, input.verification, requiredOperations, input.exhaustedRetryTries, input.retryCancelled, input.changeWasImpossible);
+  const classified = classifyVinciTaskState(input.messages, changedFiles, input.verification, requiredOperations, input.exhaustedRetryTries, input.retryCancelled);
   // [#5/#6] A hard stop (the no-progress latch, or any harness refusal of a finalization step) is
   // a machine fact that outranks the narrative: the model's closing "done" — and even a remote
   // VERIFIED_PASS — cannot turn a frozen session into DONE or DONE_UNVERIFIED, and a closing
