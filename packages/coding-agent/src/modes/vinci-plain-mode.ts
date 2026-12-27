@@ -513,7 +513,12 @@ export async function runVinciPlainMode(runtime: AgentSessionRuntime, options: P
 				await current.reload();
 				writeHeader();
 			} else if (input === "/compact") {
-				await current.compact();
+				// A refused or stopped shortening leaves the conversation as it was: say so and go on.
+				try {
+					await current.compact();
+				} catch (error) {
+					lines.write(`Error - ${vinciStripControlText(error instanceof Error ? error.message : String(error))}`);
+				}
 			} else if (input === "/commands" || input === "/help") {
 				lines.write(["Available slash commands:", ...formatPlainSlashCommands(current)].join("\n"));
 			} else await prompt(input);

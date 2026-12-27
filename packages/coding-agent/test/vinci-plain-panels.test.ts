@@ -103,6 +103,31 @@ describe("Vinci plain / screen-reader panels and /commands (#205)", () => {
 		expect(commandBlocks[0]).toContain("  /quit - ");
 	});
 
+	it("says why /compact failed and goes on (CLI-156)", async () => {
+		const harness = await createHarnessWithExtensions({ responses: ["Unused"] });
+		cleanups.push(harness);
+		writeFileSync(join(harness.tempDir, ".vinci-welcome-v1"), "later\n");
+		const compact = vi.spyOn(harness.session, "compact");
+		const output: string[] = [];
+		// The first one is the session's own refusal, the second stands for a refused summary.
+		const inputs = ["/compact", "/compact", "/help", "/quit"];
+		vi.spyOn(VinciLines.prototype, "write").mockImplementation((line) => {
+			output.push(line);
+		});
+		vi.spyOn(VinciLines.prototype, "ask").mockImplementation(async () => {
+			if (inputs.length === 3) compact.mockRejectedValueOnce(new Error("Refused\x1b[31m summary"));
+			return inputs.shift();
+		});
+
+		await runVinciPlainMode(makeRuntime(harness), { agentDir: harness.tempDir, messages: [] });
+
+		expect(compact).toHaveBeenCalledTimes(2);
+		expect(inputs).toEqual([]);
+		const errors = output.filter((line) => line.startsWith("Error - "));
+		expect(errors).toEqual(["Error - Nothing to compact (session too small)", "Error - Refused summary"]);
+		expect(output.some((line) => line.startsWith("Available slash commands:"))).toBe(true);
+	});
+
 	it("sanitizes control sequences, deduplicates names, and includes prompt/skill entries in formatPlainSlashCommands", () => {
 		const fakeSession = {
 			extensionRunner: {
