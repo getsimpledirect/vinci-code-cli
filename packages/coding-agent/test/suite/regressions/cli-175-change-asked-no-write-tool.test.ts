@@ -27,6 +27,9 @@ describe("CLI-175: requests that ask for a change to the project", () => {
 		"Add a test for the empty list",
 		"Delete `src/old.ts`.",
 		"Create src/b.ts with an empty class",
+		"Fix the test in src/a.ts and tell me what you changed.",
+		"Fix the bug in src/a.ts and explain it.",
+		"Fix the test in src/a.ts, no other changes.",
 		"Add a note to docs/usage.md",
 	])("asks: %s", (text) => expect(requestAsksForProjectChange(text)).toBe(true));
 
@@ -54,6 +57,17 @@ describe("CLI-175: requests that ask for a change to the project", () => {
 		"Replace function: where is it defined?",
 		"Update handling in the parser module: how does it work?",
 		"Fix or rewrite the module: which do you advise?",
+		"Rename the function parseLine: which name do you advise?",
+		"Why does it fail? Fix the test in src/a.ts.",
+		// The order is taken back in other words.
+		"Fix the test in src/a.ts. No changes yet please.",
+		"Refactor the parser module. Leave everything as it is for now.",
+		"Fix the test in src/a.ts. No changes please.",
+		"Fix the test in src/a.ts. Just tell me what to change.",
+		"Fix the test in src/a.ts. Report findings only.",
+		"Fix the build. Tell me the steps.",
+		"Change the config: explain the options",
+		"Delete the file src/old.ts only after my answer",
 		// Code pasted into the message.
 		"Fix the bug in this function:\n```js\nconst a = b +;\n```",
 		"Fix this function: function add(a, b) { return a - b }",
@@ -99,8 +113,12 @@ describe("CLI-175: the recorded end state and the exit code", () => {
 
 	async function run(request: string, tools: string[] | undefined, reply: string, steps: object[] = []) {
 		const handlers: Record<string, ((event: object, ctx: object) => unknown)[]> = {};
-		const branch: { type: string; customType?: string; data?: { state: string; reason: string }; message?: object }[] =
-			[];
+		const branch: {
+			type: string;
+			customType?: string;
+			data?: { state: string; reason: string };
+			message?: object;
+		}[] = [];
 		registerReceipt({
 			on: (name: string, handler: (event: object, ctx: object) => unknown) => {
 				handlers[name] ??= [];
@@ -173,7 +191,11 @@ describe("CLI-175: the recorded end state and the exit code", () => {
 		const path = join(cwd, "total.ts");
 		writeFileSync(path, "export const total = 1;\n");
 		const [state, , code] = await run(FIX, [...LOOK, "write"], "Fixed.", [
-			{ role: "assistant", stopReason: "toolUse", content: [{ type: "toolCall", id: "w", name: "write", arguments: { path } }] },
+			{
+				role: "assistant",
+				stopReason: "toolUse",
+				content: [{ type: "toolCall", id: "w", name: "write", arguments: { path } }],
+			},
 			{ role: "toolResult", toolCallId: "w", toolName: "write", content: [], isError: false, timestamp: 1 },
 		]);
 		expect([state, code]).toEqual(["DONE_UNVERIFIED", 0]);
