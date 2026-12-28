@@ -463,4 +463,68 @@ await emit(
 check("streaming input containing 'plan' never flips the mode", (await writeBlocked()) === false);
 await emit(planHandlers, "session_start", {}, planCtx); // leave shared UI state in auto
 
+// The all-done review races a 30 s limit. Whatever ends the race, its timer must be gone: `vinci -p` ends by itself
+// when nothing is left to wait for, so a timer left behind keeps the finished command open (OPS-161).
+{
+  const { setTimeout: realSetTimeout, clearTimeout: realClearTimeout } = globalThis;
+  const LIMIT = 30000;
+  const limits = new Map();
+  globalThis.setTimeout = (callback, ms, ...args) => {
+    const handle = realSetTimeout(callback, ms, ...args);
+    if (ms === LIMIT) limits.set(handle, callback);
+    return handle;
+  };
+  globalThis.clearTimeout = (handle) => {
+    limits.delete(handle);
+    realClearTimeout(handle);
+  };
+  try {
+    const finish = async (review) => {
+      const { handlers, tools, sent, pi } = harness();
+      todo.default(pi, review);
+      await emit(handlers, "session_start", { type: "session_start" }, context);
+      const update = (status) =>
+        tools.get("todo").execute("plan", { steps: [{ title: "Only step", status }] }, undefined, undefined, context);
+      await update("doing");
+      return { result: update("done"), sent };
+    };
+    const reopened = ({ content }) => content[0].text.includes("last step reopened");
+
+    const quick = await finish(async () => ({ text: "Missing test.", verdict: "needs-work" }));
+    check("a quick review's findings still count", reopened(await quick.result));
+    check("a quick review leaves no limit timer", limits.size === 0);
+
+    const failed = await finish(async () => {
+      throw new Error("reviewer failed");
+    });
+    check("a failed review still never breaks the todo tool", !reopened(await failed.result));
+    check("a failed review leaves no limit timer", limits.size === 0);
+
+    const thrown = await finish(() => {
+      throw new Error("reviewer threw at once");
+    });
+    check("a review that throws at once still never breaks the todo tool", !reopened(await thrown.result));
+    check("a review that throws at once leaves no limit timer", limits.size === 0);
+
+    // Two reviews at once: ending one must not take the other's limit away.
+    let answer;
+    const slow = await finish(() => new Promise((resolve) => (answer = resolve)));
+    const other = await finish(async () => null);
+    await other.result;
+    check("a review that is still running keeps its own limit", limits.size === 1);
+    const [[handle, expire]] = limits;
+    realClearTimeout(handle);
+    expire(); // the 30 s are over
+    check("a review that takes too long still ends without its findings", !reopened(await slow.result));
+    check("a review that took too long leaves no limit timer", limits.size === 0);
+    const messages = slow.sent.length;
+    answer({ text: "Too late.", verdict: "needs-work" });
+    await new Promise((resolve) => setImmediate(resolve));
+    check("an answer after the limit changes nothing", slow.sent.length === messages);
+  } finally {
+    globalThis.setTimeout = realSetTimeout;
+    globalThis.clearTimeout = realClearTimeout;
+  }
+}
+
 console.log(`\ntodo-stall-integration: ${pass}/${pass} checks passed (stalled plans stop paying for reminders)`);

@@ -113,11 +113,13 @@ const gatewayError = (coded, provider = "vinci") => ({
 	errorMessage: GATEWAY_TIMEOUT,
 	...(coded ? { errorCode: "timeout" } : {}),
 });
-for (const [name, result, expected] of [
+const gatewayRetryCases = [
 	["coded Vinci timeout", gatewayError(true), 1],
 	["uncoded Vinci error", gatewayError(false), 5],
 	["timeout code from another provider", gatewayError(true, "openai"), 5],
-]) {
+];
+// Each fake response has its own call count. Overlap the real backoff waits within this table only.
+await Promise.all(gatewayRetryCases.map(async ([name, result, expected]) => {
 	let calls = 0;
 	const returned = await orchestrate.withRetry(async () => {
 		calls++;
@@ -125,7 +127,7 @@ for (const [name, result, expected] of [
 	});
 	assert.equal(returned.stopReason, "error");
 	assert.equal(calls, expected, `withRetry, ${name}: expected ${expected} calls, got ${calls}`);
-}
+}));
 
 // The worker's forced final answer (after its exploration steps run out) takes the same rule.
 for (const [coded, expectedFinals] of [
@@ -318,7 +320,7 @@ const BALANCE_402 = '402: {"error":{"code":"balance_exhausted","message":"Your V
 const IN_FLIGHT_402 = '402: {"error":{"code":"in_flight_budget_exhausted","message":"Other requests hold your remaining credit."}}';
 const AFFORD_402 = "402 You requested up to 1200 tokens, but can only afford 300";
 const refusedError = (errorMessage, provider = "vinci") => ({ stopReason: "error", provider, errorMessage });
-for (const [name, result, expected] of [
+const refusalRetryCases = [
 	["Vinci balance exhausted (402)", refusedError(BALANCE_402), 1],
 	["Vinci 402 without a code", refusedError("402 Payment Required"), 1],
 	["invalid key (401)", refusedError("401 invalid_api_key"), 1],
@@ -335,7 +337,8 @@ for (const [name, result, expected] of [
 	["Vinci's own max_tokens=402 message", refusedError("max_tokens=402; please retry"), 2],
 	["unknown error", refusedError("something unexpected happened"), 2],
 	["no message", { stopReason: "error", provider: "vinci" }, 2],
-]) {
+];
+await Promise.all(refusalRetryCases.map(async ([name, result, expected]) => {
 	let calls = 0;
 	const returned = await orchestrate.withRetry(async () => {
 		calls++;
@@ -343,7 +346,7 @@ for (const [name, result, expected] of [
 	}, undefined, 2);
 	assert.equal(returned.stopReason, "error");
 	assert.equal(calls, expected, `withRetry, ${name}: expected ${expected} calls, got ${calls}`);
-}
+}));
 assert.match(
 	orchestrate.finalErrorReason(refusedError(BALANCE_402), "task-1"),
 	/^BLOCKED: budget — Vinci credits are exhausted\. Review or restore credits at \S+\.$/,
