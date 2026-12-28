@@ -277,13 +277,18 @@ export default function (pi: ExtensionAPI, gradePlan: GradePlan = gradeChanges) 
       const wasAllDone = prev.length > 0 && prev.every((s) => s.status === "done");
       if (isAllDone && !wasAllDone) {
         let graded: { text: string; verdict: string } | null = null;
+        let gradeTimeout: ReturnType<typeof setTimeout> | undefined;
         try {
           graded = await Promise.race([
             gradePlan(ctx),
-            new Promise<null>((r) => setTimeout(() => r(null), 30000)),
+            new Promise<null>((r) => {
+              gradeTimeout = setTimeout(() => r(null), 30000);
+            }),
           ]);
         } catch {
           graded = null;
+        } finally {
+          if (gradeTimeout !== undefined) clearTimeout(gradeTimeout);
         }
         if (graded && (graded.verdict === "needs-work" || graded.verdict === "risky")) {
           if (currentRequestForbidsEdits(ctx)) {
