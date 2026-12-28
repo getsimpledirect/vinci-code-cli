@@ -57,6 +57,9 @@ const PLATFORM_ORIGIN = originOf(VINCI_PLATFORM_BASE_URL, "https://platform.gets
 /** Vinci Chat (the web app). */
 export const VINCI_CHAT_URL = withSourceCode(`${VINCI_WEB_ORIGIN}/chat`);
 
+/** Where an account confirms its email. No `source` here: this address is shown to be read and typed. */
+export const VINCI_ONBOARDING_URL = `${VINCI_WEB_ORIGIN}/onboarding`;
+
 /** Vinci Mobile get-page — the web app's QR/store chooser. */
 export const VINCI_MOBILE_GET_URL = withSourceCode(`${VINCI_WEB_ORIGIN}/get`);
 

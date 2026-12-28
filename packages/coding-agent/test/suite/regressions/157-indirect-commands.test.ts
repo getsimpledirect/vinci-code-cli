@@ -159,6 +159,17 @@ describe("CLI-157: commands a shell gets in another way", () => {
 		expect(performance.now() - start).toBeLessThan(2000);
 	});
 
+	it("reads a loop whose name is no name, and many loops cost no time", async () => {
+		expect(await run("for [ in a; do cat .env; done")).toMatchObject({ ran: false, asked: [CREDENTIALS] });
+		const loops = Array.from({ length: 1500 }, (_, at) => `for v${at} in a; do ls $v${at}; done`).join("; ");
+		const start = performance.now();
+		expect(await run(`${loops}; for f in a.ts .env; do cat $f; done`)).toMatchObject({
+			ran: false,
+			asked: [CREDENTIALS],
+		});
+		expect(performance.now() - start).toBeLessThan(2000);
+	});
+
 	it("never runs a delete of the home folder sent to a shell", async () => {
 		for (const command of ["echo 'rm -rf ~' | sh", "bash <<< 'rm -rf ~'", "r=rm; $r -rf ~"]) {
 			const result = await run(command, "Yes, run it");

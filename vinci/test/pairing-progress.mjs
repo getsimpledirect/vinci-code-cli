@@ -45,8 +45,13 @@ try {
           expires_in: 60,
         }));
       }
+      if (new URL(url).pathname === "/api/device/token/claim") {
+        assert.equal(options.headers.Authorization, "Bearer [filtered]");
+        events.push("claim");
+        return new Response(JSON.stringify({ ok: true }));
+      }
       assert.equal(new URL(url).pathname, "/api/device/token");
-      assert.deepEqual(JSON.parse(options.body), { device_code: "[filtered]" });
+      assert.deepEqual(JSON.parse(options.body), { device_code: "[filtered]", claim: true });
       const status = responses.shift();
       assert.ok(status, "unexpected extra poll");
       events.push(status);
@@ -59,7 +64,7 @@ try {
       onProgress(message) { progress.push(message); },
     });
     assert.equal(credentials.access, "[filtered]");
-    assert.deepEqual(events, ["start", "prompt", "authorization_pending", "authorization_pending", "slow_down", "authorization_pending", "success"]);
+    assert.deepEqual(events, ["start", "prompt", "authorization_pending", "authorization_pending", "slow_down", "authorization_pending", "success", "claim"]);
     assert.deepEqual(waits, [1000, 1000, 1000, 6000, 6000], "slow_down must retain its polling delay");
     assert.deepEqual(progress, ["Waiting for you to authorize in the browser…"], "one waiting line per login");
   }

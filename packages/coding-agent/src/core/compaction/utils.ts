@@ -3,7 +3,7 @@
  */
 
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import type { Message } from "@earendil-works/pi-ai";
+import type { AssistantMessage, Message } from "@earendil-works/pi-ai";
 
 // ============================================================================
 // File Operation Tracking
@@ -168,3 +168,25 @@ export function serializeConversation(messages: Message[]): string {
 export const SUMMARIZATION_SYSTEM_PROMPT = `You are a context summarization assistant. Your task is to read a conversation between a user and an AI assistant, then produce a structured summary following the exact format specified.
 
 Do NOT continue the conversation. Do NOT respond to any questions in the conversation. ONLY output the structured summary.`;
+
+// ============================================================================
+// [vinci] Usable summary (CLI-156)
+// ============================================================================
+
+/** A Markdown heading or a bold title at the start of a line, in any language: models translate the section names. */
+const SUMMARY_SECTION = /^[ \t]*(?:#{1,6}[ \t]+\S|\*\*[^*\n]+\*\*)/m;
+
+export const UNUSABLE_SUMMARY_MESSAGE =
+	"no usable summary came back, so the conversation was left as it was. Try /compact again, or start a new session with /new.";
+export const UNUSABLE_BRANCH_SUMMARY_MESSAGE =
+	"No usable summary came back, so nothing was changed. Try again, or continue without a summary.";
+
+/**
+ * The gateway can answer a summary request with a fixed reply of its own (a refusal, a withheld
+ * answer) that ends like any other answer. Stored as the summary, it would replace the conversation.
+ * The prompts ask for titled sections, so a text without any title is not a summary.
+ */
+export function isUsableSummary(response: AssistantMessage, summary: string): boolean {
+	if (process.env.VINCI_CODE !== "1" || response.stopReason === "aborted") return true;
+	return SUMMARY_SECTION.test(summary);
+}

@@ -394,6 +394,7 @@ run_group vinci-copy-integration node "${ROOT}/vinci/test/vinci-copy-integration
 run_group ask-checklist-integration node "${ROOT}/vinci/test/ask-checklist-integration.mjs"
 run_group issue-integration node "${ROOT}/vinci/test/issue-integration.mjs"
 run_group billing-codes-integration node "${ROOT}/vinci/test/billing-codes-integration.mjs"
+run_group refusal-and-wait-integration node "${ROOT}/vinci/test/refusal-and-wait-integration.mjs"
 run_group 402-classification-integration node "${ROOT}/vinci/test/402-classification-integration.mjs"
 run_group model-error-status-boundaries node --test "${ROOT}/vinci/test/model-error-status-boundaries.test.mjs"
 run_group 402-escalation-no-downgrade node "${ROOT}/vinci/test/402-escalation-no-downgrade.mjs"
@@ -844,6 +845,7 @@ run_group print-mode-liveness node --experimental-strip-types --input-type=modul
 run_group ui-state-integration node "${ROOT}/vinci/test/ui-state-integration.mjs"
 run_group vero-integration node "${ROOT}/vinci/test/vero-integration.mjs"
 run_group pairing-progress node "${ROOT}/vinci/test/pairing-progress.mjs"
+run_group pairing-recovery node "${ROOT}/vinci/test/pairing-recovery.mjs"
 run_group vero-presentation-sources node --test --test-reporter=tap "${ROOT}/vinci/test/vero-presentation-sources.test.mjs"
 run_group look-render node "${ROOT}/vinci/test/look-render.mjs"
 run_group launcher-presentation node "${ROOT}/vinci/test/launcher-presentation.mjs"
@@ -957,7 +959,7 @@ run_group coding-agent-cli-units node "${VITEST_CLI}" \
   "test/args.test.ts" "test/list-models.test.ts" "test/vinci-grader.test.ts" \
   "test/vinci-auth-ui.test.ts" "test/vinci-auth-guidance.test.ts" "test/vinci-recovery-guidance.test.ts" \
   "test/vinci-signin-link-safety.test.ts" "test/vinci-look.test.ts" \
-  "test/assistant-message.test.ts"
+  "test/assistant-message.test.ts" "test/suite/vinci-compaction-summary-guard.test.ts"
 # Remaining integrations drive the REAL modules directly (Node 23+ strips TS types at load).
 if node -e 'const [a,b]=process.versions.node.split(".").map(Number); process.exit(a>=23?0:1)'; then
   # bashIntent: the real "what it's doing" labels shown next to each shell command.
@@ -998,6 +1000,7 @@ fi
 # Integration: vinci-crew git mechanic — worktree isolation + diff + apply (real git, no gateway).
 run_group crew-integration node "${ROOT}/vinci/test/crew-integration.mjs"
 run_group orchestrate-integration node "${ROOT}/vinci/test/orchestrate-integration.mjs"
+run_group orchestrate-parts-integration node "${ROOT}/vinci/test/orchestrate-parts-integration.mjs"
 run_group council-integration node "${ROOT}/vinci/test/council-integration.mjs"
 # Integration: per-result context budget — read/grep/find keep tool output bounded (real modules).
 run_group resultbudget-integration node "${ROOT}/vinci/test/resultbudget-integration.mjs"

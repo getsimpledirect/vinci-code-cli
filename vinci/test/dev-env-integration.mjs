@@ -1116,11 +1116,12 @@ try {
   let pairingUrl;
   globalThis.fetch = async (url) => {
     pairingUrl = String(url);
-    return { ok: false, status: 503 };
+    // A final refusal: a server error would be tried again (OPS-164).
+    return new Response("", { status: 403 });
   };
   try {
     await providers.get("vinci").oauth.login({});
-    assert.fail("pairing against a 503 stub must throw");
+    assert.fail("pairing against a 403 stub must throw");
   } catch (error) {
     ok(
       "device pairing starts against the shared overridden platform URL",
