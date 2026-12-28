@@ -369,6 +369,7 @@ run_group docs-accuracy-integration node "${ROOT}/vinci/test/docs-accuracy-integ
 run_group check-secrets-patterns node --test "${ROOT}/scripts/check-secrets.test.mjs"
 run_group release-bookkeeping node --test "${ROOT}/scripts/check-commit-message.test.mjs" "${ROOT}/vinci/scripts/prepare-release.test.mjs"
 run_group install-guard-integration node "${ROOT}/vinci/test/install-guard-integration.mjs"
+run_group node-runtime-probe node --test "${ROOT}/vinci/test/node-runtime-probe.test.mjs"
 run_group priority-integration node "${ROOT}/vinci/test/priority-integration.mjs"
 run_group cli-120-timeout-retry-integration node "${ROOT}/vinci/test/cli-120-timeout-retry-integration.mjs"
 run_group update-integration node "${ROOT}/vinci/test/update-integration.mjs"

@@ -29,16 +29,65 @@ if [ "$_vinci_bin_inside_home" = "1" ]; then
   exit 1
 fi
 
-if ! command -v node >/dev/null 2>&1; then
-  echo "Vinci Code needs Node.js v22.19 or newer."
-  echo "Install it from https://nodejs.org (or 'brew install node'), then run this again."
+if ! _vinci_node_bin="$(command -v node 2>/dev/null)" || [ -z "$_vinci_node_bin" ]; then
+  echo "Vinci Code needs Node.js v22.19 or newer with zstd support."
+  echo "Install Node 22.19+ LTS from https://nodejs.org (or 'brew install node@22'), then run this again."
   exit 1
 fi
-if ! node -e 'const [major, minor] = process.versions.node.split(".").map(Number); process.exit(major > 22 || (major === 22 && minor >= 19) ? 0 : 1)' 2>/dev/null; then
-  echo "Vinci Code needs Node.js v22.19 or newer — you have $(node -v)."
-  echo "Update it from https://nodejs.org (or 'brew upgrade node'), then run this again."
+_vinci_probe_out=""
+_vinci_probe_rc=0
+_vinci_probe_out="$(node -e '
+  const ver = String((process.versions && process.versions.node) || "");
+  const [major, minor] = ver.split(".").map(Number);
+  const verOk = Number.isInteger(major) && Number.isInteger(minor) && (major > 22 || (major === 22 && minor >= 19));
+  if (!verOk) { process.stdout.write("VERSION:" + ver); process.exit(10); }
+  let hasZstd = false;
+  try { hasZstd = typeof require("node:zlib").createZstdDecompress === "function"; } catch {}
+  if (!hasZstd) { process.stdout.write("CAPABILITY:zstd:" + ver); process.exit(11); }
+  process.stdout.write("OK:" + ver);
+' 2>/dev/null)" || _vinci_probe_rc=$?
+_vinci_probe_ok=0
+if [ "$_vinci_probe_rc" -eq 0 ]; then
+  case "$_vinci_probe_out" in
+    OK:[0-9]*.[0-9]*.[0-9]*)
+      _vinci_probe_ver="${_vinci_probe_out#OK:}"
+      case "$_vinci_probe_ver" in
+        ""|*[!0-9A-Za-z.+-]*) ;;
+        *) _vinci_probe_ok=1 ;;
+      esac
+      ;;
+  esac
+fi
+if [ "$_vinci_probe_ok" -ne 1 ]; then
+  _vinci_probe_ver=""
+  if [ "$_vinci_probe_rc" -eq 10 ]; then
+    case "$_vinci_probe_out" in
+      VERSION:*)
+        _vinci_probe_ver="${_vinci_probe_out#VERSION:}"
+        case "$_vinci_probe_ver" in ""|*[!0-9A-Za-z.+-]*) _vinci_probe_ver="" ;; esac
+        ;;
+    esac
+  elif [ "$_vinci_probe_rc" -eq 11 ]; then
+    case "$_vinci_probe_out" in
+      CAPABILITY:zstd:*)
+        _vinci_probe_ver="${_vinci_probe_out#CAPABILITY:zstd:}"
+        case "$_vinci_probe_ver" in ""|*[!0-9A-Za-z.+-]*) _vinci_probe_ver="" ;; esac
+        ;;
+    esac
+  fi
+  if [ "$_vinci_probe_rc" -eq 10 ] && [ -n "$_vinci_probe_ver" ]; then
+    echo "Vinci Code needs Node.js v22.19 or newer with zstd support; found v$_vinci_probe_ver at $_vinci_node_bin."
+    echo "Install Node 22.19+ LTS from https://nodejs.org (or 'brew install node@22'), then run this again."
+  elif [ "$_vinci_probe_rc" -eq 11 ] && [ -n "$_vinci_probe_ver" ]; then
+    echo "Vinci Code cannot start on Node.js v$_vinci_probe_ver at $_vinci_node_bin: required runtime capability 'zlib.createZstdDecompress' is missing."
+    echo "Switch to an official Node 22.19+ LTS build from https://nodejs.org (or Node 24+), then run this again."
+  else
+    echo "Vinci Code could not start the selected Node.js binary at $_vinci_node_bin (exit code $_vinci_probe_rc)."
+    echo "Reinstall Node 22.19+ LTS from https://nodejs.org or select a working Node binary on PATH, then run this again."
+  fi
   exit 1
 fi
+unset _vinci_node_bin _vinci_probe_out _vinci_probe_rc _vinci_probe_ok _vinci_probe_ver
 if ! command -v tar >/dev/null 2>&1; then
   echo "Vinci Code needs tar to install its verified release archive."
   exit 1
